@@ -156,9 +156,12 @@ async def test_system_reports_lip_dir_and_admin_flag(tmp_path: Path):
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("code", "payload", "state"),
-    [(200, None, "unconfigured"), (503, {}, "unavailable"),
-     (200, {"calls": 3, "costUsd": None, "tokens": 10}, "ready"),
-     (200, {"calls": -1}, "unavailable")],
+    [
+        (200, None, "unconfigured"),
+        (503, {}, "unavailable"),
+        (200, {"calls": 3, "costUsd": None, "tokens": 10}, "ready"),
+        (200, {"calls": -1}, "unavailable"),
+    ],
 )
 async def test_model_usage_preserves_availability(monkeypatch, code, payload, state):
     def respond(request):
