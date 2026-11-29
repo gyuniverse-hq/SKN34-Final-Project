@@ -39,6 +39,9 @@ data:
   ENV: {{ $root.Values.env | quote }}
   SUPABASE_URL: {{ $root.Values.supabase.url | quote }}
   SUPABASE_PUBLISHABLE_KEY: {{ $root.Values.supabase.publishableKey | quote }}
+  {{- if and (eq $c "chatbot") (not (hasKey $svc.env "CATALOG_API_URL")) }}
+  CATALOG_API_URL: {{ printf "http://%s-api:8000" (include "vishue.fullname" $root) | quote }}
+  {{- end }}
   {{- range $k, $v := $svc.env }}
   {{ $k }}: {{ $v | quote }}
   {{- end }}

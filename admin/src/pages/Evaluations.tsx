@@ -16,6 +16,7 @@ import {
   itemById,
   type NaturalnessCriteria,
 } from "../lib/naturalnessCriteria";
+import { RefreshStatus } from "../components/RefreshStatus";
 import { LoadingError } from "./Commerce";
 import { LipEvalPanel } from "./LipEvalPanel";
 const names: Record<Factor, string> = {
@@ -437,6 +438,7 @@ export function Evaluations({ canScore }: { canScore: boolean }) {
         ? <TriadScorer />
         : <p className="panel">{isDemo ? "미리보기에서는 채점할 수 없습니다." : "즉시 채점은 관리자 계정에서 사용할 수 있습니다."}</p>)}
       {section === "history" && <>
+      <RefreshStatus updatedAt={q.dataUpdatedAt} fetching={q.isFetching} onRefresh={() => void q.refetch()} />
       <div className="toolbar">
         <label>
           평가 종류

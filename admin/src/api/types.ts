@@ -187,11 +187,32 @@ export interface OpsRecommendations {
   };
 }
 
+interface OpsProbe {
+  ok: boolean;
+  status: number | null;
+}
+
+export interface OpsChatbotTrafficTotals {
+  requests: number;
+  serverErrors: number;
+  averageLatencyMs: number | null;
+}
+
+export interface OpsModelUsage {
+  status: "ready" | "unconfigured" | "unavailable";
+  usage: { calls: number; tokens: number | null; costUsd: number | null } | null;
+}
+
 export interface OpsChatbot {
   configured: boolean;
   baseUrl: string | null;
-  healthz: { ok: boolean; status: number | null; body: unknown } | null;
-  readyz: { ok: boolean; status: number | null; body: unknown } | null;
+  healthz: OpsProbe | null;
+  readyz: OpsProbe | null;
+  dependencies: { redis: boolean | null; catalog: boolean | null; llmConfigured: boolean | null } | null;
+  runtime: { llmModel: string | null; promptVersions: Partial<Record<"g1" | "knowledge", string>> } | null;
+  trafficStatus: "ready" | "unconfigured" | "unavailable";
+  traffic: { windowHours: 24; regular: OpsChatbotTrafficTotals; smoke: OpsChatbotTrafficTotals } | null;
+  langfuseProjectUrl: string | null;
   error: string | null;
 }
 

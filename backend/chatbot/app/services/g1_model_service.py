@@ -7,6 +7,7 @@ from typing import Literal
 from pydantic import Field, StrictBool, ValidationError
 
 from app.core.errors import ApiError, UpstreamError
+from app.core.observability import trace_chat_step
 from app.schemas.catalog import BaseProductType
 from app.schemas.chat import ChatRequest
 from app.schemas.supervisor import IngredientPlanCondition, SearchPlan, SupervisorModel
@@ -129,6 +130,7 @@ async def explain_general_question(request: ChatRequest, llm) -> str:
     return answer.strip()
 
 
+@trace_chat_step("g1.select_tools", prompt_version=PROMPT_VERSION)
 async def choose_g1_turn(request: ChatRequest, complete_with_tools) -> G1ModelTurn:
     screen = request.screen_context
     tools = [_tool(SEARCH_TOOL, "카탈로그 상품 검색", CatalogSearchArgs)]

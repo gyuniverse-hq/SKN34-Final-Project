@@ -8,7 +8,7 @@ import staffStyles from "../../admin/src/style.css?inline";
 import { AdminWorkspace } from "@admin/Workspace";
 
 /** Admin workspace on the same origin as shopping (/admin/*). */
-export function StaffApp() {
+export function StaffApp({ userId }: { userId: string }) {
   useEffect(() => {
     const style = document.createElement("style");
     style.textContent = staffStyles;
@@ -17,7 +17,7 @@ export function StaffApp() {
   }, []);
 
   const me = useQuery({
-    queryKey: ["staff-me"],
+    queryKey: ["staff-me", userId],
     queryFn: () => api<Staff>("/api/admin/me"),
     retry: false,
   });
@@ -45,9 +45,9 @@ export function StaffApp() {
       </main>
     );
 
-  return <AdminWorkspace staff={me.data} basePath="/admin" onSignOut={async () => {
+  return <AdminWorkspace staff={me.data} basePath="/admin" shopPath="/" onSignOut={async () => {
     const result = await supabase?.auth.signOut();
     if (result?.error) throw result.error;
-    window.location.assign("/login");
+    window.location.assign("/");
   }} />;
 }
