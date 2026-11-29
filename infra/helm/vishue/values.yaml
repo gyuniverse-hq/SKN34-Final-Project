@@ -36,6 +36,7 @@ api:
   env:
     LOG_LEVEL: INFO
     CATALOG_CACHE_SECONDS: "300"
+    ADMIN_LANGFUSE_PROJECT_URL: ""
   # Lip-eval face refs (ADR-0013 eval-period exception). RWO PVC → one node; use RWX/EFS or
   # temporarily replicas=1 during the panel. Delete the PVC when tearing down the camp stack.
   persistence:
@@ -62,6 +63,7 @@ chatbot:
     NEO4J_USER: neo4j
     LLM_BASE_URL: https://api.openai.com/v1
     LLM_MODEL: ""
+    LANGFUSE_BASE_URL: "https://cloud.langfuse.com"
     CHAT_REQUESTS_PER_MINUTE: "10"
 
 # PostgreSQL -> Neo4j copy (through the api service). Also runs once after every deploy.
@@ -90,6 +92,7 @@ networkPolicy:
 #   api:     DATABASE_URL, REDIS_URL, NAVER_CLIENT_ID, NAVER_CLIENT_SECRET, YOUTUBE_API_KEY,
 #            SUPABASE_SECRET_KEY
 #   chatbot: NEO4J_PASSWORD, REDIS_URL, LLM_API_KEY
+#            Optional Langfuse Cloud credentials: LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY
 # Keys of in-cluster data stores (see dataStores) are filled by the chart and can be omitted.
 secrets:
   # Local only: render Secrets from the values below. Production uses externalSecrets.

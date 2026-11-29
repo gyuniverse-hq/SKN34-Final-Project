@@ -1,0 +1,16 @@
+{
+  "rewrites": [
+    {
+      "source": "/api/:path*",
+      "destination": "http://ae9a606e25e25415b8611d458f45bd45-1242618907.ap-northeast-2.elb.amazonaws.com/api/:path*"
+    },
+    {
+      "source": "/pay/:path*",
+      "destination": "http://ae9a606e25e25415b8611d458f45bd45-1242618907.ap-northeast-2.elb.amazonaws.com/pay/:path*"
+    },
+    {
+      "source": "/(.*)",
+      "destination": "/index.html"
+    }
+  ]
+}

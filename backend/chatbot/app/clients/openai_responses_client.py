@@ -8,6 +8,7 @@ from time import perf_counter
 import httpx
 
 from app.core.errors import UpstreamError
+from app.core.observability import observe_chat
 
 MODEL = "gpt-6.1-terra"
 
@@ -45,6 +46,13 @@ class OpenAIResponses:
         self.http = http
 
     async def run(self, stage, prompt, value, schema, max_tokens):
+        with observe_chat(f"knowledge.{stage}", kind="generation", model=MODEL) as observation:
+            result = await self._run(stage, prompt, value, schema, max_tokens)
+            if observation is not None:
+                observation.set_usage(result.usage)
+            return result
+
+    async def _run(self, stage, prompt, value, schema, max_tokens):
         start = perf_counter()
         payload = {
             "model": MODEL,

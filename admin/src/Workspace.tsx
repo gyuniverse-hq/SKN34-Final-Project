@@ -16,12 +16,13 @@ const navigation = [
   { label: "운영 홈", links: [["", "대시보드"]] },
   { label: "쇼핑 운영", links: [["orders", "주문 관리"], ["products", "상품 관리"]] },
   { label: "품질 관리", links: [["evaluations", "AR 평가"]] },
-  { label: "운영 상태", links: [["ops/recommendations", "추천 집계"], ["ops/chatbot", "챗봇 상태"], ["ops/system", "시스템"]] },
+  { label: "운영 상태", links: [["ops/recommendations", "추천 집계"], ["ops/chatbot", "챗봇 운영"], ["ops/system", "시스템"]] },
 ];
 
-export function AdminWorkspace({ staff, basePath = "", onSignOut }: {
+export function AdminWorkspace({ staff, basePath = "", shopPath, onSignOut }: {
   staff: Staff;
   basePath?: string;
+  shopPath?: string;
   onSignOut: () => void | Promise<void>;
 }) {
   const home = basePath || "/";
@@ -64,8 +65,9 @@ export function AdminWorkspace({ staff, basePath = "", onSignOut }: {
       </aside>
       <div className="content">
         <header className="admin-topbar">
-          <span>운영 워크스페이스</span>
+          <span className="admin-topbar-label">관리자 센터</span>
           <div className="admin-account">
+            {shopPath && <Link className="admin-shop-link" to={shopPath}>쇼핑몰 보기 ↗</Link>}
             <span className="admin-account-email" title={staff.email ?? undefined}>{staff.email || "직원 계정"}</span>
             <span className="badge">{staff.role === "admin" ? "관리자" : "조회자"}</span>
             <button className="secondary" type="button" disabled={signOutBusy} onClick={() => void logout()}>
@@ -77,7 +79,7 @@ export function AdminWorkspace({ staff, basePath = "", onSignOut }: {
           {signOutFailed && <p className="form-error" role="alert">로그아웃에 실패했습니다. 다시 시도해 주세요.</p>}
           <Suspense fallback={<p role="status">화면을 불러오는 중…</p>}>
             <Routes>
-              <Route index element={<Dashboard basePath={basePath} />} />
+              <Route index element={<Dashboard basePath={basePath} canAudit={staff.role === "admin"} />} />
               <Route path="orders/*" element={<Orders staff={staff} />} />
               <Route path="products/*" element={<Products staff={staff} />} />
               <Route path="evaluations" element={<Evaluations canScore={staff.role === "admin"} />} />

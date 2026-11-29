@@ -16,6 +16,7 @@ from app.clients.knowledge_client import KnowledgeClient
 from app.clients.openai_responses_client import MODEL, OpenAIResponses
 from app.core.config import get_settings
 from app.core.errors import ApiError, UpstreamError
+from app.core.observability import trace_chat_step
 from app.schemas.consultation_answer import KnowledgeCoverage, RequirementCoverage
 from app.schemas.knowledge import (
     AnswerVerification,
@@ -566,6 +567,7 @@ class KnowledgeService:
         self.retrieval = retrieval
         self.model = model
 
+    @trace_chat_step("knowledge.consult", prompt_version=PROMPT_VERSION)
     async def consult(
         self, question, strategy="large", *, prior_user_context="", delegation_scope="question"
     ):
@@ -706,7 +708,15 @@ class KnowledgeService:
             return Consultation(KnowledgeReply(status="error", limitations=_ERROR), trace)
         finally:
             trace["totalMs"] = round((perf_counter() - start) * 1000)
-            logger.info("g5_consult %s", trace)
+            logger.info(
+                "g5_consult %s",
+                {
+                    "promptVersion": PROMPT_VERSION,
+                    "totalMs": trace["totalMs"],
+                    "error": trace.get("error"),
+                    "verificationFailure": trace.get("verificationFailure"),
+                },
+            )
 
 
 async def consult_knowledge(

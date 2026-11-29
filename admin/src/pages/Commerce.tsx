@@ -1,3 +1,4 @@
+import { RefreshStatus } from "../components/RefreshStatus";
 import { useState } from "react";
 import { Link, Route, Routes, useLocation, useParams, useSearchParams } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -57,9 +58,9 @@ function OrderList() {
   });
   return (
     <>
-      <p className="eyebrow">COMMERCE</p>
       <h1>주문 관리</h1>
       <p>결제부터 배송 완료까지 주문 상태를 확인하세요.</p>
+      <RefreshStatus updatedAt={q.dataUpdatedAt} fetching={q.isFetching} onRefresh={() => void q.refetch()} />
       <div className="toolbar">
         <label>
           주문 상태
@@ -283,9 +284,9 @@ function ProductList() {
   });
   return (
     <>
-      <p className="eyebrow">CATALOG</p>
       <h1>상품 관리</h1>
       <p>카탈로그 원본을 확인하고 노출과 판매 재고를 관리하세요.</p>
+      <RefreshStatus updatedAt={q.dataUpdatedAt} fetching={q.isFetching} onRefresh={() => void q.refetch()} />
       <form
         className="toolbar"
         onSubmit={(e) => {
@@ -522,9 +523,9 @@ export function AuditLog() {
   });
   return (
     <>
-      <p className="eyebrow">ACCOUNTABILITY</p>
       <h1>감사 로그</h1>
       <p>관리자 변경 이력을 최근 순서로 확인합니다.</p>
+      <RefreshStatus updatedAt={q.dataUpdatedAt} fetching={q.isFetching} onRefresh={() => void q.refetch()} />
       <LoadingError pending={q.isPending} error={q.error} onRetry={() => void q.refetch()} />
       <section className="panel">
         {q.data?.items.map((a) => (

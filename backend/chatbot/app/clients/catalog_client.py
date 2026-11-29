@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from app.core.config import get_settings
 from app.core.errors import UpstreamError
-from app.core.observability import catalog_tool_call_id
+from app.core.observability import catalog_tool_call_id, observe_chat
 from app.schemas.catalog import (
     CatalogIngredients,
     CatalogLook,
@@ -50,6 +50,18 @@ class CatalogClient:
         self._base = base_url.rstrip("/")
         self._timeout = timeout
 
+    async def ping(self) -> bool | None:
+        if not self._base:
+            return None
+        try:
+            async with asyncio.timeout(1.5), httpx.AsyncClient() as client:
+                response = await client.get(self._base + "/api/health")
+                response.raise_for_status()
+                body = response.json()
+                return isinstance(body, dict) and body.get("ok") is True
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, TimeoutError):
+            return False
+
     async def _get(self, path: str, key: str, *, search: bool = False) -> list[dict]:
         try:
             async with httpx.AsyncClient(
@@ -83,15 +95,19 @@ class CatalogClient:
                 return []
             params["ids"] = ",".join(ids[:6])
         suffix = "?" + urlencode(params) if params else ""
-        try:
-            # A hosted development Catalog cold start exceeded 30 seconds during validation.
-            async with asyncio.timeout(max(40, self._timeout)):
-                rows = await self._get("/api/products" + suffix, "products", search=True)
-            products = [CatalogProduct.model_validate(row) for row in rows]
-        except (ValidationError, TypeError, TimeoutError) as exc:
-            raise UpstreamError("Invalid catalog search response") from exc
-        # Never trust an upstream response to have applied the requested ID restriction.
-        return [p for p in products if ids is None or p.id in ids]
+        with observe_chat("catalog.product_search", kind="retriever") as observation:
+            try:
+                # A hosted development Catalog cold start exceeded 30 seconds during validation.
+                async with asyncio.timeout(max(40, self._timeout)):
+                    rows = await self._get("/api/products" + suffix, "products", search=True)
+                products = [CatalogProduct.model_validate(row) for row in rows]
+            except (ValidationError, TypeError, TimeoutError) as exc:
+                raise UpstreamError("Invalid catalog search response") from exc
+            # Never trust an upstream response to have applied the requested ID restriction.
+            products = [p for p in products if ids is None or p.id in ids]
+            if observation is not None:
+                observation.product_ids = [p.id for p in products]
+            return products
 
     async def fetch_looks(self) -> list[CatalogLook]:
         return [CatalogLook.model_validate(lk) for lk in await self._get("/api/looks", "looks")]
@@ -166,6 +182,13 @@ class CatalogClient:
             raise UpstreamError("catalog option request failed") from exc
 
     async def search_options(self, request: OptionSearchRequest) -> OptionSearchResponse:
+        with observe_chat("catalog.option_search", kind="retriever") as observation:
+            result = await self._search_options(request)
+            if observation is not None:
+                observation.product_ids = [product.id for product in result.products]
+            return result
+
+    async def _search_options(self, request: OptionSearchRequest) -> OptionSearchResponse:
         try:
             async with httpx.AsyncClient(timeout=max(40, self._timeout)) as client:
                 response = await client.post(

@@ -5,6 +5,7 @@ import httpx
 
 from app.core.config import get_settings
 from app.core.errors import UpstreamError
+from app.core.observability import observe_chat
 
 
 class LlmClient:
@@ -20,18 +21,27 @@ class LlmClient:
     def configured(self) -> bool:
         return bool(self._api_key and self._model)
 
+    @property
+    def model(self) -> str | None:
+        return self._model or None
+
     async def complete(self, messages: list[dict[str, str]]) -> str:
         payload = {"model": self._model, "messages": messages}
         if self._model != "gpt-6-luna":
             payload["temperature"] = 0.3
         headers = {"Authorization": f"Bearer {self._api_key}"}
-        try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
-                res = await client.post(self._url, json=payload, headers=headers)
-            res.raise_for_status()
-            return res.json()["choices"][0]["message"]["content"].strip()
-        except (httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
-            raise UpstreamError("LLM request failed") from exc
+        with observe_chat("llm.complete", kind="generation", model=self._model) as observation:
+            try:
+                async with httpx.AsyncClient(timeout=self._timeout) as client:
+                    res = await client.post(self._url, json=payload, headers=headers)
+                res.raise_for_status()
+                result = res.json()
+                answer = result["choices"][0]["message"]["content"].strip()
+                if observation is not None:
+                    observation.set_usage(result.get("usage"))
+                return answer
+            except (httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
+                raise UpstreamError("LLM request failed") from exc
 
     async def complete_with_tools(
         self, messages, tools, *, required_tool=None
@@ -50,18 +60,23 @@ class LlmClient:
         if required_tool:
             payload["tool_choice"] = {"type": "function", "function": {"name": required_tool}}
         started = perf_counter()
-        try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
-                response = await client.post(
-                    self._url, json=payload, headers={"Authorization": f"Bearer {self._api_key}"}
-                )
-            response.raise_for_status()
-            result = response.json()
-            if not isinstance(result, dict):
-                raise ValueError("Invalid completion response")
-            return result, round((perf_counter() - started) * 1000, 1)
-        except (httpx.HTTPError, ValueError) as exc:
-            raise UpstreamError("G1 LLM request failed") from exc
+        with observe_chat("llm.tools", kind="generation", model=self._model) as observation:
+            try:
+                async with httpx.AsyncClient(timeout=self._timeout) as client:
+                    response = await client.post(
+                        self._url,
+                        json=payload,
+                        headers={"Authorization": f"Bearer {self._api_key}"},
+                    )
+                response.raise_for_status()
+                result = response.json()
+                if not isinstance(result, dict):
+                    raise ValueError("Invalid completion response")
+                if observation is not None:
+                    observation.set_usage(result.get("usage"))
+                return result, round((perf_counter() - started) * 1000, 1)
+            except (httpx.HTTPError, ValueError) as exc:
+                raise UpstreamError("G1 LLM request failed") from exc
 
 
 @lru_cache

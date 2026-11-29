@@ -14,6 +14,7 @@ from app.schemas.admin import (
     LipTriadEvalResponse,
     NaturalnessCriteriaResponse,
     OpsChatbot,
+    OpsModelUsage,
     OpsRecommendations,
     OpsSystem,
     OrderResponse,
@@ -217,6 +218,14 @@ async def ops_chatbot(
     service: AdminOpsService = Depends(get_admin_ops_service),
 ):
     return await service.chatbot()
+
+
+@router.get("/ops/chatbot/model-usage", response_model=OpsModelUsage)
+async def chatbot_model_usage(
+    user=Depends(staff_user),
+    service: AdminOpsService = Depends(get_admin_ops_service),
+):
+    return await service.model_usage()
 
 
 @router.get("/ops/system", response_model=OpsSystem)

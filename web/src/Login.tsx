@@ -1,9 +1,10 @@
-import { useState, type FormEvent } from "react";
-import { Link, Navigate, useNavigate } from "react-router";
+import { useEffect, useState, type FormEvent } from "react";
+import { Link, Navigate, useSearchParams } from "react-router";
 import {
+  GOOGLE_RETURN_PATH,
   isAuthConfigured,
-  isStaffSession,
   loginErrorMessage,
+  shopReturnPath,
   signInWithEmail,
   signInWithGoogle,
   STAFF_HOME,
@@ -16,7 +17,9 @@ export function LoginPage({
   signedIn: boolean;
   isStaff?: boolean;
 }) {
-  const navigate = useNavigate();
+  const [params] = useSearchParams();
+  const returnTo = shopReturnPath(params.get("returnTo") ?? (signedIn ? sessionStorage.getItem(GOOGLE_RETURN_PATH) : null));
+  const signup = returnTo === "/" ? "/signup" : `/signup?${new URLSearchParams({ returnTo })}`;
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
@@ -24,17 +27,13 @@ export function LoginPage({
   const [error, setError] = useState("");
   const configured = isAuthConfigured();
 
+  useEffect(() => {
+    if (signedIn) sessionStorage.removeItem(GOOGLE_RETURN_PATH);
+  }, [signedIn]);
+
   // Parent sets signedIn only after role is known.
   if (signedIn)
-    return <Navigate to={isStaff ? STAFF_HOME : "/"} replace />;
-
-  async function afterAuth() {
-    if (await isStaffSession()) {
-      navigate(STAFF_HOME, { replace: true });
-      return;
-    }
-    navigate("/", { replace: true });
-  }
+    return <Navigate to={isStaff ? STAFF_HOME : returnTo} replace />;
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -42,8 +41,8 @@ export function LoginPage({
     setBusy(true);
     setError("");
     try {
+      sessionStorage.removeItem(GOOGLE_RETURN_PATH);
       await signInWithEmail(email.trim(), password);
-      await afterAuth();
     } catch (issue) {
       setError(loginErrorMessage(issue));
     } finally {
@@ -56,7 +55,7 @@ export function LoginPage({
     setGoogleBusy(true);
     setError("");
     try {
-      await signInWithGoogle();
+      await signInWithGoogle(returnTo);
     } catch (issue) {
       setError(loginErrorMessage(issue));
       setGoogleBusy(false);
@@ -64,14 +63,12 @@ export function LoginPage({
   }
 
   return (
-    <main className="auth-screen">
+    <main className="auth-screen shop-login">
       <div className="auth-card">
-        <p className="auth-top-title">로그인</p>
-        <img className="auth-mascot" src="/mascot.png" alt="" width={96} height={96} />
-        <h1>VISHUE에 오신 걸 환영해요</h1>
-        <p className="auth-sub">
-          로그인하면 룩 저장, 보상 적립, 멤버십을 이용할 수 있어요.
-        </p>
+        <Link to={returnTo} className="auth-back">← {returnTo === "/cart" ? "장바구니로" : "쇼핑으로"}</Link>
+        <p className="auth-wordmark">VISHUE<span className="brand-dot">.</span></p>
+        <h1>로그인</h1>
+        {returnTo === "/cart" && <p className="auth-sub">로그인 후 장바구니에서 주문을 이어갈 수 있어요.</p>}
         {!configured && (
           <p className="form-error" role="alert">
             아직 로그인을 사용할 수 없어요. 나중에 다시 시도해 주세요.
@@ -113,18 +110,7 @@ export function LoginPage({
             {busy ? "확인 중…" : "로그인"}
           </button>
         </form>
-        <button type="button" className="auth-link" disabled>
-          비밀번호를 잊으셨나요?
-        </button>
         <div className="auth-divider" />
-        <button
-          type="button"
-          className="secondary auth-social"
-          disabled
-          title="준비 중"
-        >
-          Apple로 계속하기
-        </button>
         <button
           type="button"
           className="secondary auth-social"
@@ -134,7 +120,7 @@ export function LoginPage({
           {googleBusy ? "연결 중…" : "Google로 계속하기"}
         </button>
         <p className="auth-signup">
-          <Link to="/signup">회원가입</Link>
+          <Link to={signup}>회원가입</Link>
         </p>
       </div>
     </main>

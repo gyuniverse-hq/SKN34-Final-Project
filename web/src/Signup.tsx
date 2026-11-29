@@ -1,16 +1,18 @@
 import { signupAgreement } from "../../constants/signupAgreement";
 import { useState, type FormEvent } from "react";
-import { Link, Navigate, useNavigate } from "react-router";
+import { Link, Navigate, useNavigate, useSearchParams } from "react-router";
 import {
   agreeToTerms,
   isAuthConfigured,
   isStaffSession,
   isValidEmail,
   loginErrorMessage,
+  loginPath,
   MIN_PASSWORD_LENGTH,
   newPasswordError,
   resendSignupCode,
   signUpWithEmail,
+  shopReturnPath,
   STAFF_HOME,
   verifySignupCode,
 } from "./auth";
@@ -28,6 +30,8 @@ export function SignupPage({
   isStaff?: boolean;
 }) {
   const navigate = useNavigate();
+  const [params] = useSearchParams();
+  const returnTo = shopReturnPath(params.get("returnTo"));
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
@@ -49,7 +53,7 @@ export function SignupPage({
   const allConsent = consent.terms && consent.privacy;
 
   if (signedIn && step === "form")
-    return <Navigate to={isStaff ? STAFF_HOME : "/"} replace />;
+    return <Navigate to={isStaff ? STAFF_HOME : returnTo} replace />;
 
   async function finish() {
     try {
@@ -63,7 +67,7 @@ export function SignupPage({
       navigate(STAFF_HOME, { replace: true });
       return;
     }
-    navigate("/", { replace: true });
+    navigate(returnTo, { replace: true });
   }
 
   async function submitForm(event: FormEvent) {
@@ -180,7 +184,7 @@ export function SignupPage({
             코드 다시 받기
           </button>
           <p className="auth-signup">
-            <Link to="/login">로그인으로</Link>
+            <Link to={loginPath(returnTo)}>로그인으로</Link>
           </p>
         </div>
       </main>
@@ -279,7 +283,7 @@ export function SignupPage({
           </button>
         </form>
         <p className="auth-signup">
-          <Link to="/login">이미 계정이 있나요? 로그인</Link>
+          <Link to={loginPath(returnTo)}>이미 계정이 있나요? 로그인</Link>
         </p>
       </div>
     </main>
