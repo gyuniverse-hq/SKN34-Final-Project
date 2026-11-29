@@ -48,6 +48,8 @@ services:
       REDIS_URL: redis://redis:6379/0
       ADMIN_ENABLED: ${ADMIN_ENABLED:-false}
       CHATBOT_BASE_URL: ${CHATBOT_BASE_URL:-http://chatbot:8000}
+      ADMIN_LANGFUSE_PROJECT_URL: ${ADMIN_LANGFUSE_PROJECT_URL:-}
+      CHATBOT_OPS_TOKEN: ${CHATBOT_OPS_TOKEN:-}
       NAVER_CLIENT_ID: ${NAVER_CLIENT_ID:-}
       NAVER_CLIENT_SECRET: ${NAVER_CLIENT_SECRET:-}
       YOUTUBE_API_KEY: ${YOUTUBE_API_KEY:-}
@@ -78,6 +80,10 @@ services:
       LLM_MODEL: ${LLM_MODEL:-}
       STT_MODEL: ${STT_MODEL:-}
       TTS_MODEL: ${TTS_MODEL:-}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      LANGFUSE_BASE_URL: ${LANGFUSE_BASE_URL:-https://cloud.langfuse.com}
+      CHATBOT_OPS_TOKEN: ${CHATBOT_OPS_TOKEN:-}
     depends_on:
       neo4j: { condition: service_healthy }
       redis: { condition: service_healthy }

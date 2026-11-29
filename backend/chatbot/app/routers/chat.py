@@ -11,6 +11,7 @@ from app.schemas.chat import (
     ChatResponse,
 )
 from app.services.ar_control_service import ArControlAgent, get_ar_control_agent
+from app.services.chat_observability import trace_chat_request
 from app.services.chat_service import ChatService, get_chat_service
 from app.services.conversation_service import ConversationService
 from app.services.owner_deletion_service import OwnerDeletionService
@@ -25,18 +26,25 @@ async def chat(
     limiter: RateLimiter = Depends(get_rate_limiter),
     service: ChatService = Depends(get_chat_service),
 ) -> ChatResponse:
-    if body.conversation_id is not None and principal.user is None:
-        raise ApiError(403, "Sign in required for persistent chat", "persistent_login_required")
-    owner_id = principal.user.id if principal.user else None
-    async with OwnerDeletionService.access(owner_id):
-        if not await limiter.allow(principal.rate_limit_key):
-            raise ApiError(429, "Too many questions. Please wait a moment.", "rate_limited")
-    if body.conversation_id is not None:
-        return await ConversationService(service).answer(
-            principal.user.id, principal.rate_limit_key, body
-        )
-    response = await service.answer(body, principal.rate_limit_key)
-    async with OwnerDeletionService.access(owner_id):
+    with trace_chat_request() as observation:
+        if body.conversation_id is not None and principal.user is None:
+            raise ApiError(403, "Sign in required for persistent chat", "persistent_login_required")
+        owner_id = principal.user.id if principal.user else None
+        async with OwnerDeletionService.access(owner_id):
+            if not await limiter.allow(principal.rate_limit_key):
+                raise ApiError(429, "Too many questions. Please wait a moment.", "rate_limited")
+        if body.conversation_id is not None:
+            response = await ConversationService(service).answer(
+                principal.user.id, principal.rate_limit_key, body
+            )
+        else:
+            response = await service.answer(body, principal.rate_limit_key)
+            async with OwnerDeletionService.access(owner_id):
+                if observation is not None:
+                    observation.product_ids = [product.id for product in response.products]
+                return response
+        if observation is not None:
+            observation.product_ids = [product.id for product in response.products]
         return response
 
 

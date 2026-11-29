@@ -2,9 +2,10 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router";
 import { api } from "../api/client";
 import type { LipEvalProductList, OpsChatbot, OpsSystem, Order, Page } from "../api/types";
+import { RefreshStatus } from "../components/RefreshStatus";
 import { LoadingError } from "./Commerce";
 
-export default function Dashboard({ basePath }: { basePath: string }) {
+export default function Dashboard({ basePath, canAudit }: { basePath: string; canAudit: boolean }) {
   const paid = useQuery({
     queryKey: ["orders", "dashboard", "paid"],
     queryFn: () => api<Page<Order>>("/orders?status=paid&limit=5"),
@@ -25,6 +26,7 @@ export default function Dashboard({ basePath }: { basePath: string }) {
     queryKey: ["ops-system"],
     queryFn: () => api<OpsSystem>("/ops/system"),
   });
+  const queries = [paid, preparing, evaluations, chatbot, system];
   const unfinished = evaluations.data?.items.filter((product) => !product.aggregate.finalized);
   const services = [
     { label: "챗봇", path: "ops/chatbot", request: chatbot, state: !chatbot.data?.configured ? "미설정" : chatbot.data.healthz?.ok && chatbot.data.readyz?.ok ? "정상" : "점검 필요" },
@@ -35,6 +37,7 @@ export default function Dashboard({ basePath }: { basePath: string }) {
   return (
     <>
       <h1>오늘 처리할 일</h1>
+      <RefreshStatus updatedAt={Math.min(...queries.map(q => q.dataUpdatedAt))} fetching={queries.some(q => q.isFetching)} onRefresh={() => { for (const q of queries) void q.refetch(); }} />
       <div className="admin-dashboard">
         <section className="panel">
           <h2>처리 대기 주문</h2>
@@ -49,7 +52,7 @@ export default function Dashboard({ basePath }: { basePath: string }) {
         <section className="panel">
           <h2>미완료 AR 평가</h2>
           <LoadingError pending={evaluations.isPending} error={evaluations.error} onRetry={() => void evaluations.refetch()} />
-          {unfinished && <p>{unfinished.length}개 제품 평가 대기</p>}
+          {unfinished && <p className="dashboard-eval-count"><strong>{unfinished.length}</strong>개 제품 평가 대기</p>}
           <Link className="admin-action-link" to={`${basePath}/evaluations`}>제품 평가 열기</Link>
         </section>
         <section className="panel">
@@ -57,13 +60,19 @@ export default function Dashboard({ basePath }: { basePath: string }) {
           {services.map(({ label, path, request, state }) => (
             <div className="admin-dashboard-row" key={label}>
               <Link to={`${basePath}/${path}`}>{label}</Link>
-              <span className="badge" data-state={request.error || state === "점검 필요" ? "warning" : undefined}>
+              <span className="badge" data-state={request.error || state === "점검 필요" ? "warning" : state === "미설정" || request.isPending ? undefined : "healthy"}>
                 {request.isPending ? "확인 중" : request.error ? "조회 실패" : state}
               </span>
             </div>
           ))}
         </section>
       </div>
+      <nav className="admin-dashboard-links" aria-label="운영 바로가기">
+        <Link className="admin-action-link" to={`${basePath}/orders`}>전체 주문 <span aria-hidden="true">→</span></Link>
+        <Link className="admin-action-link" to={`${basePath}/products`}>상품 관리 <span aria-hidden="true">→</span></Link>
+        {canAudit && <Link className="admin-action-link" to={`${basePath}/look-community`}>신고 게시물 검토 <span aria-hidden="true">→</span></Link>}
+        {canAudit && <Link className="admin-action-link" to={`${basePath}/audit`}>감사 로그 보기 <span aria-hidden="true">→</span></Link>}
+      </nav>
     </>
   );
 }

@@ -362,7 +362,40 @@ class OpsRecommendations(Contract):
 class OpsProbe(Contract):
     ok: bool
     status: int | None = None
-    body: dict | None = None
+
+
+class OpsChatbotDependencies(Contract):
+    redis: bool | None = None
+    catalog: bool | None = None
+    llm_configured: bool | None = None
+
+
+class OpsChatbotRuntime(Contract):
+    llm_model: str | None = None
+    prompt_versions: dict[str, str] = Field(default_factory=dict)
+
+
+class OpsChatbotTrafficTotals(Contract):
+    requests: int = Field(ge=0)
+    server_errors: int = Field(ge=0)
+    average_latency_ms: Number | None = Field(default=None, ge=0)
+
+
+class OpsChatbotTraffic(Contract):
+    window_hours: Literal[24]
+    regular: OpsChatbotTrafficTotals
+    smoke: OpsChatbotTrafficTotals
+
+
+class ModelUsage(Contract):
+    calls: int = Field(ge=0)
+    tokens: int | None = Field(default=None, ge=0)
+    cost_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+
+class OpsModelUsage(Contract):
+    status: Literal["ready", "unconfigured", "unavailable"]
+    usage: ModelUsage | None = None
 
 
 class OpsChatbot(Contract):
@@ -370,6 +403,11 @@ class OpsChatbot(Contract):
     base_url: str | None = None
     healthz: OpsProbe | None = None
     readyz: OpsProbe | None = None
+    dependencies: OpsChatbotDependencies | None = None
+    runtime: OpsChatbotRuntime | None = None
+    traffic_status: Literal["ready", "unconfigured", "unavailable"] = "unconfigured"
+    traffic: OpsChatbotTraffic | None = None
+    langfuse_project_url: str | None = None
     error: str | None = None
 
 

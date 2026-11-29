@@ -5,9 +5,18 @@ const key = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY as string | undefined;
 export const apiBase = import.meta.env.VITE_DEV_API_PROXY_ACTIVE
   ? ""
   : (import.meta.env.VITE_API_BASE_URL as string) || "";
+/** Optional deep link / landing URL kept for future use. */
 export const arAppUrl =
-  (import.meta.env.VITE_AR_APP_URL as string) || "https://vishue.app/ar";
-export const appStoreUrl = (import.meta.env.VITE_APP_STORE_URL as string) || "";
+  (import.meta.env.VITE_AR_APP_URL as string) || "";
+/** iOS App Store page (falls back to store search so the CTA always opens a real store). */
+export const iosAppStoreUrl =
+  (import.meta.env.VITE_IOS_APP_STORE_URL as string) ||
+  "https://apps.apple.com/kr/search?term=VISHUE";
+/** Google Play page (falls back to store search so the CTA always opens a real store). */
+export const playStoreUrl =
+  (import.meta.env.VITE_PLAY_STORE_URL as string) ||
+  "https://play.google.com/store/search?q=VISHUE&c=apps";
+
 
 export const supabase = url && key ? createClient(url, key) : null;
 

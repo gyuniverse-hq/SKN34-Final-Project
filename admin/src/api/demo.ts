@@ -81,12 +81,19 @@ export function demoResponse(path: string): unknown {
         cartRecommendationVisits: 2,
       },
     };
+  if (url.pathname === "/look-community") return [];
+  if (url.pathname === "/ops/chatbot/model-usage") return { status: "unconfigured", usage: null };
   if (url.pathname === "/ops/chatbot")
     return {
       configured: false,
       baseUrl: null,
       healthz: null,
       readyz: null,
+      dependencies: null,
+      runtime: null,
+      trafficStatus: "unconfigured",
+      traffic: null,
+      langfuseProjectUrl: null,
       error: "demo mode",
     };
   if (url.pathname === "/ops/system")

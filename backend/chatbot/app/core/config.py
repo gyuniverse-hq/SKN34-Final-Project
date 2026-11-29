@@ -25,6 +25,10 @@ class Settings(BaseSettings):
     stt_model: str | None = None
     tts_model: str | None = None
     llm_timeout_seconds: float = 30
+    langfuse_public_key: str | None = None
+    langfuse_secret_key: SecretStr | None = None
+    langfuse_base_url: str = "https://cloud.langfuse.com"
+    chatbot_ops_token: SecretStr | None = None
     g1_supervisor_enabled: bool = False
     g5_enabled: bool = False
     g5_openai_api_key: str | None = None

@@ -9,9 +9,11 @@ dependencies = [
     "av>=19.0.2",
     "fastapi>=0.161.1",
     "httpx>=0.28.1",
+    "langfuse>=5,<6",
     "langgraph>=1,<2",
     "langgraph-checkpoint-postgres>=3,<4",
     "neo4j>=6.4.1",
+    "opentelemetry-sdk>=1.33,<2",
     "psycopg[binary,pool]>=3.2,<4",
     "pydantic-settings>=2.16.1",
     "pyjwt[crypto]>=2.15.1",
@@ -67,7 +69,13 @@ allow_indirect_imports = true
 [[tool.importlinter.contracts]]
 name = "Clients do not depend on each other"
 type = "independence"
-modules = ["app.clients.catalog_client", "app.clients.llm_client"]
+modules = [
+    "app.clients.catalog_client",
+    "app.clients.knowledge_client",
+    "app.clients.langfuse_client",
+    "app.clients.llm_client",
+    "app.clients.openai_responses_client",
+]
 
 [dependency-groups]
 dev = [

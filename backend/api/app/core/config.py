@@ -83,6 +83,8 @@ class Settings(BaseSettings):
     admin_lip_eval_dir: Path = PROJECT_ROOT / "runtime" / "lip-eval"
     # Admin Ops: in-cluster chatbot base (e.g. http://vishue-chatbot:8000). Empty skips probe.
     chatbot_base_url: str | None = None
+    chatbot_ops_token: SecretStr | None = None
+    admin_langfuse_project_url: str | None = None
 
     @property
     def g5_local_mode(self) -> bool:

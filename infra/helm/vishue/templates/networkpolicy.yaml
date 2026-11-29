@@ -1,6 +1,6 @@
 {{- if .Values.networkPolicy.enabled }}
 {{- /* target component => list of allowed sources (pod components, or "gateway") */ -}}
-{{- $rules := dict "api" (list "gateway" "sync-graph") "chatbot" (list "gateway") -}}
+{{- $rules := dict "api" (list "gateway" "sync-graph" "chatbot") "chatbot" (list "gateway" "api") -}}
 {{- if .Values.admin.enabled }}
 {{- $_ := set $rules "admin" (list "gateway") -}}
 {{- end }}

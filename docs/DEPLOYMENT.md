@@ -334,11 +334,11 @@ pwsh -File infra/scripts/bootstrap-platform.ps1
 | 시크릿 | 채울 값 |
 | --- | --- |
 | `vishue/production/api` | `DATABASE_URL`, `REDIS_URL`은 Terraform이 채워 둠. `NAVER_*`, `YOUTUBE_API_KEY`만 입력 |
-| `vishue/production/chatbot` | `NEO4J_PASSWORD`(운영용 AuraDB), `LLM_API_KEY` |
+| `vishue/production/chatbot` | `LLM_API_KEY`, 선택 `LANGFUSE_PUBLIC_KEY` 및 `LANGFUSE_SECRET_KEY` ([챗봇 운영 관측](#챗봇-운영-관측)) |
 
 **4. values와 GitHub 설정**
 
-- `values-prod.yaml`에서 "set before first deploy" 표시가 붙은 값을 채워 PR로 올립니다. 대상은 Supabase 공개 값, `NEO4J_URI`, `LLM_MODEL`, `gateway.hostname`입니다.
+- `values-prod.yaml`에서 "set before first deploy" 표시가 붙은 값을 채워 PR로 올립니다. 대상은 Supabase 공개 값, `LLM_MODEL`, `gateway.hostname`입니다.
 - GitHub Secrets에 `DEPLOY_PR_TOKEN`을 추가합니다. 이 저장소에 contents·pull requests 쓰기 권한만 준 fine-grained PAT입니다. 없으면 태그 갱신 PR에서 CI가 돌지 않아 `ci-ok`가 끝나지 않습니다.
 - GHCR 패키지 `vishue-api`, `vishue-chatbot`을 공개로 두거나, pull secret을 만들고 `image.pullSecrets`에 지정합니다.
 - 도메인이 생기면 `api.<도메인>`을 게이트웨이 NLB(`kubectl get svc -n envoy-gateway-system`)로 연결하고, cert-manager로 인증서를 만든 뒤 `gateway.tls`를 켭니다.
@@ -404,3 +404,12 @@ kubectl -n vishue create job --from=cronjob/vishue-sync-graph sync-now   # 그�
 | `/api/chat`이 503 | `LLM_API_KEY`(Secret), `LLM_MODEL`(ConfigMap)이 비어 있는지 |
 | 챗봇이 제품을 못 찾음 | `sync-graph` Job 로그, `api`의 `/api/products` 응답이 비어 있는지 |
 | 401만 나옴 | `SUPABASE_URL`이 앱의 Supabase 프로젝트와 같은지, 토큰 만료 |
+
+### 챗봇 운영 관측
+
+- 관리자·조회자는 관리자 웹의 **챗봇 운영**에서 두 프로브, Redis·Catalog API 연결, LLM 설정, 모델 및 G1·지식 상담 프롬프트 버전을 확인합니다. `CHATBOT_BASE_URL`은 API에서 챗봇 내부 주소로 설정합니다. 챗봇의 `CATALOG_API_URL`은 Helm과 Compose에서 API 서비스 주소가 기본입니다. 직접 실행하거나 Render에서 운영할 때는 실제 API 주소를 지정합니다. `/readyz`는 설정된 Redis와 Catalog API를 검사하며 LLM은 키·모델 설정 여부를 보고합니다.
+- Langfuse를 켤 때는 Cloud 프로젝트 키 두 개를 **챗봇에만** 제공합니다. 로컬 직접 실행은 `backend/chatbot/.env`, Compose는 루트 `.env`, 운영 EKS는 `vishue/production/chatbot`의 `LANGFUSE_PUBLIC_KEY`·`LANGFUSE_SECRET_KEY`를 사용합니다. Helm의 기존 chatbot ExternalSecret이 이 키를 가져갑니다. 키 한쪽이라도 비어 있으면 추적을 건너뜁니다.
+- Cloud 리전은 `LANGFUSE_BASE_URL`로 선택합니다. Helm에서는 `chatbot.env.LANGFUSE_BASE_URL`에 프로젝트의 리전 주소를 지정합니다. 관리자 페이지에 진입점을 노출하려면 API의 `ADMIN_LANGFUSE_PROJECT_URL`에 `https://cloud.langfuse.com/project/<project-id>` 형태의 프로젝트 주소를 설정합니다. Helm에서는 `api.env.ADMIN_LANGFUSE_PROJECT_URL`을 사용합니다.
+- 설정 후 테스트 계정으로 `/api/chat`을 호출하고 프로젝트에서 `chat.request`와 모델 호출·검색 관측을 확인합니다. 기록에는 모델·코드에 있는 프롬프트 버전·지연·제공자 토큰 수·카탈로그 제품 ID만 사용합니다. 비용은 Langfuse가 모델 단가와 사용량을 매칭할 수 있을 때 계산합니다.
+- API와 챗봇에 같은 `CHATBOT_OPS_TOKEN`을 설정하면 관리자 화면에서 최근 24시간의 `/api/chat` 요청 수, 5xx 비율, 평균 지연을 확인할 수 있습니다. 챗봇이 Redis에 분 단위 카운터를 저장하며 현재 Redis 보관 정책을 따릅니다. 운영 Helm에서는 각 서비스의 기존 서버 전용 Secret에 같은 값을 넣습니다. 토큰은 브라우저에 전달되지 않습니다.
+- 로컬 검증 요청은 챗봇에 서버 전용 토큰을 `X-Vishue-Ops-Smoke` 헤더로 보내 분리합니다. 화면은 일반 요청과 검증 요청을 따로 보여 주고, Langfuse에는 검증 표시를 남깁니다. G1 오프라인 스모크는 `backend/chatbot`에서 `uv run pytest tests/test_g1_evaluation.py`로 실행합니다. [G1 평가 가이드](ai-alignment/04_llm_stage4_evaluation/G1_4-2_평가_정답_합격기준_검토안.md)

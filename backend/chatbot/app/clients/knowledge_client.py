@@ -4,6 +4,7 @@ import httpx
 from pydantic import TypeAdapter, ValidationError
 
 from app.core.errors import UpstreamError
+from app.core.observability import trace_chat_step
 from app.schemas.knowledge import Location, NeighborResult, SearchResult
 
 _neighbors = TypeAdapter(list[NeighborResult])
@@ -13,6 +14,7 @@ class KnowledgeClient:
     def __init__(self, http: httpx.AsyncClient):
         self.http = http
 
+    @trace_chat_step("knowledge.search", kind="retriever")
     async def search(self, question, strategy):
         try:
             response = await self.http.post(
@@ -23,6 +25,7 @@ class KnowledgeClient:
         except (httpx.HTTPError, ValueError, ValidationError) as exc:
             raise UpstreamError("Knowledge search unavailable") from exc
 
+    @trace_chat_step("knowledge.context", kind="retriever")
     async def context(self, locations: list[Location]):
         try:
             response = await self.http.post(

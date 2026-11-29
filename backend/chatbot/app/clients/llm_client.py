@@ -5,6 +5,7 @@ import httpx
 
 from app.core.config import get_settings
 from app.core.errors import UpstreamError
+from app.core.observability import ChatObservation, observe_chat
 
 
 class LlmClient:
@@ -19,6 +20,10 @@ class LlmClient:
     @property
     def configured(self) -> bool:
         return bool(self._api_key and self._model)
+
+    @property
+    def model(self) -> str | None:
+        return self._model or None
 
     async def choose_ar_control(self, messages: list[dict[str, str]], tool: dict) -> dict:
         options = {"reasoning_effort": "none"} if self._model == "gpt-6-luna" else {}
@@ -36,13 +41,20 @@ class LlmClient:
         options = (
             {"reasoning_effort": "none"} if ar_feedback and self._model == "gpt-6-luna" else {}
         )
-        response = await self._request(messages, **options)
-        content = response.get("content")
-        if not isinstance(content, str) or not content.strip():
-            raise UpstreamError("Empty LLM response")
-        return content.strip()
+        with observe_chat("llm.complete", kind="generation", model=self._model) as observation:
+            response = await self._request(messages, observation=observation, **options)
+            content = response.get("content")
+            if not isinstance(content, str) or not content.strip():
+                raise UpstreamError("Empty LLM response")
+            return content.strip()
 
-    async def _request(self, messages: list[dict[str, str]], **options) -> dict:
+    async def _request(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        observation: ChatObservation | None = None,
+        **options,
+    ) -> dict:
         payload = {"model": self._model, "messages": messages, **options}
         if self._model != "gpt-6-luna":
             payload["temperature"] = 0.3
@@ -51,7 +63,11 @@ class LlmClient:
             async with httpx.AsyncClient(timeout=self._timeout) as client:
                 res = await client.post(self._url, json=payload, headers=headers)
             res.raise_for_status()
-            return res.json()["choices"][0]["message"]
+            result = res.json()
+            message = result["choices"][0]["message"]
+            if observation is not None:
+                observation.set_usage(result.get("usage"))
+            return message
         except (httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
             raise UpstreamError("LLM request failed") from exc
 
@@ -72,18 +88,23 @@ class LlmClient:
         if required_tool:
             payload["tool_choice"] = {"type": "function", "function": {"name": required_tool}}
         started = perf_counter()
-        try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
-                response = await client.post(
-                    self._url, json=payload, headers={"Authorization": f"Bearer {self._api_key}"}
-                )
-            response.raise_for_status()
-            result = response.json()
-            if not isinstance(result, dict):
-                raise ValueError("Invalid completion response")
-            return result, round((perf_counter() - started) * 1000, 1)
-        except (httpx.HTTPError, ValueError) as exc:
-            raise UpstreamError("G1 LLM request failed") from exc
+        with observe_chat("llm.tools", kind="generation", model=self._model) as observation:
+            try:
+                async with httpx.AsyncClient(timeout=self._timeout) as client:
+                    response = await client.post(
+                        self._url,
+                        json=payload,
+                        headers={"Authorization": f"Bearer {self._api_key}"},
+                    )
+                response.raise_for_status()
+                result = response.json()
+                if not isinstance(result, dict):
+                    raise ValueError("Invalid completion response")
+                if observation is not None:
+                    observation.set_usage(result.get("usage"))
+                return result, round((perf_counter() - started) * 1000, 1)
+            except (httpx.HTTPError, ValueError) as exc:
+                raise UpstreamError("G1 LLM request failed") from exc
 
 
 @lru_cache

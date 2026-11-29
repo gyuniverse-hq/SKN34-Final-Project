@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { Fragment, lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Link,
   NavLink,
@@ -14,18 +14,18 @@ import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import {
   ApiError,
   api,
-  appStoreUrl,
-  arAppUrl,
   supabase,
   type CartLine,
   type Product,
   type ProductDiscoveryOrder,
 } from "./api";
-import { isStaffSession, signOut, STAFF_HOME } from "./auth";
+import { AppGuideButton } from "./AppGuide";
+import { isStaffSession, loginPath, signOut, STAFF_HOME } from "./auth";
 import { cartTotal, loadCart, saveCart } from "./cart";
 import { LoginPage } from "./Login";
 import { SignupPage } from "./Signup";
-import { StaffApp } from "./StaffApp";
+import { LookBanner } from "./LookBanner";
+const StaffApp = lazy(() => import("./StaffApp").then((module) => ({ default: module.StaffApp })));
 
 function money(n: number) {
   return `${n.toLocaleString("ko-KR")}원`;
@@ -34,13 +34,18 @@ function money(n: number) {
 function Shell({
   cartCount,
   email,
+  signedIn,
+  isStaff,
   children,
 }: {
   cartCount: number;
   email: string | null;
+  signedIn: boolean;
+  isStaff: boolean;
   children: React.ReactNode;
 }) {
   const navigate = useNavigate();
+  const location = useLocation();
   const [params] = useSearchParams();
   const query = params.get("q") ?? "";
   const [headerQuery, setHeaderQuery] = useState(query);
@@ -71,27 +76,25 @@ function Shell({
             <button type="submit" className="btn btn-sm">검색</button>
           </form>
           <nav className="site-nav" aria-label="주요 메뉴">
-            <NavLink to="/" end>
-              쇼핑
-            </NavLink>
             <NavLink to="/cart">
               장바구니
               {cartCount > 0 ? <span className="nav-count">{cartCount}</span> : null}
             </NavLink>
           </nav>
           <div className="site-actions">
-            <a
-              href={arAppUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="btn btn-sm btn-ar"
-            >
-              앱에서 AR 열기
-            </a>
-            {email ? <span className="account-email">{email}</span> : null}
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => void signOut()}>
-              로그아웃
-            </button>
+            {signedIn ? (
+              <>
+                {email && <span className="account-email" title={email}>{email}</span>}
+                {isStaff && <Link to={STAFF_HOME} className="btn btn-ghost btn-sm">관리자</Link>}
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => void signOut()}>
+                  로그아웃
+                </button>
+              </>
+            ) : (
+              <Link className="btn btn-sm" to={loginPath(`${location.pathname}${location.search}${location.hash}`)}>
+                로그인
+              </Link>
+            )}
           </div>
         </div>
       </header>
@@ -108,24 +111,19 @@ function Shell({
   );
 }
 
-function ArCta({ compact = false }: { compact?: boolean }) {
+function AppCta({ skin = false }: { skin?: boolean }) {
   return (
-    <aside className={`ar-strip${compact ? " is-compact" : ""}`}>
+    <aside className={`ar-strip is-compact${skin ? " skin-feature" : ""}`}>
       <div className="ar-strip-copy">
-        <strong>앱에서 AR 가상 메이크업</strong>
-        {!compact && (
-          <p>고른 립을 입술에 직접 바른 것처럼 보려면 VISHUE 앱 AR을 열어 주세요.</p>
-        )}
+        <strong>{skin ? "내 피부에 맞는 스킨케어" : "내 얼굴에서 보는 메이크업 컬러"}</strong>
+        <p>
+          {skin
+            ? "피부 분석과 맞춤 추천은 VISHUE 앱에서 확인할 수 있어요. 웹에서는 제품을 살펴보고 담아 보세요."
+            : "메이크업 컬러는 VISHUE 앱의 AR 카메라에서 비교할 수 있어요. 웹에서는 쇼핑을 이어가 보세요."}
+        </p>
       </div>
       <div className="ar-strip-actions">
-        <a href={arAppUrl} target="_blank" rel="noreferrer" className="btn btn-sm">
-          앱에서 AR 열기
-        </a>
-        {appStoreUrl ? (
-          <a href={appStoreUrl} target="_blank" rel="noreferrer" className="btn btn-ghost btn-sm">
-            스토어
-          </a>
-        ) : null}
+        <AppGuideButton kind={skin ? "skin" : "ar"} />
       </div>
     </aside>
   );
@@ -157,7 +155,7 @@ const SHOP_CHARTS = {
 } as const;
 
 const HOME_SHELVES = [
-  { key: "hot", title: "요즘 눈여겨볼 아이템", to: null },
+  { key: "hot", title: "지금 인기 있는 제품", to: null },
   { key: "makeup", title: SHOP_CHARTS.makeup, to: "/charts/makeup" },
   { key: "newArrivals", title: SHOP_CHARTS.new, to: "/charts/new" },
   { key: "skincare", title: SHOP_CHARTS.skincare, to: "/charts/skincare" },
@@ -181,8 +179,7 @@ function ProductCard({
       <div className="product-body">
         <span className="product-brand">{product.brand}</span>
         <span className="product-name">{product.name}</span>
-        <span className="product-price">{money(product.priceKRW)}</span>
-        {!compact && !!product.shades?.length && product.shades.length > 1 && (
+        {!!product.shades?.length && product.shades.length > 1 && (
           <span className="shade-row">
             {product.shades.slice(0, 5).map((s) => (
               <span
@@ -195,6 +192,7 @@ function ProductCard({
             <span className="shade-count">{product.shades.length}색</span>
           </span>
         )}
+        <span className="product-price">{money(product.priceKRW)}</span>
       </div>
     </Link>
   );
@@ -210,6 +208,7 @@ function ShopCategoryNav({ category, query = "" }: { category?: string | null; q
         <Link
           key={item.id}
           to={browseUrl(item.id, query)}
+          data-category={item.id}
           aria-current={category === item.id ? "page" : undefined}
         >
           {item.label}
@@ -329,16 +328,8 @@ function ShopHome() {
 
   return (
     <>
+      <LookBanner />
       <ShopCategoryNav />
-      <section className="shop-hero">
-        <div className="shop-hero-copy">
-          <p className="hero-kicker">FIND YOUR SHADE</p>
-          <h1>오늘 바르고 싶은<br />나만의 컬러</h1>
-          <p>나에게 어울리는 뷰티 아이템을 발견해 보세요.</p>
-          <Link to={browseUrl("lip")} className="btn hero-button">립 제품 보기</Link>
-        </div>
-        <div className="shop-hero-image" aria-hidden="true" />
-      </section>
       {(order.isPending || (!!ids && products.isPending)) && (
         <p className="state" role="status">추천 상품을 불러오는 중…</p>
       )}
@@ -353,9 +344,13 @@ function ShopHome() {
           const product = byId.get(id);
           return product ? [product] : [];
         });
-        return items.length > 0 && <ProductShelf key={key} title={title} to={to} products={items} />;
+        return (
+          <Fragment key={key}>
+            {key === "skincare" && <AppCta skin />}
+            {items.length > 0 && <ProductShelf title={title} to={to} products={items} />}
+          </Fragment>
+        );
       })}
-      <ArCta />
     </>
   );
 }
@@ -428,17 +423,25 @@ function Home() {
   if (query) filters.set("q", query);
   return (
     <section className="catalog" aria-labelledby="browse">
-      <div className="page-title">
-        <p className="eyebrow"><Link to="/">← 쇼핑 홈</Link></p>
-        <h1 id="browse" tabIndex={-1}>{query ? "검색 결과" : active?.label ?? "전체 상품"}</h1>
-      </div>
-      <ShopCategoryNav category={category} query={query} />
-      {query && (
-        <div className="catalog-filter-hint">
-          <span>{active ? `${active.label} · ` : ""}“{query}”</span>
-          <Link to={browseUrl(category)} className="btn btn-ghost btn-sm">검색어 지우기</Link>
+      <header className="catalog-header">
+        <Link to="/" className="catalog-back">← 쇼핑 홈</Link>
+        <div className="catalog-title-row">
+          <h1 id="browse" tabIndex={-1}>
+            {query ? (
+              <>
+                <span className="catalog-query">{query}</span>
+                <span className="catalog-title-suffix">검색 결과</span>
+              </>
+            ) : (
+              active?.label ?? "전체 상품"
+            )}
+          </h1>
         </div>
-      )}
+        {query && active ? (
+          <p className="catalog-context">{active.label} 카테고리에서 찾는 중</p>
+        ) : null}
+      </header>
+      <ShopCategoryNav category={category} query={query} />
       <PagedProductList path="/api/products" filters={filters.toString()} empty="표시할 상품이 없습니다." />
     </section>
   );
@@ -554,7 +557,7 @@ function ProductDetail({ onAdd }: { onAdd: (line: CartLine) => void }) {
                 장바구니
               </Link>
             </div>
-            <ArCta compact />
+            <AppCta skin={["skincare", "suncare"].includes(product.category)} />
           </div>
         </article>
       )}
@@ -565,10 +568,15 @@ function ProductDetail({ onAdd }: { onAdd: (line: CartLine) => void }) {
 function CartPage({
   lines,
   setLines,
+  signedIn,
+  ready,
 }: {
   lines: CartLine[];
   setLines: (lines: CartLine[]) => void;
+  signedIn: boolean;
+  ready: boolean;
 }) {
+  const navigate = useNavigate();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [orderId, setOrderId] = useState<string | null>(null);
@@ -585,7 +593,7 @@ function CartPage({
     try {
       const session = (await supabase.auth.getSession()).data.session;
       if (!session) {
-        setError("결제는 로그인이 필요합니다. 앱과 같은 계정으로 로그인해 주세요.");
+        navigate(loginPath("/cart"));
         return;
       }
       const body = {
@@ -677,54 +685,34 @@ function CartPage({
             <span>합계</span>
             <strong>{money(total)}</strong>
           </div>
-          <button
-            type="button"
-            className="btn btn-block"
-            disabled={busy || !lines.length}
-            onClick={() => void checkout()}
-          >
-            {busy ? "주문 생성 중…" : "주문하기"}
-          </button>
-          <p className="checkout-hint">
-            결제는 앱·기존 결제 흐름과 같습니다. 주문을 만든 뒤 안내에 따라 이어가세요.
-          </p>
+          {ready && !signedIn && lines.length ? (
+            <Link className="btn btn-block" to={loginPath("/cart")}>로그인하고 주문하기</Link>
+          ) : (
+            <button type="button" className="btn btn-block" disabled={!ready || busy || !lines.length} onClick={() => void checkout()}>
+              {busy ? "주문 생성 중…" : "주문하기"}
+            </button>
+          )}
           {error && <p className="form-error">{error}</p>}
           {orderId && (
             <p className="checkout-ok" role="status">
               주문이 생성되었습니다: <code>{orderId}</code>
             </p>
           )}
-          <ArCta compact />
+          <AppCta />
         </div>
       </div>
     </>
   );
 }
 
-function RequireAuth({
-  ready,
-  signedIn,
-  children,
-}: {
-  ready: boolean;
-  signedIn: boolean;
-  children: React.ReactNode;
-}) {
-  if (!ready) return <p className="boot-status" role="status">로그인을 확인하고 있습니다…</p>;
-  if (!signedIn) return <Navigate to="/login" replace />;
-  return children;
-}
-
 export function App() {
-  const navigate = useNavigate();
-  const location = useLocation();
   const [lines, setLinesState] = useState<CartLine[]>(() => loadCart());
   const [auth, setAuth] = useState({
     ready: false,
-    signedIn: false,
+    userId: null as string | null,
     email: null as string | null,
   });
-  const [role, setRole] = useState<"unknown" | "user" | "staff">("unknown");
+  const [staffAccess, setStaffAccess] = useState<{ userId: string; allowed: boolean } | null>(null);
 
   function setLines(next: CartLine[]) {
     setLinesState(next);
@@ -745,125 +733,84 @@ export function App() {
     } else setLines([...lines, line]);
   }
   const count = lines.reduce((n, l) => n + l.quantity, 0);
-  const onStaffPath =
-    location.pathname === STAFF_HOME || location.pathname.startsWith(`${STAFF_HOME}/`);
-  const roleReady = !auth.signedIn || role !== "unknown";
+  const signedIn = auth.userId !== null;
+  const roleReady = !signedIn || staffAccess?.userId === auth.userId;
+  const isStaff = signedIn && roleReady && staffAccess?.allowed === true;
 
   useEffect(() => {
     if (!supabase) {
-      setAuth({ ready: true, signedIn: false, email: null });
+      setAuth({ ready: true, userId: null, email: null });
       return;
     }
-    let alive = true;
-    void supabase.auth.getSession().then(({ data }) => {
-      if (!alive) return;
-      setAuth({
-        ready: true,
-        signedIn: !!data.session,
-        email: data.session?.user.email ?? null,
-      });
-    });
     const { data } = supabase.auth.onAuthStateChange((_event, session) => {
       setAuth({
         ready: true,
-        signedIn: !!session,
+        userId: session?.user.id ?? null,
         email: session?.user.email ?? null,
       });
-      if (!session) setRole("unknown");
+      if (!session) setStaffAccess(null);
     });
-    return () => {
-      alive = false;
-      data.subscription.unsubscribe();
-    };
+    return () => data.subscription.unsubscribe();
   }, []);
 
   useEffect(() => {
-    if (!auth.ready || !auth.signedIn) {
-      setRole("unknown");
-      return;
-    }
+    const userId = auth.userId;
+    if (!userId) return;
     let alive = true;
-    setRole("unknown");
     void isStaffSession()
-      .then((staff) => {
-        if (!alive) return;
-        setRole(staff ? "staff" : "user");
-      })
-      .catch(() => {
-        if (alive) setRole("user");
+      .catch(() => false)
+      .then((allowed) => {
+        if (alive) setStaffAccess({ userId, allowed });
       });
     return () => {
       alive = false;
     };
-  }, [auth.ready, auth.signedIn]);
+  }, [auth.userId]);
 
-  useEffect(() => {
-    if (!auth.signedIn || role === "unknown") return;
-    if (
-      role === "staff" &&
-      !onStaffPath &&
-      location.pathname !== "/login" &&
-      location.pathname !== "/signup"
-    ) {
-      navigate(STAFF_HOME, { replace: true });
-    }
-    if (role === "user" && onStaffPath) {
-      navigate("/", { replace: true });
-    }
-  }, [auth.signedIn, role, onStaffPath, location.pathname, navigate]);
-
-  if (auth.signedIn && !roleReady)
-    return <p className="boot-status" role="status">권한을 확인하고 있습니다…</p>;
+  const checkingAccount = !auth.ready || !roleReady;
+  const accountStatus = <p className="boot-status" role="status">계정을 확인하고 있습니다…</p>;
 
   return (
     <Routes>
       <Route
         path="/login"
         element={
-          <LoginPage
-            signedIn={auth.signedIn && roleReady}
-            isStaff={role === "staff"}
-          />
+          checkingAccount ? accountStatus : <LoginPage signedIn={signedIn} isStaff={isStaff} />
         }
       />
       <Route
         path="/signup"
         element={
           <SignupPage
-            signedIn={auth.signedIn && roleReady}
-            isStaff={role === "staff"}
+            signedIn={signedIn && roleReady}
+            isStaff={isStaff}
           />
         }
       />
       <Route
         path="/admin/*"
         element={
-          <RequireAuth ready={auth.ready} signedIn={auth.signedIn}>
-            {role === "staff" ? <StaffApp /> : <Navigate to="/" replace />}
-          </RequireAuth>
+          checkingAccount ? accountStatus : !signedIn ? <Navigate to="/login" replace />
+            : isStaff && auth.userId ? (
+              <Suspense fallback={accountStatus}><StaffApp userId={auth.userId} /></Suspense>
+            ) : <Navigate to="/" replace />
         }
       />
       <Route
         path="/*"
         element={
-          <RequireAuth ready={auth.ready} signedIn={auth.signedIn}>
-            {role === "staff" ? (
-              <Navigate to={STAFF_HOME} replace />
-            ) : (
-              <Shell cartCount={count} email={auth.email}>
-                <Routes>
-                  <Route path="/" element={<Home />} />
-                  <Route path="/charts/:kind" element={<ChartPage />} />
-                  <Route path="/products/:id" element={<ProductDetail onAdd={onAdd} />} />
-                  <Route
-                    path="/cart"
-                    element={<CartPage lines={lines} setLines={setLines} />}
-                  />
-                  <Route path="*" element={<Navigate to="/" replace />} />
-                </Routes>
-              </Shell>
-            )}
-          </RequireAuth>
+          <Shell cartCount={count} email={auth.email} signedIn={signedIn} isStaff={isStaff}>
+            <Routes>
+              <Route path="/" element={<Home />} />
+              <Route path="/charts/:kind" element={<ChartPage />} />
+              <Route path="/products/:id" element={<ProductDetail onAdd={onAdd} />} />
+              <Route
+                path="/cart"
+                element={<CartPage lines={lines} setLines={setLines} signedIn={signedIn} ready={auth.ready} />}
+              />
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </Shell>
         }
       />
     </Routes>

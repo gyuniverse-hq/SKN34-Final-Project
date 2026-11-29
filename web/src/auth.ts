@@ -2,6 +2,18 @@ import { ApiError, api, supabase } from "./api";
 
 /** Same-origin staff home (no second Vite port). */
 export const STAFF_HOME = "/admin";
+export const GOOGLE_RETURN_PATH = "vishue-web-google-return";
+
+export function shopReturnPath(value: string | null): string {
+  if (!value || /[\\\u0000-\u0020]/.test(value)) return "/";
+  const path = value.split(/[?#]/, 1)[0];
+  return /^\/(?:cart|(?:products|charts)\/[^/]+)?$/.test(path) ? value : "/";
+}
+
+export function loginPath(returnTo: string): string {
+  const destination = shopReturnPath(returnTo);
+  return destination === "/" ? "/login" : `/login?${new URLSearchParams({ returnTo: destination })}`;
+}
 
 export type StaffMe = {
   userId: string;
@@ -54,14 +66,18 @@ export async function signInWithEmail(email: string, password: string) {
 }
 
 /** Opens Google OAuth in the same tab; returns when redirect begins. */
-export async function signInWithGoogle() {
+export async function signInWithGoogle(returnTo: string) {
   if (!supabase) throw new Error("not_configured");
   const redirectTo = `${window.location.origin}/login`;
+  sessionStorage.setItem(GOOGLE_RETURN_PATH, shopReturnPath(returnTo));
   const { error } = await supabase.auth.signInWithOAuth({
     provider: "google",
     options: { redirectTo, skipBrowserRedirect: false },
   });
-  if (error) throw error;
+  if (error) {
+    sessionStorage.removeItem(GOOGLE_RETURN_PATH);
+    throw error;
+  }
 }
 
 export async function signUpWithEmail(email: string, password: string) {
