@@ -1,4 +1,3 @@
-import { signupAgreement } from "../../constants/signupAgreement";
 import { useState, type FormEvent } from "react";
 import { Link, Navigate, useNavigate, useSearchParams } from "react-router";
 import {
@@ -16,6 +15,7 @@ import {
   STAFF_HOME,
   verifySignupCode,
 } from "./auth";
+import { signupAgreement } from "./signupAgreement";
 
 const MIN_CODE_LENGTH = 6;
 
