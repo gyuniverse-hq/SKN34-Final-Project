@@ -1,0 +1,89 @@
+{
+  "policy_version": 1,
+  "schema": "public",
+  "reviewed_revision": "0044",
+  "status": "draft_for_team_review_read_only",
+  "groups": [
+    {
+      "kind": "runtime",
+      "treatment": "preserve",
+      "reason": "운영 사용자·회원·결제·추천·평가·관리 기록. 0행이어도 보호 대상. look_posts는 마이그레이션 예시와 사용자 게시물이 섞이는 테이블이며 일반 동기화 금지.",
+      "tables": [
+        "account_deletion_jobs", "admin_audit_log", "ar_activity_events",
+        "ar_recommendation_candidates", "ar_recommendation_impressions", "ar_recommendation_requests",
+        "cart_recommendation_impressions", "cart_recommendation_visits", "eval_runs",
+        "lip_eval_slots", "look_post_reports", "look_post_votes", "look_posts", "members",
+        "order_lines", "orders", "product_admin_state", "recommendation_candidates",
+        "recommendation_impressions", "recommendation_requests", "reward_attendance",
+        "reward_coupons", "skincare_recommendation_events", "staff_roles", "user_behavior_events"
+      ]
+    },
+    {
+      "kind": "system",
+      "treatment": "check_only",
+      "reason": "마이그레이션 버전 및 변경 불가 이관 보관본. 일반 행 적재 프로세스로 변경하지 않음.",
+      "tables": ["alembic_version", "recommendation_legacy_archive"]
+    },
+    {
+      "kind": "data",
+      "treatment": "manual_review",
+      "reason": "AI-Hub 데이터의 이용·공유·운영 범위에 대한 기록 확인 필요. 1단계는 지문 비교만, 행 내용 추출·패키지 생성·자동 반영 금지.",
+      "tables": [
+        "aihub_claim_review", "aihub_dataset_release", "aihub_document_block",
+        "aihub_document_extraction", "aihub_ingredient_mention", "aihub_knowledge_document",
+        "aihub_knowledge_document_file", "aihub_qa_case", "aihub_qa_case_raw", "aihub_qa_source_link",
+        "aihub_quote_alignment", "aihub_rag_chunk", "aihub_rag_embedding", "aihub_skin_concern", "aihub_skin_type"
+      ]
+    },
+    {
+      "kind": "data",
+      "treatment": "manual_review",
+      "reason": "rec_mapping.runtime_enabled는 운영에서 전환될 수 있고 skincare_serving은 파생 결과. 변경 시 컬럼 소유권과 파생값 처리 계약 별도 확인.",
+      "tables": ["rec_mapping", "skincare_serving"]
+    },
+    {
+      "kind": "data",
+      "treatment": "manual_review",
+      "reason": "레거시 룩·매장 카탈로그 및 립 평가 상품. 기존 API/평가 계획 영향과 관리 주체 확인 전 자동 반영 제외.",
+      "tables": ["looks", "look_items", "stores", "lip_eval_products"]
+    },
+    {
+      "kind": "data",
+      "treatment": "candidate",
+      "reason": "검토된 공통 카탈로그·룩·메이크업 해결 자료. 비교 대상 후보 분류이며 반영 승인을 의미하지 않음.",
+      "tables": [
+        "products", "shades", "makeup_looks", "youtube_videos", "look_video_tags",
+        "look_ar_settings", "look_products", "makeup_troubleshooting_problem",
+        "makeup_troubleshooting_problem_evidence", "makeup_troubleshooting_release",
+        "makeup_troubleshooting_situation", "makeup_troubleshooting_situation_evidence",
+        "makeup_troubleshooting_source", "raw_yt_product", "raw_yt_product_mention",
+        "yt_catalog_product_link", "yt_oy_product_match"
+      ]
+    },
+    {
+      "kind": "data",
+      "treatment": "candidate",
+      "reason": "올리브영·공식몰·MFDS·성분 사전 및 카탈로그 수집/검수 원천 데이터. 변경 시 접근 권한·수집 이력·원본 보존 검토.",
+      "tables": [
+        "cosing_function", "cosing_ingredient_lookup", "function_concern", "ingredient_function",
+        "oy_catalog_category_rule", "oy_mfds_ingredient_map", "raw_mfds_ingredient",
+        "raw_official_product", "raw_official_product_option", "raw_oy_brand", "raw_oy_category",
+        "raw_oy_crawl_log", "raw_oy_crawl_run", "raw_oy_finish_type", "raw_oy_image",
+        "raw_oy_image_applied", "raw_oy_ingredient", "raw_oy_option_color", "raw_oy_option_finish",
+        "raw_oy_option_ingredient", "raw_oy_price_snapshot", "raw_oy_product", "raw_oy_product_notice",
+        "raw_oy_product_option", "raw_oy_product_texture", "raw_oy_review_ai_feature",
+        "raw_oy_review_summary", "raw_oy_review_survey", "raw_oy_skincare_attr", "raw_oy_supplier",
+        "raw_oy_survey_answer", "raw_oy_survey_question", "raw_oy_texture_type"
+      ]
+    },
+    {
+      "kind": "data",
+      "treatment": "candidate",
+      "reason": "추천 근거/분류/성분 연결 데이터. 실제 변경 반영 전 rec_mapping 및 skincare_serving 의존성·파생 갱신 검토.",
+      "tables": [
+        "rec_concern", "rec_concern_match", "rec_evidence", "rec_ingredient_dictionary",
+        "rec_ingredient_link", "rec_mapping_evidence", "rec_mapping_ingredient"
+      ]
+    }
+  ]
+}
