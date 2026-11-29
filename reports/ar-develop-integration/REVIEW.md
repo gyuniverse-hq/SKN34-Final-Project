@@ -1,190 +1,145 @@
-# PR #246 로컬 통합 후보 — 독립 코드 리뷰 안내
+# PR #246 통합 후보 — 최신 develop 추가 반영 검토 보고서
 
-작성일: 2026-11-29 (Asia/Seoul). 공유 브랜치: `chore/ar-agent-develop-integration`.
+검증 완료일: 2026-11-30 (Asia/Seoul). 공유 브랜치: `chore/ar-agent-develop-integration`.
 
-이 문서는 G1~G8 develop과 PR #246의 기존 기능을 통합한 후보의 공유용 요약이다. G9 신규 구현, 최신 develop 추가 병합, PR 생성·변경 또는 배포를 수행한 기록이 아니다. 비공개 원문, 테스트 계정·대화 식별자, 인증 정보, 로컬 사용자 경로 및 원본 대용량 증빙은 포함하지 않는다.
+**PR #310이 포함된 develop을 기존 AR/G1~G8 후보에 추가 통합했다.** 제품 통합 commit은 `15fb868c531ac943683c527bc0f23264a45fe488`이다. 공유 보고서는 그 위에 문서 commit 하나로 반영한다. 양쪽 이력을 보존했으며 G9 신규 기능이나 기존 T02~T05 품질 개선은 구현하지 않았다.
 
-**제품 통합 후보는 `70d0a255`이며, 공유 브랜치에는 그 위에 이 보고서만 담은 문서 커밋 하나가 추가된다.** 실제 서비스 최초 평가는 PASS 2 / FAIL 5 / BLOCKED 5다. 이후 기준선 비교에서 통합 신규 회귀로 확정된 항목은 없었지만, 기존 실패·미확정 원인·실기기 미검증이 남아 있다. 전체 서비스 통과 또는 배포 준비 완료로 해석하지 않는다.
+자동 검사에서 남은 실패는 실행 환경·시험 구성 문제를 해결해 재검증했다. 최초 실패 기록은 보존했으며, 이미 통과한 사례를 불필요하게 반복하지 않았다. **최초 실제 서비스 평가 PASS 2 / FAIL 5 / BLOCKED 5는 변경하지 않는다. T11 원인은 UNCONFIRMED이며 실제 얼굴·음성 종단 검증은 남아 있다.** 자동 회귀 완료를 실제 서비스 전체 통과나 배포 준비 완료로 해석하지 않는다.
 
-## 1. 고정 기준과 커밋 범위
+## 1. 기준·이력·보존
 
-| 항목 | SHA / 상태 |
+| 항목 | 값 |
 |---|---|
-| A: 일반 LLM 비교 기준 develop | `1c2e00ab8fd43dce72fd3b782abe289802e76798` |
-| B: AR 비교 기준 PR #246 | `2741544f36941958bb408c4ef036feab6eec1583` |
-| 공통 조상 A/B | `991dd634dba33b99ceeb1c03de4dd8d921ce07f9` |
-| C: 검증한 제품 통합 후보 | `70d0a25562920a6b3b925af7844f6aa1a316c99d` |
-| C의 첫 번째 / 두 번째 부모 | B / A |
-| C와 A의 이력 차이 | C Ahead 24 / Behind 0 |
-| C와 B의 이력 차이 | C Ahead 42 / Behind 0 |
-| 공유 문서 커밋 | C 바로 위, 이 파일 하나만 추가. 제품 코드 차이 없음 |
-| push 준비 시 원격 develop | `a6657c6d89b201496f01e46e7e06f9054b2b5a86` |
-| push 준비 시 원격 PR #246 | B 유지, Draft / open / 미병합 |
+| 추가 통합 전 공유 HEAD | `448313365a770f1c337ac0c0d90fb8ea4b72991b` |
+| 추가 반영 develop | `a6657c6d89b201496f01e46e7e06f9054b2b5a86` — PR #310 관리자 운영 상태·Langfuse |
+| 원격 PR #246 기준 | `2741544f36941958bb408c4ef036feab6eec1583` |
+| 제품 통합 commit | `15fb868c531ac943683c527bc0f23264a45fe488` |
+| 통합 commit의 두 부모 | `44831336` / `a6657c6d` |
+| 제품 통합 commit의 develop 대비 | Ahead 26 / Behind 0 |
+| 보고서 공유 commit | 위 제품 commit 바로 다음의 문서 변경 하나. 제품 코드 차이 없음 |
+| 최초 제품 검증 기준 | develop `1c2e00ab`, AR `2741544f`, 통합 `70d0a255` |
+| 원래 checkout | 기존 브랜치·HEAD와 미커밋 상태 119개 보존. 추적 변경 51 / 미추적 항목 68, 정규화 항목 차이 0 |
 
-커밋 수에는 merge commit이 포함된다. 문서 커밋을 포함한 공유 HEAD의 Ahead 수는 위 제품 후보보다 각각 1개 많다. 새 develop의 PR #310 관리자 챗봇 운영 상태·Langfuse 변경은 이 후보에 추가 통합하지 않았다. 원격 브랜치를 검토할 때 현재 develop과의 차이를 이 고정 A/C 비교와 혼동하지 않는다.
+현재 독립 통합 브랜치에서 일반 merge했다. rebase, force push, reset --hard를 사용하지 않았다. PR #246 원격 브랜치·develop 변경, 신규 PR 생성 및 배포는 하지 않는다. 최초 평가 보고서와 원본 로그는 해시를 대조해 그대로 보존했다.
 
-원래 개발 checkout의 변경 상태는 초기와 동일한 Git status 옵션으로 119개(추적 변경 51 / 미추적 항목 68)이며, 정규화 항목 차이는 0이다. 원래 브랜치·HEAD를 유지했다. 폴더 단위 미추적 항목 수와 개별 파일 수는 다르다.
+공유 commit에는 이 요약만 추가한다. 계정·대화 식별자, 인증값, 로컬 사용자 경로, 비공개 원문, 원본 이벤트·화면·모델 payload, 도구 바이너리·대용량 로그는 새로 커밋하지 않는다. 로컬 검증 결과와 실패 원본을 삭제하거나 기대값을 바꾸지 않았다.
 
-## 2. 통합 변경과 우선 리뷰 지점
+## 2. 충돌 해결과 자동 병합 계약
 
-PR HEAD에서 독립 worktree·통합 브랜치를 만들고 A를 merge했다. rebase·force push·reset --hard 없이 양쪽 부모 이력을 유지했다. 통합 시 텍스트 충돌은 [chat_service.py](../../backend/chatbot/app/services/chat_service.py)의 `route_intent()` 한 곳이었다.
+6개 파일의 텍스트 충돌을 역할별로 해결했다. 파일 전체를 ours/theirs로 선택하지 않았다.
 
-- PR의 `ar_command`와 AR control 화면을 AR 전문 경로로 우선 분류한다.
-- 이어서 develop의 보호 동작 판별과 G8 검색 조건 변경 예외를 유지한다.
-- 일반 상담이 AR 명령을 발급하거나 AR 변경 작업이 G8 read 재시도에 들어가지 않도록 경계를 유지한다.
-- 파일 전체를 ours/theirs로 선택하지 않았다. G8 부모 그래프·세션과 AR Agent·Redis 후속 문맥·비동기 ACK를 함께 연결했다.
-
-관련 공통 파일은 [config.py](../../backend/chatbot/app/core/config.py), [chat.py](../../backend/chatbot/app/schemas/chat.py), [supervisor.py](../../backend/chatbot/app/schemas/supervisor.py), [types/index.ts](../../types/index.ts), `lib/i18n/{en,ko,ja,zh,flows}.ts`다. 양쪽 번역 키 누락 0을 확인했다. Feature Flag 기본값을 바꾸지 않았다.
-
-직접 추가한 [test_ar_g8_integration.py](../../backend/chatbot/tests/test_ar_g8_integration.py)의 8개 회귀 테스트는 G8 ON/OFF의 일반 상담·AR 분리, ACK 전 awaiting_app_ack, 중복 계획 방지, AR 실패에 대한 G8 read 재시도 미적용을 확인한다. 기존 기대값을 완화하거나 테스트를 삭제하지 않았다.
-
-독립 리뷰에서는 다음 연결을 함께 확인한다.
-
-| 기능 | 코드·확인 경계 |
+| 파일 | 해결 내용 |
 |---|---|
-| 일반 상담·G8 | `ChatService._answer` → consultation intent → parent graph → 기존 전문 서비스. 작업 ID·의존 관계·선택 결과·조건 변경 보존 |
-| G7 | ConversationService·Repository·Checkpoint, memory owner/consent fence, 회원 탈퇴 계약. 단순 저장과 실제 기억 조회·전문 입력 반영을 구분 |
-| AR | `route_intent` → Supervisor → `ArControlAgent.plan` → `ar_control`, 실제 Catalog 검증 및 stateVersion 계약 |
-| ACK | `acknowledge_ar`의 async 호출·owner/session/command 검증, 중복·실패 처리. proposed를 실제 렌더 성공으로 취급하지 않음 |
-| 앱 AR | `hooks/useArCommand.ts`, `lib/arControl.ts`, `lib/arCommandAck.ts`, 제품/영상 룩의 별도 store·렌더 경계 |
-| 상품 식별 | productId·shadeId·판매 optionId를 구분. 카드·상세·장바구니·AR 연결 시 서로 대체하지 않음 |
-| 음성 | 전사 client/service/router와 `hooks/useArVoice.ts`. 취소·화면 이탈·TTS 중단 및 기기 권한 |
+| [llm_client.py](../../backend/chatbot/app/clients/llm_client.py) | choose_ar_control, ar_feedback 옵션, 공유 AR client 유지. 일반 complete/tools의 model·토큰 사용량 관측 결합. private observation은 provider payload에 포함하지 않음 |
+| [main.py](../../backend/chatbot/app/main.py) | voice·chat_ops 라우터, 운영 middleware, Langfuse 종료 및 기존 graph/Redis/DB 정리 모두 유지 |
+| [chat router](../../backend/chatbot/app/routers/chat.py) | trace_chat_request와 AR reply·비동기 ACK await, G7 인증·삭제·소유권 경계 모두 유지 |
+| [uv.lock](../../backend/chatbot/uv.lock) | av·websockets와 Langfuse·OpenTelemetry 잠금을 함께 보존. offline lock check PASS, 95개 패키지. 무관한 버전 업그레이드 없음 |
+| [Compose](../../infra/compose/compose.yaml) | STT/TTS와 Langfuse·운영 token 환경 설정 모두 유지 |
+| [Helm values](../../infra/helm/vishue/values.yaml) | STT/TTS와 Langfuse base URL 설정 모두 유지 |
 
-## 3. 자동 검증 이력
+자동 병합된 공통 파일은 `.env.example`, chatbot config·pyproject, 배포 문서, 웹 인증 등을 검토했다. 기존 AR 강도·상태·ACK 계약과 G7/G8 Feature Flag 기본값을 유지했다. 기존 AR/G8 통합 시험 8개도 변경하지 않았다.
 
-아래는 동일 C 제품 소스에 대해 이전 단계에서 실제 실행한 결과다. 반복 실행 결과를 합산하지 않으며, 앱/서버 단위 시험을 실제 얼굴·모델 품질 통과로 계산하지 않는다.
+웹 약관에서는 **새 통합 누락**을 확인해 수정했다. 기존 웹은 공용 약관을 사용했지만 PR #310이 만든 웹 전용 사본에는 AR 음성의 OpenAI 전송 안내가 없었다. [web signupAgreement](../../web/src/signupAgreement.ts)에 기존 문장만 복원했다. 정책을 추가하거나 약관 버전을 변경하지 않았으며, 앱·웹·API의 버전 `2026-11-27`을 유지했다. 앱·웹 사본 비교는 복원 전 불일치/복원 후 일치이고, 차이 키는 consent.termsText 하나다. [새 Jest 검사](../../__tests__/signupAgreement.test.ts)가 공유 한국어 약관의 일치를 검증한다.
 
-| 검사 | 상태 | 기록된 결과 |
+추가 반영의 단독 변경 파일 144개는 해당 부모의 Git blob과 모두 일치한다. 공통 수동 해결·약관 복원·공유 보고서는 이 비교에서 별도로 취급했다. 이는 앞선 독립 리뷰의 225개 비교와 다른 기준 범위이며, 그 리뷰 결과를 재측정한 숫자가 아니다.
+
+## 3. AR ACK·LLM·관측 보존 근거
+
+[새 통합 회귀 시험](../../backend/chatbot/tests/test_ar_observability_integration.py)은 9개 사례다. 기존 AR/G8 8개 및 PR #310 Langfuse 3개와 함께 20 PASS를 확인했다.
+
+- 실제 FastAPI HTTP 경로에서 AR proposal·동일 요청 중복 방지·ACK coroutine의 await를 검사했다. proposed/awaiting_app_ack를 실제 렌더 성공으로 바꾸지 않는다.
+- `/chat/ar-control/reply`, `/chat/acks`, 음성 API를 보존했다. ACK와 reply 함수 AST는 이전 공유 후보와 동일하다.
+- 일반 complete/tools는 model·숫자 사용량을 관측한다. 실제 Langfuse SDK의 in-memory exporter에서 원문·응답·인증값·예외 원문이 속성이나 이벤트로 나가지 않음을 검사했다.
+- OFF, ON, SDK 시작 실패, SDK update/end 실패에서도 상담·AR proposal 및 ACK가 유지됨을 확인했다. 실제 Langfuse Cloud에 테스트 데이터를 보내지 않았다.
+- AR chooser에는 generation span을 새로 추가하지 않았다. feedback endpoint의 관측 범위도 확장하지 않았다. 이 경로의 미관측을 임의로 기능 확대하여 채우지 않았다.
+- AR 공유 client 및 ar_feedback reasoning 옵션, 일반 Tool 호출의 store/parallel-tool 계약을 보존했다. 관련 잠금은 av 19.0.2, websockets 17.3, Langfuse 5.2.0, OpenTelemetry SDK 1.45.1이다.
+
+G7 보호는 기존 자동 회귀와 실제 전용 DB의 migration·소유권 삭제·Redis 복구로 확인했다. G8·AR의 기존 테스트 통과 기록을 유지했고, 관측 추가를 이유로 AR 변경 작업에 G8 읽기 재시도를 적용하지 않았다.
+
+## 4. 자동 검증 최종 결과
+
+재개 후 이미 통과한 앱·관리자·웹·정적 검사를 반복하지 않았다. 최초 전체 실행과 필요한 사례별 재실행을 합산한 **커버리지 판정**이다. 같은 시험의 반복 PASS를 더하지 않으며, 새 단일 전수 실행 결과라고 표기하지 않는다.
+
+| 검사 | 최종 상태 | 실제 결과·범위 |
 |---|---|---|
-| 앱 TypeScript·Lint | PASS | 기존 전체 검사 및 보완 검사 exit 0 |
-| 앱 전체 Jest | PASS / SKIP | 117 suites, 1,498 PASS / 60 SKIP / 0 FAIL |
-| 앱 보완 집중 Jest | PASS | 20 suites, 516 PASS, 41.44초. 상담·복원·기억·AR 명령/ACK·음성 hook·영상 룩 포함 |
-| API 전체 pytest | PASS / SKIP | Linux 727 PASS / 15 SKIP / 0 FAIL / 0 ERROR |
-| 챗봇 전체 pytest | PASS / SKIP | Linux 2,013 PASS / 36 SKIP / 0 FAIL / 0 ERROR |
-| 챗봇 보완 집중 pytest | PASS / SKIP | 11개 모듈, 488 PASS / 8 SKIP / 0 FAIL, 12.91초 |
-| 보완 pytest skip | SKIP | AR 실제 모델 opt-in 7개, G2 실제 모델/Catalog opt-in 1개. 표식·기대값을 변경하지 않음 |
-| API/챗봇 Ruff·format·계층 | PASS | 양쪽 서비스 및 Linux 재검증 |
-| DB migration·Checkpoint·삭제 | PASS | API head 0044, chatbot 0005_g7_memory_settings, checkpoint migration 10개. 전용 DB의 G7·소유권 삭제 HTTP 연동 포함 |
-| API·챗봇 Docker build | PASS | 검증 이미지 빌드. 배포 실행 아님 |
-| Compose·Helm·인프라 정적 검사 | PASS / SKIP | Compose config, Helm local/prod, Terraform fmt/init/validate. 일부 외부 schema는 기존 조건부 skip |
-| Expo 의존성 검사 | FAIL(기존) | 권장 버전 불일치 21개. package/lock은 B와 동일하며 일괄 업데이트하지 않음 |
-| 실제 계정 삭제·실제 기기 음성/얼굴 종단 | NOT_RUN / BLOCKED | 자동 HTTP 삭제 회귀와 실제 사용자 계정 삭제를 구분 |
+| 앱 TypeScript·Lint | PASS | 추가 통합 앱 소스로 exit 0 |
+| 앱 전체 Jest | PASS / SKIP | 118 suites, 1,499 PASS / 60 SKIP / 0 FAIL |
+| 관리자 lint·typecheck·test·build | PASS | 6 test files / 23 tests |
+| 웹 build | PASS | 관리자 의존성 설치 완료 후 같은 코드로 재실행 |
+| API/챗봇 Ruff·format·계층 | PASS | 최초 통합 실행에서 모두 통과, 제품 변경 없어 재개 시 반복 안 함 |
+| uv frozen sync·lock 정합성 | PASS | 양쪽 frozen 설치, chatbot offline lock check |
+| API migration·모델 | PASS | head 0044, 모델 차이 없음. 전용 G7 삭제 DB migration도 완료 |
+| chatbot migration·Checkpoint·모델 | PASS | head 0005_g7_memory_settings, checkpoint migration 10개, 모델 차이 없음 |
+| G7 DB·Redis·음성 잔여 재검증 | PASS | localhost/ENV 차이로 남았던 migration 3·소유권 삭제 32·Redis 복구 1·음성 offer 2, 총 38 PASS |
+| 챗봇 전체 회귀 커버리지 | PASS / SKIP | 최종 2,032 PASS / 36 SKIP. 최초 1,988 PASS·36 SKIP·9 FAIL·35 ERROR를 보존하고, 필요한 재검증으로 44개 실패/오류를 해소 |
+| API 전체 회귀 커버리지 | PASS / SKIP | 최종 736 PASS / 15 SKIP. 완료된 전수 실행 734 PASS·15 SKIP·2 FAIL + 환경 오류 2개 동일 바이트 재실행 PASS |
+| ACK·관측 집중 회귀 | PASS | 20 PASS. 기존 통합 8 + 신규 9 + Langfuse 3 |
+| 관리자 평가 publish 계약 | PASS | 2 PASS |
+| 실제 API payload → G8 recipe 계약 | PASS | API JUnit의 실제 시험 payload를 연결해 1 PASS. 모델·Catalog 데이터는 시험 대역 |
+| API Docker build | PASS(기존 실행) | 추가 통합 소스로 완료한 기존 build 로그 보존. 복구 후 반복하지 않음 |
+| chatbot·관리자 Docker build | PASS | 복구 후 남은 두 build 완료. 레지스트리 push·배포 아님 |
+| Compose·Helm local/prod | PASS | 배포 없이 정적 검증 |
+| Gitleaks | PASS | 두 부모 이력 724 commits, stage diff, 실제 제품 merge의 first-parent diff 모두 발견 0. 공유 보고서는 별도 검사 |
+| Expo 권장 버전 | 기존 FAIL 유지 / 이번 NOT_RUN | 기존 불일치 21개. 일괄 의존성 업데이트 안 함 |
+| 실모델·실제 카메라·native 음성 종단 | NOT_RUN / BLOCKED | 신규 유료 호출 0회 / 비용 $0. 기존 실기기 미검증 유지 |
 
-push 직전 재검사 결과는 이 문서의 최종 검사 절을 따른다. 위 과거 전체 pytest·Docker 검사를 이번 공유 준비에서 다시 실행했다고 표기하지 않는다.
+SKIP은 기존 opt-in 모델/Catalog·추가 DB 설정·로컬 검수 자료 등 조건에 따른 것이다. 유료 평가 opt-in을 켜거나 기존 skip 표식을 바꾸지 않았다. 위 focused/bridge/평가 숫자는 전체 suite 합계에 중복 가산하지 않는다.
 
-## 4. 최초 실제 서비스 평가 — 상태 유지
+실행 중 확인한 환경·시험 구성 문제와 조치:
 
-실제 웹·API·DB·대표 모델로 실행한 최초 결과다. 카메라 영역은 로딩/검은 화면으로 실제 얼굴 추적·렌더 완료를 확인하지 못했다. 색상칩 상태·snapshot/ACK 대역과 실제 얼굴 결과를 구분했다.
+1. 최초 전용 DB/Redis의 Docker DNS 이름은 G7 파괴적 시험의 localhost 보호 조건을 충족하지 않았다. 새 runner와 Redis가 전용 PostgreSQL의 네트워크 namespace만 공유하도록 구성했다. guard·테스트 기대값을 완화하지 않았다. ENV도 CI 기본인 local로 맞춰 기존 음성 제한을 유지했다.
+2. 신규 시험의 초기 내부 진단 노출 가정·SDK fixture 재사용·lazy route 조회·sessionId 누락은 실제 schema/client 계약에 맞게 수정하고 같은 보존 조건을 재검증했다. 기존 제품 시험은 바꾸지 않았다.
+3. API lip 평가 시험 2개는 source 옆에 임시 폴더를 생성해 읽기 전용 mount에서 실패했다. 원본 파일을 컨테이너의 쓰기 가능한 임시 경로에 바이트 동일 복사해 두 사례만 재실행했다. 원본 테스트·기대값 변경 없음.
+4. 웹은 관리자 source를 참조한다. 최초 병렬 설치 중 관리자 의존성이 준비되기 전 build가 실패했고, 준비 후 같은 코드로 통과했다. 실행기 출력 인코딩 오류도 기록을 보존했다.
 
-| ID | 최초 상태 | 입력·관찰 요약 |
+## 5. 최초 실제 서비스 평가와 T11
+
+최초 평가 기록은 수정하지 않았다. 아래 결과는 실제 웹·API·DB·대표 모델 검증 당시의 결과이며 추가 자동 시험 PASS로 소급 변경하지 않는다.
+
+| 사례 | 최초 상태 | 남은 내용 |
 |---|---|---|
-| T01 | PASS | 2만원 이하 매트 립 추천 → 상품·호수 선택 → 3만원 이하로 변경. 매트 조건 유지, 카드·후속 응답 확인 |
-| T02 | FAIL | 선택 상품의 향료·근거 질문이 부모 계획 검증에서 명확화 응답으로 거부됨. 별도 일반 지식 상담은 근거 4개 표시 성공 |
-| T03 | FAIL | celebrity 룩 검색은 빈 결과. 일반 데일리 룩 3개 검색 성공 후 선택 룩 단계별 안내는 재검색 빈 결과, 등록 제품 후속은 상품 조건 재질문 |
-| T04 | FAIL | 실제 로그인·동의·대화 저장·재접속 복원·기억 승인 저장 성공. 저장된 피부 기억을 이용한 후속 상품 추천에서는 실제 기억 활용 증거 없음 |
-| T05 | FAIL | 건조/들뜸 설명과 2만원 이하 크림 복합 요청에 근거·옵션은 반환했으나 세럼/로션/토너 포함. 예산 변경과 원인 설명 철회를 함께 요청하자 계획 거부 |
-| T06 | BLOCKED | 일반 카드의 상품·셰이드가 AR 진입까지 유지됨. 실제 얼굴 도포 미확인 |
-| T07 | PASS | AR 자연어가 Supervisor→AR Agent→ar_control을 호출. proposed / awaiting_app_ack이며 실행 전 성공을 확정하지 않음 |
-| T08 | BLOCKED | 색상칩에서 상대 강도와 “조금 더”, APPLIED ACK·Redis 후속 문맥 확인. 실제 얼굴 강도는 미확인 |
-| T09 | BLOCKED | 영상 룩 AR에서 상품 AR로 전환 시 모드·강도 UI 분리. 실제 얼굴 레이어 격리는 미확인 |
-| T10 | BLOCKED | 실제 HTTP 중복·상충 요청·ACK·guest/invalid auth 등 보조 계약 10개 PASS. 실제 기기 렌더 실패·상태 충돌·Outbox 네트워크 유실은 미검증 |
-| T11 | FAIL | AR 뒤로가 홈으로 이동. AI/최근 상담에서 원래 방과 후속 상담은 복원 가능. 기존 방 context/version은 AR 전후 동일 |
-| T12 | BLOCKED | 웹은 음성 미지원 안내·마이크 비활성. native STT→AR→TTS→중단 실제 종단 미실행 |
+| T01 상품 추천·선택·조건 변경 | PASS | 기존 보존 |
+| T02 성분 후속·근거 | FAIL | 기존 develop의 부모 계획 거부를 기록 출력 고정 A/C 비교로 재현. 별도 지식 상담 성공과 분리 |
+| T03 룩 후속·등록 제품 | FAIL | 기존 전문 진입·검색 범위 문제. 선택 참조는 유지되나 기대한 전문 결과 미완료 |
+| T04 저장·기억 활용 | FAIL | 저장·복원·동의는 성공. 기존 프런트 룩 오분류로 구조화 기억 조회에서 제외된 요청은 미수정 |
+| T05 복합 조건·철회 | FAIL | 기존 제품 종류 조건 범위와 충돌 계획 거부. 이번에 품질 개선 안 함 |
+| T06 상품 카드 → AR 실제 적용 | BLOCKED | ID 전달은 확인, 얼굴 도포 미확인 |
+| T07 AR 전문 실행 | PASS | Supervisor→AR Agent→ar_control 보존 |
+| T08 상대 강도·후속 | BLOCKED | 색상칩·Redis 증거와 실제 얼굴 강도를 구분 |
+| T09 영상/제품 AR 격리 | BLOCKED | 모드·UI와 실제 얼굴 레이어를 구분 |
+| T10 실패·중복·ACK | BLOCKED | 프로토콜 보조 시험과 실제 기기·네트워크 유실 복구를 구분 |
+| T11 일반 상담 복귀 | FAIL / 원인 UNCONFIRMED | 최초 홈 복귀 관찰, 기존 방 상태 손실은 관찰 안 됨 |
+| T12 STT→AR→TTS·중단 | BLOCKED | 웹 음성 제한 및 native 실기기 종단 미실행 |
 
-최초 합계 **PASS 2 / FAIL 5 / BLOCKED 5**를 유지한다. 보완 시험의 분기 PASS를 전체 사례 PASS로 소급 반영하지 않았다.
+T11 추가 시도는 B/통합본의 실제 프런트엔드를 별도 포트에서 실행하고, 유료 호출을 피하도록 Catalog/chat HTTP만 기록 재생했다. 빈 화면·Metro context 오류와 재시도 navigation timeout으로 앱 진입 자체가 막혔다. 유효한 navigation stack·진입/종료 route·conversationId 비교를 새로 확보하지 못해 **UNCONFIRMED를 유지한다.** 실제 renderer 성공·인증·전체 서비스 A/B 재현으로 주장하지 않는다.
 
-실제 환경은 분리된 API/chatbot/PostgreSQL/Redis/frontend였다. API 0044, chatbot 0005, 상품 9,035·셰이드 11,231, RAG 임베딩 36,040·chunk 36,167개, style 룩 73·celebrity 34개를 사용했다. G1/G5/G7 persistence·memory·structured-memory·owner-deletion-guard/G8 ON, ENV local이었다. G5 local sources ON, skincare refresh OFF였다. 원본 데이터·RAG 문장·계정 데이터는 이 공유 문서에 첨부하지 않는다.
+기존 navigation back으로 원래 화면에 돌아오는지 확인하는 작업과, AR 체험 결과를 원래 상담에 전달하는 G9c 신규 계약은 별개다. 기존 복귀 문제를 자동으로 신규 G9 범위에 넘기지 않았다.
 
-최초 모델 호출은 gpt-6-luna 35회, gpt-6.1-terra 6회, text-embedding-3-large 2회로 총 43회, 추정 $0.14813043였다. 청구서와 대조한 금액은 아니다. 대표 응답 시간은 상품 12.217초, 예산 변경 7.666초, 지식 상담 46.082초, 복합 상담 44.563초다. 이후 보완 비교 및 공유 준비의 신규 유료 호출은 0회다.
+## 6. 데이터·환경 보존과 다른 프로젝트 상태
 
-## 5. A/B/C 보완 비교와 원인 판정
+원래 checkout의 HEAD와 119개 상태 항목을 대조했고 변경하지 않았다. 최초 통합·5단계·보완 보고서와 이벤트 로그의 해시도 동일하다. 기존 Redis를 삭제하지 않고 이름만 변경해 첫 검증 데이터를 보존했다. 사용한 새 DB·Redis·runner는 ar-latest 전용이며 원본 사용자 DB나 다른 프로젝트 데이터에 파괴적 시험을 실행하지 않았다. 검증 후 전용 runner·Redis·PostgreSQL을 중지했고 컨테이너·데이터·첫 Redis는 삭제하지 않았다.
 
-일반 기능은 A/C, AR은 B/C를 비교했다. 실제 Git SHA별 Python 모듈을 별도 프로세스에서 불러오고, 기록된 입력·초기 상태·Tool 출력을 고정했다. Catalog는 기록된 응답, 미기록 일반 모델 내레이션은 명시적인 대역을 사용했다. HTTP provider 호출은 차단했다. 의미 있는 입력은 바꾸지 않고 신규 서버 UUID만 정규화했다.
+이전 실행의 디스크 부족 뒤 재개 시 Docker는 이미 정상 응답했고 디스크 여유가 확보돼 있었다. 추가 Desktop 재시작을 반복하지 않았다. 이번에 생성한 관리자·웹 의존성은 전용 드라이브 경로와 junction으로 유지했다. 컨테이너·이미지·볼륨을 일괄 삭제하거나 prune하지 않았다.
 
-이는 전체 A/B/C 서비스를 각각 기동한 실제 모델 시험이 아니다. 공통 고정 Python 의존성으로 실행했으며, 일부 일반 모델 응답 본문은 원본에 없어 최종 자연어 전체를 재현하지 않았다. 한 번의 모델 생성 결과로 실패 빈도까지 비교하지 않는다.
+다른 프로젝트 복구 상태는 읽기 전용으로 확인했다. 기존 VISHUE API/chatbot/PostgreSQL/Redis/Neo4j는 healthy, gateway는 running이었다. **이전에 관찰했던 bid-change-validator API·DB·poller는 desktop-linux/default 두 로컬 context 모두에서 조회되지 않아 복구 완료를 확인할 수 없다.** 이 조회만으로 데이터 손실을 판단할 수 없으며, 이 작업에서 해당 자원을 재생성·삭제하지 않았다.
 
-서버 12쌍(24개 분기 실행), 프런트 분류 함수 1쌍이 모두 동일했다. 관련 A/C 파일 12개, B/C 파일 9개와 AR 전용 서비스/저장소 3개는 동일했다. 전체 파일이 다른 ChatService는 관련 함수 AST와 실행 분기를 따로 비교했다.
+## 7. 반영 판단과 후속 범위
 
-| 사례 | 분류 | 최초 발생 지점과 비교 근거 |
-|---|---|---|
-| T02 선택 성분 | PRE_EXISTING_DEVELOP | 선택 상품·호수는 남아 있음. knowledge addition에 explanationQuote를 붙인 모델 계획을 기존 validator가 ungrounded_followup로 거부. A/C 동일. G2 진입 전 실패 |
-| T02 최초 성분 | PRE_EXISTING_DEVELOP | 기존 product/compare 소유 작업 없이 product_input 명확화를 제안해 invalid_question_target. A/C 동일 |
-| T03 선택 룩 안내 | PRE_EXISTING_DEVELOP | select_look 후 룩 참조는 유지되지만 parent style 작업이 search_style로 진입. 기록된 select_looks 빈 결과에 양쪽 동일 실패. 일반 검색의 후보 3개는 양쪽 동일 |
-| T03 등록 제품 | PRE_EXISTING_DEVELOP | 부모가 의존 관계 없는 독립 product/detail 작업을 생성. child의 선택 룩은 유지. 직접 interpret_beauty로 진입하는 경계가 A/C 동일. 미기록 모델 본문 때문에 최종 응답 전체 재현은 아님 |
-| T03 celebrity 검색 | PRE_EXISTING_DEVELOP / FEATURE_GAP | 검색이 style 및 catalog 룩만 합치며 celebrity 목록을 포함하지 않음. 분류 데이터 적재 이후에도 남은 기존 범위 제한 |
-| T04 기억 활용 | PRE_EXISTING_DEVELOP | “기초화장품 추천”이 기존 wantsStyleSearch에서 화장+추천으로 인식됨. A/C 함수 모두 true → style_consultation/styleSearch 요청 → G7 structured 조회 대상 제외. 같은 owner·동의·v2 기억은 실제 DB에서 정상. 기본 v1 조회는 빈 결과 |
-| T05 크림 조건 | PRE_EXISTING_DEVELOP / FEATURE_GAP | CompoundGoal에 제품 종류 제약 필드가 없음. 실제 typed child·goal 비교가 동일. 전체 상품 랭킹 재실행은 아님 |
-| T05 변경·철회 | PRE_EXISTING_DEVELOP | 같은 skin task에 update+withdraw가 중복된 모델 계획을 conflicting_task_changes로 거부. A/C 동일. 잘못된 계획을 강제 실행하지 않음 |
-| T11 홈 복귀 | UNCONFIRMED | B/C AR 화면·뒤로 처리·레이아웃·의존성 동일. 당시 navigation stack이 없어 최초 홈 복귀 원인을 확정하지 못함. B/C 브라우저 동일 경로 재실행은 미실행 |
-| T06/08/09/10 | DEVICE_REQUIRED | 실제 얼굴 적용·강도·레이어·렌더 실패·기기 ACK 유실 필요. 최초 웹 로딩의 세부 원인은 미확정. web AR 자체가 없다고 단정하지 않음 |
-| T12 | DEVICE_REQUIRED / FEATURE_GAP | 웹 음성은 기존 플랫폼 제한. native 종단은 실제 기기 필요 |
+최신 develop과 AR의 코드 통합 후보로 독립 리뷰에 반영할 수 있다. 근거는 이력 보존, 계약 검토, 새 회귀 시험 및 실패 없는 최종 자동 커버리지다. **PR #246 자체의 갱신·병합·배포 승인은 이 작업의 결론에 포함하지 않는다.** 기존 기능 품질 실패, T11, 실기기 미검증을 확인한 뒤 별도로 판단해야 한다.
 
-T02~T05의 계획 생성 단계에는 MODEL_VARIABILITY가 있을 수 있다. 확인한 것은 같은 기록 출력을 기존 코드에서도 같은 방식으로 거부/처리한다는 점이다. A의 실제 모델이 항상 동일한 출력을 낸다는 주장은 하지 않는다.
+Production AR 요청/ACK 503, 메모리 명령 저장소, JS Map ACK outbox, G7 local/test 제한은 유지했다. 다중 worker·앱/프로세스 재시작 후 영속 복구를 보장하지 않는다. Langfuse를 연결하기 위해 얼굴·음성·원문·인증 데이터 전송 허용 목록을 확대하지 않았다.
 
-주요 소스 근거:
-
-- [consultation_intent_service.py](../../backend/chatbot/app/services/consultation_intent_service.py): validate_intent의 설명 인용·명확화 대상·중복 task 변경 검증.
-- [chat_service.py](../../backend/chatbot/app/services/chat_service.py): _answer와 _dispatch_parent_read의 기존 전문 진입, _interpret_beauty 경계.
-- [conversation_context.py](../../backend/chatbot/app/services/conversation_context.py): 선택 룩 갱신 및 parent 상태 복원.
-- [style_search_service.py](../../backend/chatbot/app/services/style_search_service.py): 검색 데이터 범위.
-- [styleCoaching.ts](../../lib/styleCoaching.ts), [useChat.ts](../../hooks/useChat.ts): 룩 검색 분류와 requestType.
-- [conversation_service.py](../../backend/chatbot/app/services/conversation_service.py), [memory_repository.py](../../backend/chatbot/app/repositories/memory_repository.py): structured eligibility와 기본 schema_version 1 조회.
-- [compound_consultation.py](../../backend/chatbot/app/schemas/compound_consultation.py): CompoundGoal의 조건 표현 범위.
-- [app/chat.tsx](../../app/chat.tsx), [AR 화면](../../app/(tabs)/ar.tsx), [routes.ts](../../lib/routes.ts): AR push, canGoBack/back 또는 tabs 대체 경로.
-
-T11은 **기존 navigation back의 복귀 문제**와 **AR 결과를 원래 상담에 전달하는 신규 handoff**를 분리한다. 첫 문제를 자동으로 G9 신규 기능에 넘기지 않는다. 원본 이전 보고서가 둘을 함께 G9c로 묶었던 설명은 보완 분석에서 정정했다. 기존 방 상태 손실은 관찰되지 않았지만 화면 복귀 문제는 남는다.
-
-초기 환경 차단 중 분류 데이터 미적재는 기존 공식 적재기로 전용 DB만 보완했고, 300초 빈 목록 cache 만료 후 화면을 확인했다. 소스/의존성 경로 문제도 실행 alias로 해결했다. 제품·프롬프트·테스트 기대값을 바꿔 통과시키지 않았다.
-
-## 6. 남은 제한과 후속 담당 범위
-
-확정된 INTEGRATION_REGRESSION이 없어 보완 단계 제품 수정은 없었다. 심각한 신규 소유권 침해·데이터 손실 근거는 발견하지 못했지만 실제 다른 사용자 간 전체 공격 시험이나 계정 삭제를 새로 수행한 것은 아니다.
-
-- G2/G8: 성분 후속 계획과 전문 진입 계약.
-- G6/G8: 선택 룩의 가이드·등록 제품 경로, 검색 범위·의존 관계.
-- 프런트 상담/G7: 기초화장품의 룩 오분류와 구조화 기억 조회·전문 입력 반영.
-- G8 피부 복합: 제품 종류 제약, 설명 일부 철회와 예산 갱신, 다른 결과 보존.
-- AR/내비게이션: 같은 B/C 진입 경로의 실제 stack 캡처 및 기존 상담 복귀 원인 확인.
-- 모바일 QA/AR: 실제 카메라·상태 버전·실패·네트워크 ACK 유실, STT→AR→TTS·중단 검증.
-
-Production AR 요청·ACK 503 차단, 프로세스 메모리 명령 저장소, JS Map ACK outbox, G7 local/test gate는 유지했다. 다중 worker·프로세스/앱 재시작 후 영속 복구를 보장하지 않는다. 통합 시험 통과로 production 제한이 해제되는 것은 아니다.
-
-G9c 후보는 원래 상담/owner/버전과 AR session/command를 연결하고 실제 APPLIED/FAILED/UNKNOWN 결과를 후속 상담에 전달하는 새 계약이다. 기존 back 복귀 확인과 G2/G6/G7/G8 결함을 모두 G9로 이동하지 않는다. 기존 제한을 임의로 제거하거나 G9 기능을 구현하지 않았다.
-
-## 7. 공유 범위와 최종 검사
-
-이번 공유 준비에서 새로 커밋하는 파일은 이 `REVIEW.md` 하나다. 기존 부모에 이미 포함된 소스·문서는 이력 보존을 위해 유지한다.
-
-다음 로컬 증빙은 push 대상에 추가하지 않는다: 원본 API/chatbot 이벤트·모델 payload·RAG 발췌, 계정/대화/owner 식별자가 포함될 수 있는 상태 파일, DOM/PNG, 환경 실행기·로컬 경로, 임시 테스트 디렉터리, 바이너리 도구·압축 파일·전체 JUnit/대용량 로그. 원본은 삭제하거나 덮어쓰지 않는다. 원본 증거를 첨부하지 않으므로 공유 문서만으로 실제 서비스 원문/화면 전체를 독립 재현할 수 있는 것은 아니다.
-
-공유 문서는 이메일·인증값·계정/대화 UUID·로컬 사용자 경로·비공개 본문을 포함하지 않도록 검토했다. 원본 증빙을 일괄 stage하지 않고 이 파일만 명시적으로 추가한다.
-
-push 직전 실제 재검사 결과:
-
-| 검사 | 결과 |
-|---|---|
-| `npm run check -- -- --runInBand` | PASS: TypeScript·Lint, Jest 117 suites / 1,498 PASS / 60 SKIP / 0 FAIL, Jest 133.476초 |
-| C 전체 Git 이력 Gitleaks 8.30.1 | PASS: 720 commits, 발견 0. `--log-opts='--no-textconv 70d0a255'` |
-| C merge 자체 diff Gitleaks | PASS: `-m --first-parent -1 70d0a255`, 발견 0 |
-| 공유 보고서 Gitleaks stdin 검사 | PASS: 발견 0 |
-| 공유 보고서 식별/인증 패턴 | 이메일·JWT·Bearer·UUID·로컬 사용자 경로 모두 0. 비공개 본문은 내용 검토로 제외 |
-| 보고서 상대 링크 | 18개 파일 경로 존재 확인 |
-
-초기 전체 이력 검사에서 Windows textconv helper가 중단됐고 도구가 exit 0을 반환했지만 이를 통과로 쓰지 않았다. 외부 변환기를 실행하지 않는 `--no-textconv`로 전체 720개 커밋 검사를 다시 완료했다. 비밀값 검사 규칙이나 allowlist를 완화하지 않았다. 기존 제품 소스 검사 이후 변경은 이 Markdown 한 파일뿐이므로 백엔드 전체 pytest·Docker build를 공유 준비에서 반복하지 않았다.
+후속 담당 범위는 G2/G8 성분 진입, G6/G8 선택 룩, 프런트/G7 분류·기억 활용, G8 복합 조건·철회, AR/내비게이션의 T11 원인 확인, 모바일 QA의 얼굴·상태 충돌·ACK 유실·STT/TTS 중단이다. G9c는 원래 상담/owner/버전과 실제 AR 결과를 연결하는 새 handoff 후보이며 이번에는 구현하지 않았다.
 
 ## 8. 독립 리뷰 명령
 
-이미 저장소를 보유한 리뷰어는 원격 공유 브랜치를 fetch한 뒤 읽기 전용으로 확인할 수 있다.
-
 ```sh
 git fetch origin chore/ar-agent-develop-integration
-git show --no-patch --format=fuller 70d0a255
-git rev-list --left-right --count 1c2e00ab...70d0a255
-git rev-list --left-right --count 2741544f...70d0a255
-git diff --stat 1c2e00ab..70d0a255
-git diff 2741544f..70d0a255 -- backend/chatbot/app/services/chat_service.py
-git show 70d0a255:backend/chatbot/tests/test_ar_g8_integration.py
-git diff --stat 70d0a255..origin/chore/ar-agent-develop-integration
+git show --no-patch --format=fuller 15fb868c531ac943683c527bc0f23264a45fe488
+git rev-list --left-right --count a6657c6d...15fb868c
+git diff 44831336..15fb868c -- backend/chatbot/app/clients/llm_client.py backend/chatbot/app/routers/chat.py
+git show 15fb868c:backend/chatbot/tests/test_ar_observability_integration.py
+git diff --stat 15fb868c..origin/chore/ar-agent-develop-integration
 ```
 
-마지막 diff는 공유 보고서 한 파일만 보여야 한다. 일반 기능의 원인 판정은 A/C, AR은 B/C로 비교하며 현재 develop을 고정 A 대신 사용하지 않는다. 배포·원격 AR 브랜치 변경·신규 PR 생성 없이 코드 리뷰용 브랜치만 공유한다.
+마지막 diff는 공유 보고서 한 파일만 보여야 한다. 공유 보고서에 원본 로그·비공개 본문을 포함하지 않았으므로 이 문서만으로 실제 서비스 원문/화면 전체를 독립 재현할 수 있는 것은 아니다.
