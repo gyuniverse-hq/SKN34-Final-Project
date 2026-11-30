@@ -134,7 +134,17 @@ describe('face tracker page', () => {
     expect(h.state.trace).toEqual(['track', 'skin', 'draw', 'track', 'scene', 'draw']);
   });
 
-  it.each(['product', 'moving', 'settling', 'light mask', 'first mask'])('keeps normal scene timing for %s', (caseName) => {
+  it('spreads scene sampling and skin segmentation across frames while the face moves', () => {
+    const h = renderHarness();
+    h.state.skinReady = true;
+    h.state.still = false;
+    h.handleMessage({ type: 'look_mode', value: true });
+    h.processFrame(1100);
+    h.processFrame(1133);
+    expect(h.state.trace).toEqual(['track', 'skin', 'draw', 'track', 'scene', 'draw']);
+  });
+
+  it.each(['product', 'settling', 'light mask', 'first mask'])('keeps normal scene timing for %s', (caseName) => {
     const h = renderHarness();
     h.handleMessage({ type: 'look_mode', value: caseName !== 'product' });
     h.state.skinReady = caseName !== 'first mask';

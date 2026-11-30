@@ -280,7 +280,11 @@ export async function apiDelete(
 }
 
 export async function apiForm<T>(path: string, method: 'POST' | 'PATCH', body: FormData, owner: string): Promise<T> {
-  const res = await apiRequest(path, { method, body }, { fixedToken: await ownerToken(owner) });
+  // Photo uploads can exceed the default 30s on mobile networks.
+  const res = await apiRequest(path, { method, body }, {
+    fixedToken: await ownerToken(owner),
+    timeoutMs: 90_000,
+  });
   return (await res.json()) as T;
 }
 

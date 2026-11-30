@@ -246,21 +246,14 @@ export const VIDEO_LOOK_STYLES: Readonly<Record<string, Partial<Record<MakeupZon
       },
     },
   },
-  // 설윤 뿌까: pink-white even skin, a soft flush toward the outer cheeks, glossy lips close to the bare lip colour,
-  // a long thin wing and fine brown lashes (research/look6, finished frame e1gSkUdG6Bo_0002_final).
+  // 설윤 뿌까: rose lips with a soft reflection, muted pink cheeks and a thin brown wing.
   e1gSkUdG6Bo: {
-    // Real-device feedback (11-14): keep facial hair, shadows and skin texture, no patchy sampling near features. 11-14 balance:
-    // the skin is evened by frequency separation (texture kept) instead of covered; blush and lip carry visible colour by colour
-    // blend; the glow only lights raised points (local-contrast mask). The AR look strength slider scales all of it.
-    // 11-17 bare/final pair fit (research/look6/pair_fit.py on the user's bare photo of the same face): face ΔE2000 4.12 -> 3.27
-    // (bare -> final itself is 3.30). The final skin is only ~4% brighter, so coverage stays low and the evening does the work;
-    // the glow lit pores as white specks and is off; the lip barely changes colour from the bare lip, the gloss carries it;
-    // the wing is long, thin and drops slightly; lashes are fine and brown with a brown lower lash line.
-    foundation: { overrides: { coverageMultiplier: 0.2, skinEven: 1, skinWide: 0, lightAdapt: 0.7, toneMap: 0.55, skin: { tint: '#EFC9D2', tone: 0.1, clean: 0.3 } } },
+    // The cool base stays sheer so the wearer's shadows and skin texture carry through.
+    foundation: { hex: '#C5ADB4', overrides: { coverageMultiplier: 0.2, skinEven: 1, skinWide: 0, lightAdapt: 0.7, toneMap: 0.55, skin: { tint: '#E8CDD4', tone: 0.2, clean: 0.3 } } },
     blush: {
-      hex: '#E46F8C',
-      geometry: { blushPlacement: 'side', blushSize: 1.2, blushSoftness: 1 },
-      overrides: { coverageMultiplier: 0.5, softLight: 2, blushColor: 0.8, skinAdapt: 0.6, skinWarmth: 0.28, lightAdapt: 0.7 },
+      hex: '#C3597D',
+      geometry: { blushPlacement: 'side', blushSize: 1.3, blushSoftness: 1 },
+      overrides: { coverageMultiplier: 0.85, softLight: 2.2, blushColor: 1.05, skinAdapt: 0.6, skinWarmth: 0.28, lightAdapt: 0.7 },
     },
     highlighter: {
       hex: '#E3C6CA',
@@ -276,19 +269,19 @@ export const VIDEO_LOOK_STYLES: Readonly<Record<string, Partial<Record<MakeupZon
     },
     // 11-17 device: length 0.5 + hard edge read as a floating upward triangle on other faces. Keep a short soft
     // extension of the lash line (video final is a blended brown line, not a sharp cat-eye sticker).
-    eyeliner: { hex: '#3A2A26', geometry: { length: 0.2, thickness: 0.04, angle: -8, linerSoftness: 0.5 }, overrides: { coverageMultiplier: 0.45, linerTaper: 1 } },
+    eyeliner: { hex: '#3A2A26', geometry: { length: 0.29, thickness: 0.05, angle: -5, linerSoftness: 0.42 }, overrides: { coverageMultiplier: 0.62, linerTaper: 1 } },
     mascara: {
       hex: '#3B2A24',
-      geometry: { length: 1.7, lashCount: 26, lashSweep: 0.3, lashClump: 0.12, lashFan: 45, lashJitter: 0.8, lashWidth: 0.5, lowerCount: 8, lowerLen: 1.8 },
+      geometry: { length: 1.45, lashCount: 18, lashSweep: 0.35, lashClump: 0.28, lashFan: 45, lashJitter: 0.8, lashWidth: 0.5, lowerCount: 6, lowerLen: 1.4 },
       overrides: { coverageMultiplier: 0.5, lashCurl: 1 },
     },
     brow: { overrides: { coverageMultiplier: 0.45 } },
     lip: {
-      hex: '#B0686B',
-      geometry: { centerHighlight: 0.2, overlip: 0.025, peakOverdraw: 0.018 },
+      hex: '#B85D68',
+      geometry: { centerHighlight: 0.14, overlip: 0.025, peakOverdraw: 0.018 },
       overrides: {
-        coverageMultiplier: 0.3, lipColor: 0.2, lipGradient: 0.45, lipGloss: 2, skinAdapt: 0.8, skinWarmth: 0.28, lightAdapt: 0.7,
-        material: { roughness: 0.03, specular: 1.9 },
+        coverageMultiplier: 0.42, lipColor: 0.62, lipGradient: 0.65, lipGloss: 1.45, skinAdapt: 0.45, skinWarmth: 0.16, lightAdapt: 0.7,
+        material: { roughness: 0.14, specular: 1.35 },
       },
     },
   },

@@ -12,21 +12,8 @@ async function photoByteSize(photo: ImagePickerAsset): Promise<number> {
   return new LocalFile(photo.uri).size;
 }
 
+/** Gallery URIs (`content://`, `ph://`) display in Image but fail FormData upload — always rewrite to a local JPEG. */
 export async function prepareCommunityPhoto(photo: ImagePickerAsset): Promise<ImagePickerAsset | null> {
-  let size: number | undefined;
-  try {
-    size = await photoByteSize(photo);
-  } catch {
-    // Some gallery providers don't expose the file size. Convert before uploading.
-  }
-  const mime = photo.mimeType ?? photo.file?.type;
-  const needsConversion = mime
-    ? !['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(mime.toLowerCase())
-    : /\.(heic|heif)(?:$|[?#])/i.test(photo.fileName ?? photo.uri);
-  if (size && size <= COMMUNITY_PHOTO_MAX_BYTES && !needsConversion && photo.width * photo.height <= 20_000_000) {
-    return photo;
-  }
-
   for (const [maxSide, quality] of [[1280, 0.82], [960, 0.65]]) {
     const context = ImageManipulator.manipulate(photo.uri);
     if (Math.max(photo.width, photo.height) > maxSide) {
