@@ -1,7 +1,9 @@
-import { acneTensor, createPreprocessor, detectRegions, inputCrop } from './preprocessing.mjs';
-import { createJpegRoundTrip } from './jpeg.mjs';
-import { CaptureGate, previewFace } from './gate.mjs';
-import { validateModelManifest, decodeGrade, decodeBinary, meanSkinType } from './model-contract.mjs';
+// A module loaded from a Blob has no directory for relative imports.
+const localModule = async name => import(globalThis.skinAssetUrl
+  ? await globalThis.skinAssetUrl(name) : new URL(name, import.meta.url).href);
+const [{ acneTensor, createPreprocessor, detectRegions, inputCrop }, { createJpegRoundTrip },
+  { CaptureGate, previewFace }, { validateModelManifest, decodeGrade, decodeBinary, meanSkinType }] =
+  await Promise.all(['preprocessing.mjs', 'jpeg.mjs', 'gate.mjs', 'model-contract.mjs'].map(localModule));
 
 const FACE_OVAL = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109];
 const CHUNK_SIZE = 48 * 1024, MAX_PREVIEW_CHARS = 4 * 1024 * 1024;
@@ -37,6 +39,7 @@ export async function boot(config) {
   document.addEventListener('visibilitychange', () => { if (document.hidden) cleanup(); });
   const check = () => { if (stopped) throw new Error('cancelled'); };
   const fetchBytes = async name => {
+    if (window.skinAssetBytes) return window.skinAssetBytes(name);
     const response = await fetch(base + name, { signal: abort.signal });
     if (!response.ok) throw new Error('model');
     return new Uint8Array(await response.arrayBuffer());
@@ -155,15 +158,20 @@ export async function boot(config) {
   }
 
   async function prepareAnalysis() {
-    ort = await import(base + 'ort.wasm.min.mjs');
+    const assetUrl = name => window.skinAssetUrl ? window.skinAssetUrl(name) : base + name;
+    ort = await import(await assetUrl('ort.wasm.min.mjs'));
     check();
-    await Promise.all([script(base + 'opencv.js'), script(base + 'jpeg.js')]);
+    await Promise.all(['opencv.js', 'jpeg.js'].map(async name => script(await assetUrl(name))));
     const cvModule = window.cv;
     if (cvModule instanceof Promise) cv = await cvModule;
     else { if (!cvModule.Mat) await new Promise(resolve => { cvModule.onRuntimeInitialized = resolve; }); cv = cvModule; }
-    const jpeg = await window.libjpegturbowasm({ locateFile: name => base + name });
+    const jpegWasm = await assetUrl('libjpegturbowasm.wasm');
+    const jpeg = await window.libjpegturbowasm({ locateFile: () => jpegWasm });
     tensor = createPreprocessor(cv, createJpegRoundTrip(jpeg));
-    ort.env.wasm.numThreads = 1; ort.env.wasm.wasmPaths = base;
+    ort.env.wasm.numThreads = 1;
+    ort.env.wasm.wasmPaths = window.skinAssetUrl ? {
+      mjs: await assetUrl('ort-wasm-simd-threaded.mjs'), wasm: await assetUrl('ort-wasm-simd-threaded.wasm'),
+    } : base;
     manifest = JSON.parse(new TextDecoder().decode(await fetchBytes('manifest.json')));
     validateModelManifest(manifest);
     // Cache API availability/quota varies between WebViews. Cache misses remain explicit in timings.

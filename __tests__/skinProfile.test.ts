@@ -18,7 +18,7 @@ import { useSkinAnalysis } from '@/hooks/useSkinAnalysis';
 import { analyzeSkin } from '@/lib/skinAnalysis';
 import * as skinRuntime from '@/lib/skinAnalysis';
 import { uploadSkinPhoto } from '@/lib/skinServer';
-import { skinWebHtml } from '@/lib/skinWebHtml';
+import { skinWebAssetsUrl, skinWebHtml } from '@/lib/skinWebHtml';
 import { summarizeSkinResult } from '@/lib/skinResult';
 import { useSkinPreviewStore } from '@/store/skinPreviewStore';
 
@@ -215,7 +215,7 @@ it('ignores a late native result after cancellation', async () => {
 
 it.each(['skin-analysis-mobile-v3', 'skin-analysis-mobile-v4'] as const)('accepts %s WebView results without native inference and ignores cancelled runs', async schema => {
   const property = jest.replaceProperty(skinRuntime, 'skinAnalysisUsesWebView', true);
-  jest.mocked(skinRuntime.createSkinWebRun).mockReturnValue({ assetsUrl: 'http://localhost:8081/skin-runtime/',
+  jest.mocked(skinRuntime.createSkinWebRun).mockReturnValue({ assetsUrl: 'https://localhost:8081/skin-runtime/',
     run: { runId: 'web-run', processId: 'js-session', firstInProcess: true, device: 'test', androidVersion: 'android 36', build: 'expo-go' } });
   let flow!: ReturnType<typeof useSkinAnalysis>;
   function Harness() { flow = useSkinAnalysis(); return null; }
@@ -259,7 +259,7 @@ it('ignores legacy photo events even if the old server mode is configured', asyn
   const webProperty = jest.replaceProperty(skinRuntime, 'skinAnalysisUsesWebView', true);
   const oldMode = process.env.EXPO_PUBLIC_SKIN_ANALYSIS_MODE;
   process.env.EXPO_PUBLIC_SKIN_ANALYSIS_MODE = 'server';
-  jest.mocked(skinRuntime.createSkinWebRun).mockReturnValue({ assetsUrl: 'http://localhost:8081/skin-runtime/',
+  jest.mocked(skinRuntime.createSkinWebRun).mockReturnValue({ assetsUrl: 'https://localhost:8081/skin-runtime/',
     run: { runId: 'local', processId: 'session', firstInProcess: true, device: 'test', androidVersion: 'android', build: 'expo-go' } });
   let flow!: ReturnType<typeof useSkinAnalysis>;
   function Harness() { flow = useSkinAnalysis(); return null; }
@@ -285,18 +285,23 @@ it('ignores legacy photo events even if the old server mode is configured', asyn
 });
 
 it('loads only the on-device WebView runtime even with a legacy server-mode configuration', () => {
-  const config = { mode: 'server', assetsUrl: 'http://localhost:8081/skin-runtime/',
+  const config = { mode: 'server', assetsUrl: 'https://localhost:8081/skin-runtime/',
     run: { runId: 'local', processId: 'session', firstInProcess: true, device: 'test', androidVersion: 'android', build: 'expo-go' } };
   const html = skinWebHtml(config);
-  expect(html).toContain("import(config.assetsUrl+'runtime.mjs')");
+  expect(html).toContain("window.skinAssetUrl('runtime.mjs')");
   expect(html).not.toContain('capture.mjs');
   expect(html).toContain('<button id="capture" type="button" hidden disabled></button>');
+});
+
+it('reads assets from the actual Metro protocol and port', () => {
+  expect(skinWebAssetsUrl('192.168.0.154:8081')).toBe('http://192.168.0.154:8081/skin-runtime/');
+  expect(skinWebAssetsUrl('https://metro.test:8443')).toBe('https://metro.test:8443/skin-runtime/');
 });
 
 it('waits for camera readiness, times out a stalled startup, and permits a fresh retry', async () => {
   jest.useFakeTimers();
   const webProperty = jest.replaceProperty(skinRuntime, 'skinAnalysisUsesWebView', true);
-  jest.mocked(skinRuntime.createSkinWebRun).mockReturnValue({ assetsUrl: 'http://localhost:8081/skin-runtime/',
+  jest.mocked(skinRuntime.createSkinWebRun).mockReturnValue({ assetsUrl: 'https://localhost:8081/skin-runtime/',
     run: { runId: 'camera-run', processId: 'session', firstInProcess: true, device: 'test', androidVersion: 'android', build: 'expo-go' } });
   let flow!: ReturnType<typeof useSkinAnalysis>;
   function Harness() { flow = useSkinAnalysis(); return null; }
@@ -330,7 +335,7 @@ it('waits for camera readiness, times out a stalled startup, and permits a fresh
 
 it('retains a new photo only in temporary memory after saving and clears it on cancellation', async () => {
   const webProperty = jest.replaceProperty(skinRuntime, 'skinAnalysisUsesWebView', true);
-  jest.mocked(skinRuntime.createSkinWebRun).mockReturnValue({ assetsUrl: 'http://localhost:8081/skin-runtime/',
+  jest.mocked(skinRuntime.createSkinWebRun).mockReturnValue({ assetsUrl: 'https://localhost:8081/skin-runtime/',
     run: { runId: 'photo-run', processId: 'session', firstInProcess: true, device: 'test', androidVersion: 'android', build: 'expo-go' } });
   const outline = Array.from({ length: 36 }, (_, i) => [0.5 + .3 * Math.cos(i * Math.PI / 18), 0.5 + .3 * Math.sin(i * Math.PI / 18)] as [number, number]);
   const boxes = Array.from({ length: 6 }, () => [.1, .1, .5, .5] as [number, number, number, number]);

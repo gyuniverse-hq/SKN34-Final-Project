@@ -1,9 +1,10 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import { WebView } from 'react-native-webview';
 import { Button } from '@/components/ui/Button';
 import { theme } from '@/constants/theme';
 import { getSkinCameraView } from '@/lib/skinAnalysis';
+import { sendSkinAsset } from '@/lib/skinAssetBridge';
 import { skinWebCaptureScript, skinWebHtml } from '@/lib/skinWebHtml';
 import { useI18n } from '@/lib/i18n';
 import type { SkinCameraEvent, SkinWebEvent, SkinWebRun } from '@/types/skin';
@@ -19,7 +20,16 @@ export function SkinCamera({ state, onCapture, webRun, onWebEvent, analyzing = f
 }) {
   const { t } = useI18n();
   const webView = useRef<WebView<unknown>>(null);
-  const source = useMemo(() => webRun ? { html: skinWebHtml(webRun), baseUrl: 'https://localhost/' } : undefined, [webRun]);
+  const transfer = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    transfer.current = controller;
+    return () => controller.abort();
+  }, [webRun]);
+  const source = useMemo(() => webRun ? {
+    html: skinWebHtml(webRun),
+    baseUrl: 'https://localhost/',
+  } : undefined, [webRun]);
   const canCaptureManually = webRun && !webRun.photoBase64 && !analyzing;
   const captureDisabled = ['loading', 'openingCamera', 'loadingGuide', 'capturing', 'cameraError'].includes(state.guidance);
   const failed = () => onWebEvent({ type: 'error', code: 'model' });
@@ -31,7 +41,11 @@ export function SkinCamera({ state, onCapture, webRun, onWebEvent, analyzing = f
         onMessage={event => {
           try {
             if (event.nativeEvent.data.length > 65536) return failed();
-            onWebEvent(JSON.parse(event.nativeEvent.data) as SkinWebEvent);
+            const message = JSON.parse(event.nativeEvent.data);
+            if (message.type === 'asset' && webRun && transfer.current) {
+              void sendSkinAsset(webRun.assetsUrl, message.name, message.id, transfer.current.signal,
+                script => webView.current?.injectJavaScript(script)).catch(failed);
+            } else onWebEvent(message as SkinWebEvent);
           } catch { failed(); }
         }} onError={failed} onContentProcessDidTerminate={failed} onRenderProcessGone={failed}
         containerStyle={styles.webView} style={styles.webView} renderError={() => <View style={styles.webView} />} /> : <NativeCamera onCapture={onCapture} />}
