@@ -121,6 +121,7 @@ export const en = {
   'skinAccess.homeTitle': 'Skincare picks from Skin Check',
   'skinAccess.afterAnalysis': 'Available after your Skin Check.',
   'skinAccess.afterJoin': 'Subscribe to get skincare picks for your skin.',
+  'skinAccess.arInviteTitle': 'Find skincare that suits you',
   'skinAccess.arInvite': 'How was your AR try-on? Try Skin Check to discover skincare that suits you.',
   'skinAccess.analyze': 'Start Skin Check',
   'skinAccess.later': 'Maybe later',

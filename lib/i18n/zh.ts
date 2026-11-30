@@ -123,6 +123,7 @@ export const zh: Dictionary = {
   'skinAccess.homeTitle': '基于肌肤自测的专属推荐',
   'skinAccess.afterAnalysis': '完成肌肤自测后即可使用。',
   'skinAccess.afterJoin': '订阅后即可获得适合您肤况的护肤品推荐。',
+  'skinAccess.arInviteTitle': '找到适合你的护肤品',
   'skinAccess.arInvite': '喜欢这次 AR 试妆吗？试试肌肤自测，发现适合自己的护肤品。',
   'skinAccess.analyze': '开始肌肤自测',
   'skinAccess.later': '下次再说',

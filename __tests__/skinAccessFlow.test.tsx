@@ -6,7 +6,6 @@ import { SkinMatchSection } from '@/components/skin/SkinMatchSection';
 import { useFirstArExit } from '@/hooks/useFirstArExit';
 import { useSkinMatchedProducts } from '@/hooks/useSkinMatchedProducts';
 import { apiPost } from '@/lib/api';
-import { offerAction } from '@/lib/confirm';
 import { useProducts } from '@/lib/queries';
 import { readSkinProfile } from '@/lib/skinProfile';
 import type { SkinProfile } from '@/types/skin';
@@ -18,14 +17,13 @@ let mockProfile: SkinProfile | null = null;
 let mockSubscribed = false;
 jest.mock('expo-router', () => ({
   useRouter: () => ({ replace: mockReplace, push: mockPush }),
-  useFocusEffect: (cb: () => () => void) => require('react').useEffect(cb, [cb]),
+  useFocusEffect: (cb: () => () => void) => jest.requireActual('react').useEffect(cb, [cb]),
 }));
 jest.mock('@/lib/i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }));
 jest.mock('@/lib/auth', () => ({ getCurrentUserId: async () => mockOwner }));
 jest.mock('@/lib/api', () => ({ apiPost: jest.fn() }));
 jest.mock('@/lib/skinAnalysis', () => ({ skinAnalysisSupported: true }));
 jest.mock('@/lib/skinProfile', () => ({ readSkinProfile: jest.fn() }));
-jest.mock('@/lib/confirm', () => ({ offerAction: jest.fn() }));
 jest.mock('@/hooks/useOwnedSkinProfile', () => ({ useOwnedSkinProfile: () => ({ profile: mockProfile }) }));
 jest.mock('@/hooks/useSkinAccess', () => ({ useSkinAccess: () => ({ ready: true, subscribed: mockSubscribed }) }));
 jest.mock('@/lib/queries', () => ({
@@ -42,12 +40,12 @@ jest.mock('@/components/shop/ShopHeaderActions', () => ({ ShopHeaderActions: 'He
 jest.mock('@/lib/skinFilters', () => ({ suggestConcerns: () => ['dryness'] }));
 
 let tree: ReactTestRenderer;
-let exit: ReturnType<typeof useFirstArExit>;
+let arExit: ReturnType<typeof useFirstArExit>;
 let home: ReturnType<typeof useSkinMatchedProducts>;
 function Probe() {
-  const onExit = useFirstArExit();
+  const exit = useFirstArExit();
   const match = useSkinMatchedProducts();
-  useEffect(() => { exit = onExit; home = match; });
+  useEffect(() => { arExit = exit; home = match; });
   return null;
 }
 async function visit() { await act(async () => { tree = create(<Probe />); }); }
@@ -63,29 +61,51 @@ afterEach(async () => { await act(async () => { tree?.unmount(); }); });
 
 it('offers analysis once to a first-time AR guest, and opens consent on acceptance', async () => {
   const leave = jest.fn();
-  jest.mocked(offerAction).mockImplementationOnce((_message, _yes, _no, accept) => accept());
   await visit();
-  await exit(leave);
+  await act(async () => { await arExit.exitAr(leave); });
+  expect(arExit.skinInviteVisible).toBe(true);
+  expect(leave).not.toHaveBeenCalled();
+  await act(async () => { arExit.respondToSkinInvite(true); });
   expect(mockReplace).toHaveBeenCalledWith('/skin-consent');
   await act(async () => { tree.unmount(); });
   await visit();
-  await exit(leave);
-  expect(offerAction).toHaveBeenCalledTimes(1);
+  await act(async () => { await arExit.exitAr(leave); });
+  expect(arExit.skinInviteVisible).toBe(false);
   expect(leave).toHaveBeenCalledTimes(1);
+});
+
+it('shows the first AR invite for a member and resumes the original exit on dismissal', async () => {
+  mockOwner = 'new-member';
+  jest.mocked(apiPost).mockResolvedValue(true);
+  const leave = jest.fn();
+  await visit();
+  await act(async () => { await arExit.exitAr(leave); });
+  expect(apiPost).toHaveBeenCalledWith('/api/me/skin-access/first-ar-visit', {}, {
+    expectedUserId: 'new-member', timeoutMs: 2500,
+  });
+  expect(arExit.skinInviteVisible).toBe(true);
+  await act(async () => {
+    arExit.respondToSkinInvite(false);
+    arExit.respondToSkinInvite(false);
+  });
+  expect(arExit.skinInviteVisible).toBe(false);
+  expect(leave).toHaveBeenCalledTimes(1);
+  expect(mockReplace).not.toHaveBeenCalled();
 });
 
 it('skips the AR prompt when analysis happened on this device or the account already used AR or analysis', async () => {
   const leave = jest.fn();
   jest.mocked(readSkinProfile).mockResolvedValue({} as SkinProfile);
   await visit();
-  await exit(leave);
+  await act(async () => { await arExit.exitAr(leave); });
+  expect(arExit.skinInviteVisible).toBe(false);
   await act(async () => { tree.unmount(); });
   mockOwner = 'returning';
   jest.mocked(readSkinProfile).mockResolvedValue(null);
   jest.mocked(apiPost).mockResolvedValue(false);
   await visit();
-  await exit(leave);
-  expect(offerAction).not.toHaveBeenCalled();
+  await act(async () => { await arExit.exitAr(leave); });
+  expect(arExit.skinInviteVisible).toBe(false);
   expect(leave).toHaveBeenCalledTimes(2);
 });
 

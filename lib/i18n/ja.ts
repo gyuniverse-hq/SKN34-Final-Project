@@ -123,6 +123,7 @@ export const ja: Dictionary = {
   'skinAccess.homeTitle': 'スキンチェックで見つかるおすすめ',
   'skinAccess.afterAnalysis': 'スキンチェックが完了すると利用できます。',
   'skinAccess.afterJoin': '登録すると、肌に合ったスキンケアの提案を受けられます。',
+  'skinAccess.arInviteTitle': '自分の肌に合うスキンケア',
   'skinAccess.arInvite': 'AR体験はいかがでしたか？スキンチェックで、自分に合ったスキンケアを見つけましょう。',
   'skinAccess.analyze': 'スキンチェックを始める',
   'skinAccess.later': 'あとで',

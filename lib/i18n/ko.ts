@@ -123,6 +123,7 @@ export const ko: Dictionary = {
   'skinAccess.homeTitle': '스킨 체크로 찾는 맞춤 추천',
   'skinAccess.afterAnalysis': '스킨 체크를 마치면 이용할 수 있어요',
   'skinAccess.afterJoin': '구독하면 내 피부에 맞는 기초 화장품을 추천받을 수 있어요.',
+  'skinAccess.arInviteTitle': '내 피부에 맞는 스킨케어',
   'skinAccess.arInvite': 'AR 체험은 마음에 드셨나요? 스킨 체크로 내 피부에 맞는 기초 화장품도 추천받아 보세요.',
   'skinAccess.analyze': '스킨 체크하기',
   'skinAccess.later': '다음에',
