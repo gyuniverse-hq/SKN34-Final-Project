@@ -63,6 +63,8 @@ chatbot:
     NEO4J_USER: neo4j
     LLM_BASE_URL: https://api.openai.com/v1
     LLM_MODEL: ""
+    STT_MODEL: ""
+    TTS_MODEL: ""
     LANGFUSE_BASE_URL: "https://cloud.langfuse.com"
     CHAT_REQUESTS_PER_MINUTE: "10"
 

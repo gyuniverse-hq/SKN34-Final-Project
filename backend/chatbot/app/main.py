@@ -10,7 +10,15 @@ from app.core.errors import install_error_handlers
 from app.core.graph import close_driver
 from app.core.observability import RequestContextMiddleware, configure_logging
 from app.core.ratelimit import close_redis
-from app.routers import chat, chat_ops, conversations, health, internal_account_deletion, memories
+from app.routers import (
+    chat,
+    chat_ops,
+    conversations,
+    health,
+    internal_account_deletion,
+    memories,
+    voice,
+)
 from app.services.chat_observability import shutdown_chat_observability
 from app.services.chat_ops_service import ChatOpsMiddleware
 
@@ -49,6 +57,7 @@ def create_app() -> FastAPI:
                 "Idempotency-Key",
                 "X-Request-ID",
                 "X-Vishue-Anonymous-Id",
+                "X-Vishue-Transcription-Context",
             ],
         )
     app.add_middleware(RequestContextMiddleware)
@@ -57,6 +66,7 @@ def create_app() -> FastAPI:
     app.include_router(health.router)
     app.include_router(chat_ops.router)
     app.include_router(chat.router)
+    app.include_router(voice.router)
     app.include_router(conversations.router)
     app.include_router(memories.router)
     if settings.env in {"local", "test"} and settings.g7_internal_deletion_enabled:
