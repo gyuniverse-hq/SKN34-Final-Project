@@ -6990,10 +6990,10 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
 
   // ── Main loop ────────────────────────────────────────────────────────
   // Runs once per new camera frame: upload → detect on that frame → draw.
-  function deferLookSceneForSkin(now, still, settling) {
-    // A steady look can wait one frame for scene sampling while the skin mask is refreshed.
+  function deferLookSceneForSkin(now, settling) {
+    // Spread scene sampling and a due skin mask across frames, including while the face moves.
     // When lighting needs its own mask, the existing sample path shares a single inference.
-    return !lookSceneDeferred && still && !settling && !lightSegDue(now) &&
+    return !lookSceneDeferred && !settling && !lightSegDue(now) &&
       segmenter && !segmentBusy && foundSkinReady && wantSkinMask() && now - lastFoundSegAt > skinSegGap();
   }
   function processFrame(now) {
@@ -7064,7 +7064,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         const settling = camSettling(now);
         const still = faceSpeed < TUNING.faceStillSpeed && sceneChange < TUNING.sceneStillDiff;
         const sceneDue = settling || now - lastSceneAt >= (still ? TUNING.lightStillMs : 0);
-        if (sceneDue && lookMode && faceThisFrame && deferLookSceneForSkin(now, still, settling)) {
+        if (sceneDue && lookMode && faceThisFrame && deferLookSceneForSkin(now, settling)) {
           lookSceneDeferred = true;
         } else {
           lookSceneDeferred = false;
