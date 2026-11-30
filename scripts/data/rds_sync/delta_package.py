@@ -42,6 +42,9 @@ SUPPORTED = {
 }
 MAX_CHANGES = 10_000
 MAX_PACKAGE_BYTES = 512_000
+MATCH_TABLE = "public.yt_oy_product_match"
+MATCH_PK = "match_id"
+MATCH_SEQ = "public.yt_oy_product_match_match_id_seq"
 STATE_FIELDS = (
     "schemas",
     "application_schema_candidates",
@@ -153,20 +156,62 @@ async def read_contract(conn, table):
         WHERE k.conrelid=$1::text::regclass AND k.contype='f' ORDER BY 1""",
         table,
     )
-    return {
+    result = {
         "pk_columns": pk,
         "columns": [dict(r) for r in rows],
         "parents": sorted({r["parent"] for r in fks}),
     }
+    if table == MATCH_TABLE and any(r["name"] == MATCH_PK and r["identity"] for r in rows):
+        # Only the existing match identity column is eligible in this synthetic
+        # experiment. pg_get_serial_sequence proves ownership, not merely a name.
+        seq = await conn.fetchval("SELECT pg_get_serial_sequence($1,$2)", table, MATCH_PK)
+        require(seq == MATCH_SEQ, "Unexpected match identity sequence ownership")
+        definition = await conn.fetchrow(
+            """SELECT format_type(s.seqtypid,NULL) AS type,s.seqincrement AS increment,
+            s.seqmin AS minimum,s.seqmax AS maximum,s.seqcache AS cache,s.seqcycle AS cycle
+            FROM pg_sequence s WHERE s.seqrelid=$1::text::regclass""",
+            seq,
+        )
+        require(definition is not None, "Missing match sequence")
+        result["identity_sequence"] = {"name": seq, **dict(definition)}
+    return result
 
 
-def validate_contract(contract, meta, has_inserts):
-    require(set(contract) == {"pk_columns", "columns", "parents"}, "Invalid contract")
+def validate_contract(contract, meta, has_inserts, table=None):
+    required = {"pk_columns", "columns", "parents"}
+    seq = contract.get("identity_sequence")
+    require(
+        set(contract) == required | ({"identity_sequence"} if seq is not None else set()),
+        "Invalid contract",
+    )
     require(
         contract["pk_columns"] == meta["pk_columns"]
         and [c["name"] for c in contract["columns"]] == meta["columns"],
         "PK/column contract differs",
     )
+    if seq is not None:
+        require(
+            table == MATCH_TABLE
+            and contract["pk_columns"] == [MATCH_PK]
+            and seq
+            == {
+                "name": MATCH_SEQ,
+                "type": "bigint",
+                "increment": 1,
+                "minimum": 1,
+                "maximum": 9223372036854775807,
+                "cache": 1,
+                "cycle": False,
+            },
+            "Unsupported match identity sequence definition",
+        )
+        match = next((c for c in contract["columns"] if c["name"] == MATCH_PK), {})
+        require(
+            match.get("identity") in {"a", "d"}
+            and match.get("typ") == "int8"
+            and match.get("not_null") is True,
+            "Unsupported match identity column",
+        )
     for c in contract["columns"]:
         require(
             set(c)
@@ -190,8 +235,10 @@ def validate_contract(contract, meta, has_inserts):
         )
         require(not c["generated"], f"Generated columns unsupported: {c['name']}")
         if has_inserts:
+            approved_identity = seq is not None and c["name"] == MATCH_PK
             require(
-                not c["identity"] and "nextval(" not in (c["default_expr"] or "").lower(),
+                approved_identity
+                or (not c["identity"] and "nextval(" not in (c["default_expr"] or "").lower()),
                 "Identity/sequence-backed inserts require separate sequence review",
             )
     require(
@@ -229,10 +276,60 @@ def require_candidate_plan(scope, policy, local_inv, aws_inv):
     return plan
 
 
-def expected_after(scope):
+def sequence_plan(scope, contracts, operations):
+    """Derive one fixture sequence correction from reviewed manifests and INSERT IDs."""
+    contract = contracts.get(MATCH_TABLE, {})
+    definition = contract.get("identity_sequence")
+    inserted = [o for o in operations.get(MATCH_TABLE, []) if o["operation"] == "insert"]
+    if not definition or not inserted:
+        return None
+    maximum = definition["maximum"]
+
+    def next_value(state):
+        require(
+            isinstance(state, dict)
+            and set(state) == {"last_value", "is_called"}
+            and type(state["last_value"]) is int
+            and type(state["is_called"]) is bool,
+            "Invalid sequence state",
+        )
+        value = state["last_value"]
+        require(1 <= value <= maximum, "Sequence value outside supported bounds")
+        return value + int(state["is_called"])
+
+    source = scope["local_manifest"]["sequences"].get(MATCH_SEQ)
+    target = scope["aws_manifest"]["sequences"].get(MATCH_SEQ)
+    ids = []
+    for op in inserted:
+        value = op["pk"][MATCH_PK]
+        require(
+            isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 19,
+            "Invalid explicit match identity",
+        )
+        number = int(value)
+        require(str(number) == value and 1 <= number < maximum, "Match identity outside bounds")
+        ids.append(number)
+    before_next = next_value(target)
+    desired = max(next_value(source), before_next, max(ids) + 1)
+    require(desired <= maximum, "Sequence exhausted")
+    return {
+        "sequence": MATCH_SEQ,
+        "source_state": source,
+        "target_before": target,
+        "next_value": desired,
+        "restart_needed": desired != before_next,
+        "target_after": {"last_value": desired, "is_called": False}
+        if desired != before_next
+        else target,
+    }
+
+
+def expected_after(scope, seq_plan=None):
     after = copy.deepcopy(scope["aws_manifest"])
     for t in scope["selected_tables"]:
         after["tables"][t] = copy.deepcopy(scope["local_manifest"]["tables"][t])
+    if seq_plan is not None:
+        after["sequences"][MATCH_SEQ] = copy.deepcopy(seq_plan["target_after"])
     return after
 
 
@@ -253,7 +350,7 @@ def build_package(scope, policy, local_inv, aws_inv, contracts, source_rows):
     operations = {}
     for t, meta in plan["tables"].items():
         contract = contracts[t]
-        validate_contract(contract, meta, bool(meta["insert_candidates"]))
+        validate_contract(contract, meta, bool(meta["insert_candidates"]), t)
         expected_keys = {
             r["pk_sha256"] for r in meta["insert_candidates"] + meta["update_candidates"]
         }
@@ -284,8 +381,9 @@ def build_package(scope, policy, local_inv, aws_inv, contracts, source_rows):
                     }
                 )
         operations[t] = ops
+    seq_plan = sequence_plan(scope, contracts, operations)
     body = {
-        "package_version": 1,
+        "package_version": 2,
         "mode": "fixture_only",
         "scope_sha256": digest(scope),
         "policy_sha256": digest(policy),
@@ -294,7 +392,8 @@ def build_package(scope, policy, local_inv, aws_inv, contracts, source_rows):
         "source_fixture": SOURCE_DB,
         "target_fixture": TARGET_DB,
         "before": scope["aws_manifest"],
-        "after": expected_after(scope),
+        "after": expected_after(scope, seq_plan),
+        "sequence_plan": seq_plan,
         "contracts": contracts,
         "execution_order": dependency_order(contracts),
         "operations": operations,
@@ -332,11 +431,12 @@ def validate_package(package, scope, policy, local_inv, aws_inv):
             "contracts",
             "execution_order",
             "operations",
+            "sequence_plan",
         },
         "Invalid package envelope",
     )
     require(
-        body["package_version"] == 1
+        body["package_version"] == 2
         and body["mode"] == "fixture_only"
         and body["source_fixture"] == SOURCE_DB
         and body["target_fixture"] == TARGET_DB,
@@ -350,10 +450,6 @@ def validate_package(package, scope, policy, local_inv, aws_inv):
         "Package/plan mismatch",
     )
     require(
-        body["before"] == scope["aws_manifest"] and body["after"] == expected_after(scope),
-        "Unexpected expected state",
-    )
-    require(
         set(body["contracts"]) == set(body["operations"]) == set(plan["tables"]),
         "Unexpected operation table",
     )
@@ -361,7 +457,7 @@ def validate_package(package, scope, policy, local_inv, aws_inv):
         body["execution_order"] == dependency_order(body["contracts"]), "FK execution order differs"
     )
     for t, meta in plan["tables"].items():
-        validate_contract(body["contracts"][t], meta, bool(meta["insert_candidates"]))
+        validate_contract(body["contracts"][t], meta, bool(meta["insert_candidates"]), t)
         expected = {
             e["pk_sha256"]: (kind, e)
             for kind, items in (
@@ -401,6 +497,13 @@ def validate_package(package, scope, policy, local_inv, aws_inv):
             else:
                 require(not set(changed) & set(meta["pk_columns"]), "PK update forbidden")
         require(not expected, "Missing operation")
+    seq_plan = sequence_plan(scope, body["contracts"], body["operations"])
+    require(body["sequence_plan"] == seq_plan, "Unexpected sequence plan")
+    require(
+        body["before"] == scope["aws_manifest"]
+        and body["after"] == expected_after(scope, seq_plan),
+        "Unexpected expected state",
+    )
     return body
 
 
@@ -436,7 +539,7 @@ async def export_fixture(conn, scope, policy, local_inv, aws_inv):
     contracts, rows = {}, {}
     for t, meta in plan["tables"].items():
         contract = await read_contract(conn, t)
-        validate_contract(contract, meta, bool(meta["insert_candidates"]))
+        validate_contract(contract, meta, bool(meta["insert_candidates"]), t)
         await guard_contract(conn, t, contract)
         contracts[t] = contract
         keys = [r["pk_sha256"] for r in meta["insert_candidates"] + meta["update_candidates"]]
@@ -478,7 +581,8 @@ async def run_operation(conn, table, contract, op):
         cols = list(values)
         names = ",".join(ident(c) for c in cols)
         casts = ",".join(bind_cast(n, c, meta) for n, c in enumerate(cols, 1))
-        sql = f"INSERT INTO {safe_table(table)} ({names}) VALUES ({casts})"
+        override = " OVERRIDING SYSTEM VALUE" if contract.get("identity_sequence") else ""
+        sql = f"INSERT INTO {safe_table(table)} ({names}){override} VALUES ({casts})"
         result = await conn.execute(sql, *[values[c] for c in cols])
         require(result == "INSERT 0 1", "Expected one inserted row")
     else:
@@ -515,6 +619,45 @@ async def run_operation(conn, table, contract, op):
     )
 
 
+async def verify_target_contracts(conn, body):
+    for t in body["execution_order"]:
+        contract = await read_contract(conn, t)
+        require(contract == body["contracts"][t], "Target column/PK/FK contract changed")
+        await guard_contract(conn, t, contract)
+
+
+async def execute_fixture_operations(conn, body, label):
+    # Same validated INSERT/UPDATE and expected-state checks for preview and apply.
+    await require_fixture(conn, "aws")
+    for t in body["execution_order"]:
+        for op in body["operations"][t]:
+            await run_operation(conn, t, body["contracts"][t], op)
+    seq_plan = body["sequence_plan"]
+    if seq_plan is not None:
+        require(
+            await conn.fetchval("SELECT max(match_id) FROM public.yt_oy_product_match")
+            < seq_plan["next_value"],
+            "Sequence next value would collide with existing match identity",
+        )
+        current = dict(
+            await conn.fetchrow(
+                "SELECT last_value,is_called FROM public.yt_oy_product_match_match_id_seq"
+            )
+        )
+        require(current == seq_plan["target_before"], "Match sequence drifted before restart")
+        if seq_plan["restart_needed"]:
+            # RESTART is transactional; nextval/setval are deliberately not used.
+            # Exclusive fixture ownership is required; not an operational lock protocol.
+            value = seq_plan["next_value"]
+            require(
+                type(value) is int and 1 <= value <= 9223372036854775807, "Invalid restart value"
+            )
+            await conn.execute(
+                f"ALTER SEQUENCE public.yt_oy_product_match_match_id_seq RESTART WITH {value}"
+            )
+    assert_state(await capture_state(conn, "aws"), body["after"], label)
+
+
 async def preview_fixture(conn, package, scope, policy, local_inv, aws_inv):
     body = validate_package(package, scope, policy, local_inv, aws_inv)
     require(
@@ -530,14 +673,8 @@ async def preview_fixture(conn, package, scope, policy, local_inv, aws_inv):
         await reject_user_triggers(conn)
         assert_state(await capture_state(conn, "aws"), body["before"], "Target baseline")
         baseline_verified = True
-        for t in body["execution_order"]:
-            contract = await read_contract(conn, t)
-            require(contract == body["contracts"][t], "Target column/PK/FK contract changed")
-            await guard_contract(conn, t, contract)
-        for t in body["execution_order"]:
-            for op in body["operations"][t]:
-                await run_operation(conn, t, body["contracts"][t], op)
-        assert_state(await capture_state(conn, "aws"), body["after"], "Preview expected state")
+        await verify_target_contracts(conn, body)
+        await execute_fixture_operations(conn, body, "Preview expected state")
     finally:
         await tx.rollback()
         if baseline_verified:
