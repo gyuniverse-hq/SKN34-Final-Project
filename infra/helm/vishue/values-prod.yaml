@@ -31,7 +31,7 @@ api:
 image:
   # Temporary cutover registry (ECR in the camp account). Switch back to GHCR after org push rights exist.
   registry: 027099020675.dkr.ecr.ap-northeast-2.amazonaws.com
-  tag: "sha-439e30f"
+  tag: "sha-d6d6b37"
   pullPolicy: IfNotPresent
 
 supabase:
