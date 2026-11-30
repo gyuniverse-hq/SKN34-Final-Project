@@ -3,10 +3,9 @@
 import copy
 import unittest
 
+from db_cutover_manifest import digest
 from row_plan import MAX_ROWS, build_plan, make_scope, table_hash, validate_scope
 from test_compare_manifests import fixture, fp, tiny_policy
-
-from db_cutover_manifest import digest
 
 TABLE = "public.product"
 TIME = "2026-11-30T01:00:00+00:00"

@@ -142,7 +142,7 @@ async def capture(args):
             # Only physical ordinary tables and populated materialized views. Partition parents
             # are represented by their leaves; ONLY avoids double-counting inherited rows.
             table_rows = await conn.fetch(
-                """SELECT n.nspname,c.relname,c.relkind,c.relispopulated
+                """SELECT n.nspname,c.relname,c.relkind::text AS relkind,c.relispopulated
                 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=ANY($1::text[])
                 AND c.relkind IN ('r','m') ORDER BY 1,2""",
                 schemas,

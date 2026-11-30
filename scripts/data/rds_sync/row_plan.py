@@ -13,7 +13,6 @@ import json
 from pathlib import Path
 
 from compare_manifests import IDENT, SHA256, compare, flatten_policy, load, require
-
 from db_cutover_manifest import digest
 
 ROOT = Path(__file__).resolve().parent
