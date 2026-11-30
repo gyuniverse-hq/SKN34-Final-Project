@@ -58,3 +58,26 @@ uv run python -B ../../scripts/data/data_quality/quality_gate.py --baseline "%RL
 ```
 
 PASS는 정의된 파일 검사 범위의 합격이며 적재 승인이 아니다. REVIEW_REQUIRED/BLOCKED는 종료 코드 2로 반환한다. 기존 보고서 파일을 덮어쓰지 않는다.
+
+## 영상·상품 매핑, 룩 및 영상 태그 품질 검증 (2단계)
+
+- `video_rules.py`: 연구 원본/언급, 확정 매칭, 명시 연결, 룩 공개 조건, 상품·색상 소속, AR 참조 및 현재 코드북의 태그 규칙을 검사한다.
+- `capture_video_baseline.py`: 필요한 열만 14개 카탈로그·참조 테이블에서 로컬 읽기 전용으로 수집한다. 기존 호수 resolver의 근거에 필요한 색상 이력도 포함한다. 코드북 해시, PK 및 투영 컬럼 목록을 기록한다.
+- `video_gate.py`: 1단계와 동일한 변경 입력 계약으로 예상 투영 상태를 구성하고 기존/신규 문제를 분리해 보고한다. 모든 의미적 변경은 REVIEW 대상이며 자동으로 매핑 또는 공개를 승인하지 않는다.
+- 원본 미확인 가격/옵션, 아직 등록되지 않은 영상 및 미서빙 상품 등 기존 공백을 임의 보정하지 않는다. 기존 미해결 참조를 보고하지만 별도 작업으로 보강하지 않는다.
+- 확정 원본 옵션에 대해 정확한 서빙 호수 또는 기존 코드가 사용하는 출처 기반 fallback을 확인한다. 최신 색상 값이 NULL이면 과거 값으로 대체하지 않으며, 미해결이면 오류 대신 검토로 보고한다.
+- 상품·색상·올리브영 참조 테이블은 이 단계에서 읽기 전용이다. 여러 도메인에 걸친 신규 상품+매핑은 향후 통합 계획에서 검증한다. 여기서 입력하는 행은 검사에 필요한 투영 필드이며 실제 적재에 필요한 전체 행이 아니다.
+
+### 로컬 영상 검증 기준 수집
+
+```cmd
+uv run --group data python -B ../../scripts/data/data_quality/capture_video_baseline.py --codebook seed\look_tag_codebook_v3.json --output "%RLT%\video-quality-local-baseline.json"
+```
+
+### 준비된 변경 계획 검사
+
+```cmd
+uv run python -B ../../scripts/data/data_quality/video_gate.py --baseline "%RLT%\video-quality-local-baseline.json" --codebook seed\look_tag_codebook_v3.json --batch "%RLT%\video-quality-changes.json" --output "%RLT%\video-quality-report.json"
+```
+
+검증 대상 및 기존 오류 수는 별도 보고된다. 실제 의미적 타당성 확인, 전체 원본 필드 검증, API resolver 결과의 사후 비교 및 로컬/운영 실제 적용은 후속 작업이다.
