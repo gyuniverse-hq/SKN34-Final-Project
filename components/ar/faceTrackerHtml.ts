@@ -4240,7 +4240,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         let categoryPixels;
         try {
           const pixels = mask.getAsUint8Array();
-          if (lookMode) categoryPixels = pixels;
+          categoryPixels = pixels;
           envKeepBackground(pixels, mask.width, mask.height);
         } catch (e) { /* backlight ratio is best-effort */ }
         if (forSkin && wantSkinMask()) applyFoundSkinMask(mask, result.confidenceMasks, categoryPixels);
