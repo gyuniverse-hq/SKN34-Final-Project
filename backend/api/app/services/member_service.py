@@ -10,7 +10,7 @@ from app.core.config import get_settings
 from app.core.db import get_session
 from app.core.errors import ApiError
 from app.repositories.member_repository import MemberRepository
-from app.schemas.member import MemberRecord, MeResponse, SkinAccess, TermsStatus
+from app.schemas.member import MemberRecord, MeResponse, SkinAccess, SkinAccessStatus, TermsStatus
 from app.services.account_deletion_service import AccountDeletionRequests
 
 # Same value as TERMS_VERSION in the app's constants/legal.ts. Bump both when the terms change.
@@ -66,8 +66,12 @@ class MemberService:
     async def first_ar_visit(self, user: AuthUser) -> bool:
         return await self._members.claim_first_ar_visit(user.id)
 
-    async def skin_access(self, user: AuthUser) -> SkinAccess:
-        return _skin_access(await self._members.get(user.id))
+    async def skin_access(self, user: AuthUser) -> SkinAccessStatus:
+        access = _skin_access(await self._members.get(user.id))
+        return SkinAccessStatus(
+            **access.model_dump(by_alias=False),
+            subscription_mode=get_settings().skin_subscription_mode,
+        )
 
     async def complete_analysis(self, user: AuthUser, run_id: str) -> SkinAccess:
         member = await self._members.complete_analysis(user.id, run_id)

@@ -12,7 +12,13 @@ def format_krw(amount: int) -> str:
 
 
 def checkout_page(
-    *, client_key: str, order_id: str, order_name: str, amount: int, checkout_token: str
+    *,
+    client_key: str,
+    order_id: str,
+    order_name: str,
+    amount: int,
+    checkout_token: str,
+    membership_test: bool = False,
 ) -> str:
     # Escape `<` so order names cannot break out of the surrounding <script> tag.
     data = json.dumps(
@@ -27,6 +33,13 @@ def checkout_page(
     ).replace("<", "\\u003c")
     title = html.escape(order_name)
     total = html.escape(format_krw(amount))
+    result_path = "/pay/membership" if membership_test else "/pay"
+    label = "구독 상품" if membership_test else "주문 상품"
+    hint = (
+        "멤버십 테스트 결제입니다. 실제 청구 금액은 0원입니다."
+        if membership_test
+        else "아래에서 결제 수단을 선택한 뒤 결제를 완료해 주세요."
+    )
     return f"""<!doctype html>
 <html lang="ko">
 <head>
@@ -76,11 +89,11 @@ def checkout_page(
   <div class="wrap">
     <div class="brand">VISHUE</div>
     <div class="card">
-      <div class="label">주문 상품</div>
+      <div class="label">{label}</div>
       <p class="order-name">{title}</p>
       <div class="label">결제 금액</div>
       <p class="amount">{total}</p>
-      <p class="hint">아래에서 결제 수단을 선택한 뒤 결제를 완료해 주세요.</p>
+      <p class="hint">{hint}</p>
     </div>
     <div id="boot" class="state"><div class="spinner" aria-hidden="true"></div><div>결제 수단을 준비하고 있어요…</div></div>
     <div id="payment-method" hidden></div>
@@ -121,8 +134,8 @@ def checkout_page(
             await widgets.requestPayment({{
               orderId: d.order_id,
               orderName: d.order_name,
-              successUrl: location.origin + '/pay/success?token=' + encodeURIComponent(d.checkout_token),
-              failUrl: location.origin + '/pay/fail',
+              successUrl: location.origin + '{result_path}/success?token=' + encodeURIComponent(d.checkout_token),
+              failUrl: location.origin + '{result_path}/fail',
             }});
           }} catch (e) {{
             pay.disabled = false;
@@ -187,5 +200,81 @@ def fail_page() -> str:
     <p>앱으로 돌아가 상태를 확인한 뒤 다시 시도해 주세요.</p>
   </div>
   <script>setTimeout(()=>{location.href='kbeautyar://payment-result?status=failed'},600)</script>
+</body>
+</html>"""
+
+
+def membership_result_page(*, confirm: bool) -> str:
+    message = (
+        "테스트 결제를 확인하고 있어요…"
+        if confirm
+        else "테스트 결제가 완료되지 않았어요. 앱으로 돌아가 다시 시도해 주세요."
+    )
+    script = (
+        """
+  <button id="retry" type="button" hidden>결제 확인 다시 시도</button>
+  <script>
+    const query = new URLSearchParams(location.search);
+    const status = document.getElementById('status');
+    const retry = document.getElementById('retry');
+    async function confirmCheckout() {
+      retry.hidden = true;
+      status.textContent = '테스트 결제를 확인하고 있어요…';
+      try {
+        const response = await fetch('/api/payments/skin-subscription/confirm', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            orderId: query.get('orderId'),
+            paymentKey: query.get('paymentKey'),
+            amount: Number(query.get('amount')),
+            checkoutToken: query.get('token'),
+          }),
+        });
+        if (!response.ok) {
+          const error = await response.json().catch(() => ({}));
+          if (error.code === 'subscription_active') {
+            status.textContent = '구독이 이미 활성화되어 있어요. 앱으로 돌아가 주세요.';
+            return;
+          }
+          if (error.code === 'checkout_expired' || error.code === 'not_found') {
+            status.textContent = '결제창이 만료됐어요. 앱에서 새 결제창을 열어 주세요.';
+            return;
+          }
+          throw new Error('Confirmation pending');
+        }
+        status.textContent = '30일 구독이 활성화됐어요. 브라우저를 닫고 앱으로 돌아가 주세요.';
+      } catch {
+        status.textContent = '아직 결제를 확인하지 못했어요. 잠시 후 다시 확인해 주세요.';
+        retry.hidden = false;
+      }
+    }
+    retry.addEventListener('click', confirmCheckout);
+    void confirmCheckout();
+  </script>"""
+        if confirm
+        else ""
+    )
+    return f"""<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <meta name="referrer" content="no-referrer"/>
+  <title>VISHUE 멤버십 테스트 결제</title>
+  <style>
+    body{{margin:0;min-height:100vh;display:grid;place-items:center;
+      background:#FFFAF9;color:#33242D;font-family:system-ui,sans-serif;}}
+    main{{max-width:320px;padding:24px;text-align:center;line-height:1.5;}}
+    h1{{font-size:20px;}}
+    button{{border:0;border-radius:12px;padding:12px 16px;background:#782C4C;color:#fff;font:inherit;}}
+  </style>
+</head>
+<body>
+  <main>
+    <h1>VISHUE 멤버십 테스트 결제</h1>
+    <p id="status" role="status">{message}</p>
+    {script}
+  </main>
 </body>
 </html>"""

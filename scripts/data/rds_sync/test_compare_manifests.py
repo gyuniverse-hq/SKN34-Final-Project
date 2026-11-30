@@ -168,15 +168,16 @@ class ComparisonTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Wrong manifest/database"):
             compare(local, aws, tiny_policy())
 
-    def test_proposed_0044_policy_explicit(self):
+    def test_proposed_policy_explicit(self):
         policy = load(Path(__file__).with_name("table_policy.json"))
         classification = flatten_policy(policy)
-        self.assertEqual(len(classification), 105)
+        self.assertEqual(len(classification), 106)
         for name in (
             "public.members",
             "public.reward_attendance",
             "public.product_admin_state",
             "public.look_posts",
+            "public.skin_subscription_checkouts",
         ):
             self.assertEqual(classification[name]["treatment"], "preserve")
         for name in (

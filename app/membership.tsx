@@ -3,16 +3,17 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useQueryClient } from '@tanstack/react-query';
 import { Image } from 'expo-image';
 import { LinearGradient } from 'expo-linear-gradient';
-import { useRouter } from 'expo-router';
-import { useState, type ComponentProps } from 'react';
-import { skinAccessKey, useSkinAccess, type SkinAccess } from '@/hooks/useSkinAccess';
-import { apiPost } from '@/lib/api';
+import { useFocusEffect, useRouter } from 'expo-router';
+import * as WebBrowser from 'expo-web-browser';
+import { useCallback, useState, type ComponentProps } from 'react';
+import { skinAccessKey, useSkinAccess } from '@/hooks/useSkinAccess';
+import { ApiError, apiPost } from '@/lib/api';
 import { notify, offerAction } from '@/lib/confirm';
 import { loginHref } from '@/lib/routes';
 import { readSkinProfile } from '@/lib/skinProfile';
 import { registerSkinReport } from '@/lib/skinRegistration';
 import { STORAGE_KEYS } from '@/lib/storage';
-import { ScrollView, StyleSheet, Text, View } from 'react-native';
+import { AppState, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Button } from '@/components/ui/Button';
 import { homeHeading, homeLayout, homeType } from '@/constants/homeLayout';
@@ -30,18 +31,37 @@ const BENEFITS: { icon: ComponentProps<typeof Ionicons>['name']; title: Translat
 export default function MembershipScreen() {
   const { t } = useI18n();
   const access = useSkinAccess();
+  const { owner, retry: refetchAccess } = access;
   const router = useRouter();
   const cache = useQueryClient();
   const [busy, setBusy] = useState(false);
   const home = () => router.dismissTo('/(tabs)');
+  const canTestCheckout = access.subscriptionMode === 'test_checkout';
+  const joinLabel = !owner ? 'login.submit'
+    : canTestCheckout ? 'skinAccess.testCheckout' : 'skinAccess.unavailable';
+
+  useFocusEffect(useCallback(() => {
+    if (!owner) return;
+    const listener = AppState.addEventListener('change', state => {
+      if (state === 'active') void refetchAccess({ cancelRefetch: false });
+    });
+    return () => listener.remove();
+  }, [owner, refetchAccess]));
+
   async function join() {
-    if (!access.owner) { router.push(loginHref('membership')); return; }
-    const owner = access.owner;
+    if (!owner) { router.push(loginHref('membership')); return; }
+    const startsCheckout = !access.subscribed;
+    if (startsCheckout && !canTestCheckout) return;
     setBusy(true);
     try {
-      if (!access.subscribed) {
-        const status = await apiPost<SkinAccess>('/api/me/skin-access/dev-subscription', {}, { expectedUserId: owner });
-        cache.setQueryData(skinAccessKey(owner), status);
+      if (startsCheckout) {
+        const { checkoutUrl } = await apiPost<{ checkoutUrl: string }>(
+          '/api/payments/skin-subscription', {}, { expectedUserId: owner }
+        );
+        const result = await WebBrowser.openBrowserAsync(checkoutUrl);
+        // Android resolves on open. The app-state listener refreshes access on return.
+        if (result.type !== 'opened') await refetchAccess();
+        return;
       }
       const guest = await readSkinProfile();
       if (guest && !await readSkinProfile(owner)) {
@@ -55,7 +75,10 @@ export default function MembershipScreen() {
           } catch { notify(t('skin.storageFailed')); }
         }, home);
       } else home();
-    } catch { notify(t('skinAccess.joinFailed')); }
+    } catch (error) {
+      if (error instanceof ApiError && error.code === 'subscription_active') await refetchAccess();
+      else notify(t(startsCheckout ? 'skinAccess.checkoutFailed' : 'skinAccess.joinFailed'));
+    }
     finally { setBusy(false); }
   }
 
@@ -92,8 +115,8 @@ export default function MembershipScreen() {
       <View style={styles.footer}>
         {access.error ? <Button label={t('skin.retry')} onPress={() => { void access.retry(); }} />
           : access.subscribed ? <Button label={t('skinAccess.active')} icon="checkmark-circle-outline" loading={busy} disabled={busy} onPress={() => { void join(); }} />
-          : <Button label={t(__DEV__ ? 'skinAccess.devJoin' : 'skinAccess.unavailable')} loading={busy}
-              disabled={!__DEV__ || !access.ready || busy} onPress={() => { void join(); }} />}
+          : <Button label={t(joinLabel)} loading={busy}
+              disabled={!access.ready || busy || (!!owner && !canTestCheckout)} onPress={() => { void join(); }} />}
       </View>
     </SafeAreaView>
   );

@@ -6,7 +6,12 @@ import { readSkinProfile } from '@/lib/skinProfile';
 import { recoverMemberReport } from '@/lib/skinRegistration';
 import { STORAGE_KEYS } from '@/lib/storage';
 
-export interface SkinAccess { subscribed: boolean; trialUsed: boolean; expiresAt: string | null }
+export interface SkinAccess {
+  subscribed: boolean;
+  trialUsed: boolean;
+  expiresAt: string | null;
+  subscriptionMode?: 'test_checkout' | 'dev_grant' | 'unavailable';
+}
 export const skinAccessKey = (owner: string | null) => ['skin-access', owner] as const;
 
 export function useSkinAccess() {
@@ -33,6 +38,6 @@ export function useSkinAccess() {
   });
   const subscribed = ready && query.isSuccess && query.data.subscribed && !!query.data.expiresAt
     && Date.parse(query.data.expiresAt) > Date.now();
-  return { owner, ready: ready && query.isSuccess, subscribed,
+  return { owner, ready: ready && query.isSuccess, subscribed, subscriptionMode: query.data?.subscriptionMode,
     trialUsed: query.data?.trialUsed === true, error: query.isError, retry: query.refetch };
 }

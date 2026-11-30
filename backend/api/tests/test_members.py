@@ -117,4 +117,5 @@ def test_dev_subscription_cannot_be_activated_in_production(monkeypatch):
         "subscribed": False,
         "trialUsed": False,
         "expiresAt": None,
+        "subscriptionMode": "unavailable",
     }

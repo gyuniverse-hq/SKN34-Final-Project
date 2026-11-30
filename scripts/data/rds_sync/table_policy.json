@@ -1,7 +1,7 @@
 {
   "policy_version": 1,
   "schema": "public",
-  "reviewed_revision": "0044",
+  "reviewed_revision": "0045",
   "status": "draft_for_team_review_read_only",
   "groups": [
     {
@@ -15,7 +15,8 @@
         "lip_eval_slots", "look_post_reports", "look_post_votes", "look_posts", "members",
         "order_lines", "orders", "product_admin_state", "recommendation_candidates",
         "recommendation_impressions", "recommendation_requests", "reward_attendance",
-        "reward_coupons", "skincare_recommendation_events", "staff_roles", "user_behavior_events"
+        "reward_coupons", "skin_subscription_checkouts", "skincare_recommendation_events",
+        "staff_roles", "user_behavior_events"
       ]
     },
     {
