@@ -1,4 +1,6 @@
 # AWS EKS (ap-northeast-2). See docs/DEPLOYMENT.md and ADR-0011 / ADR-0012.
+mlflow:
+  enabled: true
 env: production
 
 admin:
