@@ -21,10 +21,9 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from compare_manifests import IDENT, load, require
+from db_cutover_manifest import digest, ident, schema_fingerprints
 from row_plan import MAX_HASH_CELLS, POLICY, SIDES, validate_inventory, validate_scope, write_json
 from snapshot import RDS_HOST, build_job
-
-from db_cutover_manifest import digest, ident, schema_fingerprints
 
 ROOT = Path(__file__).resolve().parent
 BEGIN = "RDS_SYNC_ROW_INVENTORY_V1_BEGIN"

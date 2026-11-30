@@ -10,10 +10,9 @@ import asyncio
 import getpass
 
 from compare_manifests import require
+from db_cutover_manifest import digest, ident, schema_fingerprints
 from row_inventory import collect_tables, table_columns
 from row_plan import build_plan, make_scope, table_hash
-
-from db_cutover_manifest import digest, ident, schema_fingerprints
 
 DB = "vishue_rds_sync_fixture"
 TABLES = ("product", "member", "mixed", "alembic_version")

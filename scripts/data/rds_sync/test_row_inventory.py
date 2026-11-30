@@ -71,6 +71,7 @@ class RowInventoryTests(unittest.TestCase):
 
         policy = load(POLICY)
         local, aws = fixture()
+        local["alembic_versions"] = aws["alembic_versions"] = [policy["reviewed_revision"]]
         names = flatten_policy(policy)
         local["tables"] = {name: fp(name) for name in names}
         aws["tables"] = copy.deepcopy(local["tables"])
