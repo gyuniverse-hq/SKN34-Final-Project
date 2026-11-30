@@ -5,6 +5,8 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ $name }}
+  labels:
+    {{- include "vishue.labels" . | nindent 4 }}
 spec:
   replicas: 1
   strategy:
@@ -31,6 +33,9 @@ spec:
             - "--host=0.0.0.0"
             - "--port=5000"
             - "--workers=1"
+            # MLflow 3.x security middleware defaults to localhost-only HTTP hosts.
+            - "--allowed-hosts=*"
+            - "--cors-allowed-origins=*"
             - "--backend-store-uri=sqlite:////mlflow/mlflow.db"
             - "--artifacts-destination=/mlflow/artifacts"
           ports:
@@ -39,12 +44,13 @@ spec:
           readinessProbe:
             tcpSocket:
               port: http
+            # Full image import + Uvicorn bind is slow; avoid false CrashLoop before listen.
+            initialDelaySeconds: {{ .Values.mlflow.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.mlflow.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.mlflow.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.mlflow.readiness.failureThreshold }}
           resources:
-            requests:
-              cpu: 100m
-              memory: 256Mi
-            limits:
-              memory: 1Gi
+            {{- toYaml .Values.mlflow.resources | nindent 12 }}
           volumeMounts:
             - name: data
               mountPath: /mlflow
@@ -57,6 +63,8 @@ apiVersion: v1
 kind: Service
 metadata:
   name: {{ $name }}
+  labels:
+    {{- include "vishue.labels" . | nindent 4 }}
 spec:
   type: ClusterIP
   selector:
@@ -70,6 +78,8 @@ apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: {{ $name }}
+  labels:
+    {{- include "vishue.labels" . | nindent 4 }}
 spec:
   accessModes: [ReadWriteOnce]
   resources:

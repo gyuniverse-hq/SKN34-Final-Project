@@ -1,6 +1,12 @@
 # AWS EKS (ap-northeast-2). See docs/DEPLOYMENT.md and ADR-0011 / ADR-0012.
 mlflow:
   enabled: true
+  resources:
+    requests:
+      cpu: 100m
+      memory: 768Mi
+    limits:
+      memory: 2Gi
 env: production
 
 admin:
