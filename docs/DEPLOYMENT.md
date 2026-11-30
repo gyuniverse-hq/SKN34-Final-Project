@@ -333,12 +333,13 @@ pwsh -File infra/scripts/bootstrap-platform.ps1
 
 | 시크릿 | 채울 값 |
 | --- | --- |
-| `vishue/production/api` | `DATABASE_URL`, `REDIS_URL`은 Terraform이 채워 둠. `NAVER_*`, `YOUTUBE_API_KEY`만 입력 |
+| `vishue/production/api` | `DATABASE_URL`, `REDIS_URL`은 Terraform이 채움. `NAVER_*`, `YOUTUBE_API_KEY`와 필요한 결제 설정을 입력 |
 | `vishue/production/chatbot` | `LLM_API_KEY`, 선택 `LANGFUSE_PUBLIC_KEY` 및 `LANGFUSE_SECRET_KEY` ([챗봇 운영 관측](#챗봇-운영-관측)) |
 
-멤버십 테스트 결제를 활성화할 배포에는 API 서버 설정에 같은 세트의 Toss 결제위젯 테스트 키
-(`SKIN_SUBSCRIPTION_TEST_CLIENT_KEY`는 `test_gck_`, `SKIN_SUBSCRIPTION_TEST_SECRET_KEY`는
-`test_gsk_`)와 앱에서 접속할 수 있는 결제 페이지 기준 주소(`PAYMENT_WEB_BASE_URL`)를 설정합니다.
+장바구니와 멤버십은 API 서버의 `TOSS_CLIENT_KEY`, `TOSS_SECRET_KEY`와 앱에서 접속할 수 있는
+결제 페이지 기준 주소(`PAYMENT_WEB_BASE_URL`)를 사용합니다. 멤버십 구독 버튼은
+Toss 결제위젯 테스트 키(`test_gck_`, `test_gsk_`)와 결제 페이지 주소가 설정되면 활성화됩니다.
+클라이언트 키와 시크릿 키는 같은 세트를 사용합니다.
 로컬 Compose는 루트 `.env`에서 읽고, AWS는 해당 값들을 `vishue/production/api` Secret에 넣습니다.
 API 배포 시 마이그레이션 `0045`가 적용되어야 합니다. Toss 테스트 결제가 승인되면 로그인한 회원에게
 30일 구독을 부여하며 실제 청구 금액은 0원입니다.

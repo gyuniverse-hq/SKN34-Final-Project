@@ -1,7 +1,7 @@
 import asyncio
 import os
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
@@ -36,8 +36,8 @@ def sandbox_settings():
     return Settings(
         _env_file=None,
         env="production",
-        skin_subscription_test_client_key="test_gck_membership",
-        skin_subscription_test_secret_key="test_gsk_membership",
+        toss_client_key="test_gck_cart",
+        toss_secret_key="test_gsk_cart",
         payment_web_base_url="https://checkout.example",
     )
 
@@ -99,8 +99,8 @@ def test_test_widget_payment_activates_only_once(checkout):
     page = client.get(path)
     assert page.status_code == 200
     assert page.headers["cache-control"] == "no-store"
-    assert "test_gck_membership" in page.text
-    assert "test_gsk_membership" not in page.text
+    assert "test_gck_cart" in page.text
+    assert "test_gsk_cart" not in page.text
     assert "https://js.tosspayments.com/v2/standard" in page.text
     assert "/pay/membership/success" in page.text
     assert CONFIRM in client.get("/pay/membership/success").text
@@ -119,13 +119,36 @@ def test_test_widget_payment_activates_only_once(checkout):
     toss.approve.assert_awaited_once_with("test-payment", body["orderId"], 9900)
 
 
-def test_live_keys_cannot_start_test_checkout(checkout):
+@pytest.mark.parametrize(
+    ("client_key", "secret_key"),
+    [
+        ("live_gck_cart", "live_gsk_cart"),
+        ("live_gck_cart", "test_gsk_cart"),
+        ("test_gck_cart", "live_gsk_cart"),
+    ],
+)
+def test_live_keys_cannot_use_membership_checkout(checkout, client_key, secret_key):
     client, member, toss, settings = checkout
-    settings.skin_subscription_test_client_key = "live_gck_example"
+    path, body = checkout_details(client)
+    settings.toss_client_key = client_key
+    settings.toss_secret_key = secret_key
     assert settings.skin_subscription_mode == "unavailable"
     assert client.post(START).status_code == 503
+    assert client.get(path).status_code == 503
+    assert client.post(CONFIRM, json=body).status_code == 503
     assert member.skin_subscription_until is None
     toss.approve.assert_not_awaited()
+
+
+def test_checkout_approver_uses_shared_test_secret(monkeypatch, sandbox_settings):
+    service_module = "app.services.skin_subscription_checkout_service"
+    build_approver = Mock()
+    monkeypatch.setattr(f"{service_module}.get_settings", lambda: sandbox_settings)
+    monkeypatch.setattr(f"{service_module}.TossPaymentsClient", build_approver)
+
+    get_skin_subscription_checkout_service(AsyncMock(spec=AsyncSession))
+
+    build_approver.assert_called_once_with("test_gsk_cart")
 
 
 def test_waits_for_confirmed_payment_and_recovers_retry(checkout):
