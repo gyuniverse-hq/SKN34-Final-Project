@@ -6,28 +6,45 @@ function moduleScript(html: string) {
   return match[1];
 }
 
-type RenderState = { face: boolean; drawn: boolean; lost: boolean; failDraw: boolean; failFilter: boolean; values: number[] };
+type RenderState = {
+  face: boolean; drawn: boolean; lost: boolean; failDraw: boolean; failFilter: boolean; values: number[];
+  still: boolean; settling: boolean; skinReady: boolean; lightNeedsMask: boolean; trace: string[];
+};
 
 function renderHarness() {
   const script = moduleScript(FACE_TRACKER_HTML);
   const messaging = script.slice(script.indexOf('  function post(message) {'), script.indexOf('  window.__kb'));
-  const frame = script.slice(script.indexOf('  function processFrame(now) {'), script.indexOf('  // Prefer requestVideoFrameCallback'));
-  const state: RenderState = { face: true, drawn: true, lost: false, failDraw: false, failFilter: false, values: [] };
+  const frame = script.slice(script.indexOf('  function deferLookSceneForSkin('), script.indexOf('  // Prefer requestVideoFrameCallback'));
+  const state: RenderState = {
+    face: true, drawn: true, lost: false, failDraw: false, failFilter: false, values: [],
+    still: true, settling: false, skinReady: false, lightNeedsMask: false, trace: [],
+  };
   const messages: Record<string, unknown>[] = [];
   const build = new Function('state', 'messages', `
-    let makeup = { lip: null }, pendingRender = null, pendingRestore = null, commandRendererId = null, lastRenderSeq = -1, lastStateSeq = -1;
-    let status = null, hasFace = true, lastFaceAt = 0, lastLightAt = 1, fpsFrames = 0, fpsAt = 0, fps = 0;
-    let landmarker = { detectForVideo: () => ({ faceLandmarks: state.face ? [{}] : [] }) };
+    let makeup = { lip: null }, pendingRender = null, pendingRenderZone = null, pendingRestore = null, commandRendererId = null, lastRenderSeq = -1, lastStateSeq = -1;
+    let lookMode = false, lookSceneDeferred = false;
+    let poseEnabled = false; const clearPoseHint = () => {};
+    let segCount = 0, segPerSec = 0, detectMs = 0, shapesOn = true, status = null, hasFace = true, lastFaceAt = 0, lastLightAt = 1, fpsFrames = 0, fpsAt = 0, fps = 0;
+    let landmarker = { detectForVideo: () => { state.trace.push('track'); return { faceLandmarks: state.face ? [{}] : [] }; } };
     let renderer = { get lost() { return state.lost; }, upload() {}, render() {
       if (state.failDraw) throw Error('draw failed');
       state.values.push(makeup.lip && makeup.lip.intensity);
+      state.trace.push('draw');
       return state.drawn;
     } };
     const window = { ReactNativeWebView: { postMessage: (s) => messages.push(JSON.parse(s)) } };
     const video = { readyState: 2, videoWidth: 100, videoHeight: 100 };
-    const filterLandmarks = () => { if (state.failFilter) throw Error('landmarks failed'); }, updateMesh = () => {}, TUNING = { lightEveryMs: 1000 };
-    const wantSkinMask = () => false, occGate = { lip: 1, eye: 1, cheek: 1 };
+    let faceSpeed = 0, sceneChange = 0, lastSceneAt = 0, lastFoundSegAt = 0, foundSkinReady = false;
+    const filterLandmarks = () => { if (state.failFilter) throw Error('landmarks failed'); faceSpeed = state.still ? 0 : 2; foundSkinReady = state.skinReady; };
+    const updateMesh = () => {}, readBlink = () => {}, TUNING = { lightEveryMs: 1000, faceStillSpeed: 1, sceneStillDiff: 1, lightStillMs: 1000 };
+    const wantSkinMask = () => state.skinReady, occGate = { lip: 1, eye: 1, cheek: 1 };
+    const camSettling = () => state.settling, lightSegDue = () => state.lightNeedsMask, segmenter = {}, segmentBusy = false;
+    const skinSegGap = () => 100, sampleScene = () => state.trace.push('scene');
+    const runSegmenter = (now, _light, skin) => { if (skin) { lastFoundSegAt = now; state.trace.push('skin'); } };
+    const envEvaluate = () => {}, maybeLockWhiteBalance = () => {}, measureLipThickness = () => {}, measureLipEdge = () => {}, updateHud = () => {};
     const hudOn = false, guide = null;
+    let renderErrors = 0, renderErrLast = '';   // the render's catch records the error it used to swallow
+    const console = { error: () => {} };
     ${messaging}
     ${frame}
     return { handleMessage, processFrame };
@@ -47,7 +64,116 @@ function restoreCommand(value: number | null, renderSeq = 2, rendererId = 'rende
     makeup: { lip: value === null ? null : { intensity: value } } };
 }
 
+it('acknowledges a blush command after drawing a fresh frame without a lip product', () => {
+  const h = renderHarness();
+  h.handleMessage({ ...renderCommand(0.4), zone: 'blush', makeup: { blush: { intensity: 0.4 } } });
+  expect(h.messages).toEqual([]);
+  h.processFrame(2);
+  expect(h.messages).toContainEqual(expect.objectContaining({ type: 'render_result', status: 'rendered' }));
+});
+
+describe('pose guidance', () => {
+  it('debounces persistent conditions and clears immediately on recovery or tracking loss', () => {
+    const script = moduleScript(FACE_TRACKER_HTML);
+    const tuning = script.match(/pose: (\{[^\n]+\})/)?.[1];
+    const pose = script.slice(script.indexOf('  let poseEnabled = false'), script.indexOf('  let lastLightHint = undefined'));
+    const messages: { type: string; value: string | null }[] = [];
+    const create = new Function('messages', `
+      const TUNING = { pose: ${tuning} }, canvas = { clientWidth: 100, clientHeight: 100 }, viewZoom = 1;
+      const post = (message) => messages.push(message);
+      ${pose}
+      return { postPoseHint, clearPoseHint };
+    `) as (m: typeof messages) => { postPoseHint: (face: { x: number; y: number; z: number }[], w: number, h: number, now: number) => void; clearPoseHint: () => void };
+    const tracker = create(messages);
+    const face = Array.from({ length: 455 }, () => ({ x: 0.5, y: 0.5, z: 0 }));
+    face[10].y = 0.35; face[152].y = 0.65; face[1].y = 0.515;
+    face[234].x = 0.4; face[454].x = 0.6;
+    tracker.postPoseHint(face, 100, 100, 10);
+    tracker.postPoseHint(face, 100, 100, 809);
+    expect(messages).toEqual([]);
+    tracker.postPoseHint(face, 100, 100, 810);
+    expect(messages).toEqual([{ type: 'pose_hint', value: 'closer' }]);
+    face[10].y = 0.25; face[152].y = 0.75; face[1].y = 0.525;
+    tracker.postPoseHint(face, 100, 100, 820);
+    expect(messages[1]).toEqual({ type: 'pose_hint', value: null });
+    face[10].y = 0.35; face[152].y = 0.65;
+    tracker.postPoseHint(face, 100, 100, 900);
+    tracker.postPoseHint(face, 100, 100, 1700);
+    tracker.clearPoseHint();
+    expect(messages.slice(-2)).toEqual([{ type: 'pose_hint', value: 'closer' }, { type: 'pose_hint', value: null }]);
+  });
+
+  it('prioritizes conditions and applies hysteresis', () => {
+    const script = moduleScript(FACE_TRACKER_HTML);
+    const tuning = script.match(/pose: (\{[^\n]+\})/)?.[1];
+    const pick = script.slice(script.indexOf('  function pickPoseHint('), script.indexOf('  function postPoseHint('));
+    const decide = new Function(`const TUNING = { pose: ${tuning} }; ${pick}; return pickPoseHint;`)() as (m: Record<string, number | boolean>, last: string | null) => string | null;
+    const face = { height: 0.5, clipped: false, yaw: 0, pitch: 0, x: 0, y: 0 };
+    expect(decide(face, null)).toBeNull();
+    expect(decide({ ...face, height: 0.3, clipped: true, yaw: 1 }, null)).toBe('closer');
+    expect(decide({ ...face, clipped: true, yaw: 1 }, null)).toBe('farther');
+    expect(decide({ ...face, pitch: 0.2, x: 0.3 }, null)).toBe('front');
+    expect(decide({ ...face, yaw: 0.4 }, null)).toBe('front');
+    expect(decide({ ...face, x: 0.21 }, null)).toBe('center');
+    expect(decide({ ...face, height: 0.37 }, 'closer')).toBe('closer');
+    expect(decide({ ...face, height: 0.40 }, 'closer')).toBeNull();
+    expect(decide({ ...face, x: 0.18 }, 'center')).toBe('center');
+    expect(script).toContain("type: 'pose_hint', value: null");
+    expect(script).toContain('now - poseSince >= TUNING.pose.debounceMs');
+    expect(script).toContain('if (poseEnabled) postPoseHint(face, W, H, now)');
+  });
+});
+
 describe('face tracker page', () => {
+  it('separates a steady look’s scene sampling and skin mask without skipping tracking or drawing', () => {
+    const h = renderHarness();
+    h.state.skinReady = true;
+    h.handleMessage({ type: 'look_mode', value: true });
+    h.processFrame(1100);
+    h.processFrame(1133);
+    expect(h.state.trace).toEqual(['track', 'skin', 'draw', 'track', 'scene', 'draw']);
+  });
+
+  it('spreads scene sampling and skin segmentation across frames while the face moves', () => {
+    const h = renderHarness();
+    h.state.skinReady = true;
+    h.state.still = false;
+    h.handleMessage({ type: 'look_mode', value: true });
+    h.processFrame(1100);
+    h.processFrame(1133);
+    expect(h.state.trace).toEqual(['track', 'skin', 'draw', 'track', 'scene', 'draw']);
+  });
+
+  it.each(['product', 'settling', 'light mask', 'first mask'])('keeps normal scene timing for %s', (caseName) => {
+    const h = renderHarness();
+    h.handleMessage({ type: 'look_mode', value: caseName !== 'product' });
+    h.state.skinReady = caseName !== 'first mask';
+    h.state.still = caseName !== 'moving';
+    h.state.settling = caseName === 'settling';
+    h.state.lightNeedsMask = caseName === 'light mask';
+    h.processFrame(1100);
+    expect(h.state.trace.slice(0, 2)).toEqual(['track', 'scene']);
+    expect(h.state.trace.at(-1)).toBe('draw');
+  });
+
+  it('reuses eye texture storage in look mode and uploads current pixels on every draw', () => {
+    const script = moduleScript(FACE_TRACKER_HTML);
+    const upload = script.slice(script.indexOf('  function uploadEyeLayer('), script.indexOf('  function createGLRenderer('));
+    const build = new Function('lookMode', `${upload}; return uploadEyeLayer;`);
+    const gl = { texImage2D: jest.fn(), texSubImage2D: jest.fn() };
+    const size = { width: 1, height: 1 };
+    const draw = build(true);
+    draw(gl, { width: 10, height: 8 }, size);
+    const nextCanvas = { width: 10, height: 8 };
+    draw(gl, nextCanvas, size);
+    expect(gl.texImage2D).toHaveBeenCalledTimes(1);
+    expect(gl.texSubImage2D.mock.calls[0].at(-1)).toBe(nextCanvas);
+    draw(gl, { width: 11, height: 8 }, size);
+    build(false)(gl, { width: 11, height: 8 }, size);
+    expect(gl.texImage2D).toHaveBeenCalledTimes(3);
+    expect(gl.texSubImage2D).toHaveBeenCalledTimes(1);
+  });
+
   it.each([0, 0.01, 0.5, 1])('acknowledges intensity %s only after a matching face and draw', (value) => {
     const h = renderHarness();
     h.handleMessage(renderCommand(value));
@@ -229,8 +355,8 @@ describe('face tracker page', () => {
     expect(script).toContain('layered *= pkSoft / max(pk, 1e-4)');
     // Estimated chip hex cannot brighten the uncovered, see-through share beyond the cap.
     expect(script).toContain('uLumGainMax');
-    // Coverage blends toward the product first; the see-through share then tints by hue only (a sheer nude or coral must not darken a red lip).
-    expect(script).toContain('vec3 mixCol = paint * mix(vec3(1.0), filt / max(lum(filt), 1e-3), cov * uLipTranslucent);');
+    // The see-through dye tints only the uncovered bare-lip contribution, never the pigment again.
+    expect(script).toContain('vec3 mixCol = paint + rPx * (filt / max(lum(filt), 1e-3) - vec3(1.0)) * (cov * uLipTranslucent * (1.0 - cov));');
     // Covered share takes only the camera brightness (no per-channel noise amplification); uncovered keeps the camera color.
     expect(script).toContain('vec3 layered = mix(camDiffuse * ratio, lumOnly, cov) * clamp(fill, 0.6, 1.6);');
     // Light is drawn once: no lightness/chroma fixed by UV position, camera highlights never amplified,
@@ -242,7 +368,7 @@ describe('face tracker page', () => {
     // A pigmented sheen is the product color brightened; only a clear coat reflects the light's color.
     // 11-02 round 2: the highlight colour is the (partly neutralised) light colour over a hue-to-white mix, not near-white all over.
     expect(script).toContain('vec3 sheenCol = mix(uLightColor, vec3(1.0), uGlossTone.y) * mix(hue, vec3(1.0), smooth1 * smooth1 * smooth1 * mix(uGlossTone.x, 1.0, peakness));');
-    expect(script).toContain('vec3 specTint = mix(uLipAlbedo, vec3(1.0), 0.16)');
+    expect(script).toContain('vec3 specTint = mix(bareHue, mix(uLipAlbedo, vec3(1.0), 0.16), uLipSheenK);');
     // Layering stays. No painted-over lip shape, drawn grooves, noise texture, or a normal drawn from
     // a template or an image file. Lip normals come only from this person: the form built from the
     // own outline (lipFormN, 10-25) and, on top of it, the camera's own lip lines read live from the
@@ -254,8 +380,59 @@ describe('face tracker page', () => {
     expect(script).toContain('lipDetailN = normalize(lipFormN + vec3(dT.x, dT.y, 0.0));');
     // 11-03 (5 still faces): the shine follows the lip's lines through the camera's own crease shading
     // (cavity), sparkles stay; the tilted normal, its satin mix and anisotropy did not help and stay off.
-    expect(script).toContain('float cav = pow(clamp(camL / max(wideL, 1e-4), 0.3, 2.0), uGlossCavity); formSpec *= cav; sheen *= cav;');
+    expect(script).toContain('cav = pow(clamp(camL / max(wideL, 1e-4), 0.3, 2.0), uGlossCavity); formSpec *= cav; sheen *= cav;');
     expect(script).toContain('glossCavity: 2,');
+    // 11-15: each finish has its own crease-following strength; the lip-care layer keeps careCavity.
+    expect(script).toContain('gl.uniform1f(u.uGlossCavity, careAny ? TUNING.careCavity : (lipMat.cavity ?? TUNING.glossCavity));');
+    expect(script).toContain('float fl = uLipFlake * flake(vUv, n, l, v) * uLightStrength * core * cav;');
+    // 11-10: smooth finishes reflect a procedural room (light bars) on the lip form, cut by the lip's lines; a HUD button flips it.
+    expect(script).toContain('glossEnv: 0, glossEnvSoft: 0.15, lipLineCount: 30, lipLineCut: 1,');
+    expect(script).toContain('float formSpec = glossCap * (1.0 + envW * 2.0) * lobe * core');
+    expect(script).toContain('lobe = mix(lobe, envLobe, envW);');
+    expect(script).toContain('float peakness = mix(max(sharpK, sharpF), envPeak, envW);');
+    expect(script).toContain('uniform vec4 uEnvGloss;');
+    expect(script).toContain("const EYE_HUD_BUILD = '1125-lip-3ce-murmuring';");
+    expect(script).toContain('float browHair = browA *');
+    expect(script).toContain('lookSkinMinFps: 10');
+    expect(script).toContain('lookSkinGate');
+    // 11-11 natural highlighter (user: the forehead highlight read as a white circle): the lift multiplies the camera pixel (its own
+    // colour and texture, never a white add) with headroom, the sheen and glints are the pixel's own colour, the forehead stays
+    // off hair and bangs, and the mask has no hard ellipse edge. hlNatural false keeps the old composite.
+    expect(script).toContain('hlNatural: true,');
+    expect(script).toContain("'    col *= 1.0 + hlA * room * uHlLift.x * mix(vec3(1.0), hue, uHlLift.y);',");
+    expect(script).toContain("'    col += soft * lobe * hlA * room * uHlGloss.x;',");
+    expect(script).toContain("'    hlA *= mix(1.0, smoothstep(uHlSkin.x, uHlSkin.y, texture2D(uFoundSkin, fuv).r), hlForehead);',");
+    expect(script).toContain("'  } else if (hlA > 0.002) {',");
+    expect(script).toContain("gl.uniform1f(u.uHlSkinOn, hl && foundSkinReady ? 1 : 0);");
+    expect(script).toContain('soft(f, side(f), u(0.15) * wide, u(0.05) * tall, a);');
+    expect(script).not.toContain('ellipse(f, up(f), u(0.055), u(0.033), 0.8);');
+    // 11-11 highlighter by face type: mask 2 R is drawn from the face type and regions; the shader reads it, not mask 3.
+    expect(script).toContain('hlFaceLayout: true,');
+    expect(script).toContain('gl.uniform1f(u.uHlLegacy, TUNING.hlFaceLayout || !hlAreas ? 1 : 0);');
+    expect(script).toContain("const hlLay = hl && !hlStyle && TUNING.hlFaceLayout ? hlLayout(hl.geometry, faceFitState) : null;");
+    // The forehead sits above the brows (between 151 and 10), not centred below 151 toward the glabella.
+    expect(script).toContain('const f = lerp(U(151), U(10), 0.15);');
+    // The shape is read for the highlighter even while the shading personalization is off; the shading keeps no shapeP.
+    expect(script).toContain("post({ type: 'face_fit', ratios: rounded, rec: out.rec, shape: hShape });");
+    // 11-10 phone capture (looking up at the face): the top of the upper lip stayed unpainted. The camera edge may push the upper
+    // landmark line out (capped, smoothed, only where 2 of 3 rays agree and none sits at the search cap); never the lower lip.
+    expect(script).toContain('lipEdgePushUp: 0.5,');
+    expect(script).toContain('if (lipEdge.conf[r] > 0.5 && t > 1 && t < TUNING.lipEdgePushValid) v.push((t - 1) * clamp((lipEdge.conf[r] - 0.5) / 0.3, 0, 1));');
+    expect(script).toContain('if (push[j] > 0) target = push[j];');
+    // 11-10 lip oil / balm (zone.care from lib/lipCare.ts): see-through colour, shine with its own cover, neutral shine colour.
+    expect(script).toContain("oil:     { roughness: 0.08, specular: 1.30");
+    expect(script).toContain('if (zone.care) return (0.10 + 0.10 * clamp01(zone.intensity)) * clamp01(zone.care.tint) * 0.6;');
+    expect(script).toContain('float glossCov = clamp(lipM * uLipGlossCov * uneven, 0.0, 1.0);');
+    expect(script).toContain('formSpec * glossCov');
+    expect(script).toContain('vec3 hue = mix(bareHue,');
+    expect(script).toContain('gl.uniform1f(u.uLipSheenK, lip && lip.care ? clamp01(lip.care.tint) * 0.5 : 1);');
+    // 11-10 lip layers: a care layer (makeup.lipCare) over the colour lip changes only the reflection (own roughness, soft knee).
+    expect(script).toContain('const lipColorZ = makeup.lip, lipCareZ = makeup.lipCare;');
+    expect(script).toContain('const careOver = lipColorZ && lipCareZ ? lipCareZ : null;');
+    expect(script).toContain('float smooth1 = 1.0 - uGlossRough;');
+    expect(script).toContain('if (uGlossKnee > 0.0) spec = uGlossKnee * (1.0 - exp(-spec / uGlossKnee));');
+    expect(script).toContain('careKnee: 0.3, careSharpOil: 0.6, careSharpBalm: 0.45, careWideOil: 1.4, careWideBalm: 1.8, careCavity: 1,');
+    expect(script).toContain('gl.uniform1f(u.uGlossRough, careOver ? Math.min(lipMat.roughness, careMat.roughness) : lipMat.roughness);');
     expect(script).toContain('hlSparkle: 1,');
     expect(script).toContain('lipDetail: 0,');
     expect(script).toContain('wideDetail: 0,');
@@ -326,7 +503,7 @@ describe('face tracker page', () => {
     expect(script).toContain('shadowA *= mix(occSkin, 1.0, uOccGate.y);');
     expect(script).toContain('gl.uniform1f(u.uOccOn, occOn ? 1 : 0);');
     expect(script).not.toContain('foundA *= mix(occSkin');
-    expect(script).toContain('gl.uniform1f(u.uFoundSkinOn, foundZ && foundSkinReady ? 1 : 0);');
+    expect(script).toContain('gl.uniform1f(u.uFoundSkinOn, (foundZ || jawShadeOn || browZ) && foundSkinReady ? 1 : 0);');
     expect(script).toContain('OCC_LIP_PTS = LIPS_OUTER');
     expect(script).toContain('OCC_EYE_PTS = EYES[0].contour.concat(EYES[1].contour)');
   });
@@ -347,7 +524,7 @@ describe('face tracker page', () => {
     expect(neutral).toBeGreaterThanOrEqual(0.4);
     // No screen blend: on a saturated lip it adds most to the dark channels and whitens more than adding does.
     expect(screen).toBe(0);
-    expect(script).toContain('float formSpec = glossCap * lobe * core * uFormOn * mix(1.0, exp(-cd * cd), uGlossShape.y);');
+    expect(script).toContain('float formSpec = glossCap * (1.0 + envW * 2.0) * lobe * core * uFormOn * mix(1.0, exp(-cd * cd), uGlossShape.y);');
     expect(script).toContain('vec3 lG = normalize(mix(vec3(0.0, 0.25, 1.0), l, uLightConf * uGlossShape.w));');
     expect(script).toContain('mix(0.25, uSkinMeanLum, uGlossShape.z)');
   });
@@ -358,7 +535,8 @@ describe('face tracker page', () => {
     // Offline the paint edge was 2.1 px against ~8 px for the photo's own lip edge; 0.5 × blur was too crisp.
     expect(num('lipEdgeBlurK')).toBeGreaterThanOrEqual(0.8);
     expect(num('lipEdgeSoftMax')).toBeLessThanOrEqual(3);
-    expect(script).toContain('clamp(TUNING.lipEdgeBlurK * light.blur, 0.5, TUNING.lipEdgeSoftMax)');
+    // 11-13: the radius also scales with the lip thickness (close selfies), capped at max(lipEdgeSoftMax, lipEdgeSoftMaxK x thickness).
+    expect(script).toContain('Math.max(TUNING.lipEdgeBlurK * light.blur, TUNING.lipEdgeFeatherK * lipThickPx), 0.5, Math.max(TUNING.lipEdgeSoftMax, TUNING.lipEdgeSoftMaxK * lipThickPx)');
   });
 
   it('treats light reflected by the lip as lip, so it carries gloss and creases (device 10-25)', () => {
@@ -424,7 +602,28 @@ describe('face tracker page', () => {
     // Offsets are clamped to the range, and a weak or missing edge falls back to the prior.
     expect(fitCode).toContain('target[i] = clamp(num / den, lo, hi);');
     expect(fitCode).toContain('let num = L.priorWeight * prior, den = L.priorWeight;');
-    expect(script).toContain('lo: -0.01, hi: 0.05,');
+    // 11-08 2.5D: roots at a fixed share of the lid spline's arc length; a turned head leans and shortens the strands.
+    expect(script).toContain('const arcAt = (pts) => {');
+    expect(script).toContain('const root = [r0[0] - nUp[0] * eyeW * TUNING.lashRootInset, r0[1] - nUp[1] * eyeW * TUNING.lashRootInset];');
+    // 11-08 phone capture: strands were straight parallel sticks; they now bend toward the outer corner.
+    expect(script).toContain('const tipDir = unit(lean(bend(rot(lu, th + zoneCurl(u) * curlK), u, 0.6 * curlK)));');
+    expect(script).toContain('lashSweep: 0.6,');
+    expect(script).toContain('const lashFade = clamp((meshNrm[e.center * 3 + 2] - 0.15) / TUNING.lashFadeSpan, 0, 1);');
+    expect(script).toContain('const upStretch = 1 + turn * (1 / clamp(facing, TUNING.lashFacingMin, 1) - 1);');
+    expect(script).not.toContain('turnLen');
+    expect(script).toContain('strand([rt[0] - nUp[0] * ins, rt[1] - nUp[1] * ins], dir, curl,');
+    expect(script).not.toMatch(/along\(/);
+    // 11-08: eye closure comes from the blendshapes (per eye, subject's right = EYE_LINES[0]); the lid gap is the fallback.
+    expect(script).toContain('outputFaceBlendshapes: true,');
+    expect(script).toContain('landmarker.setOptions({ outputFaceBlendshapes: wantShapes })');
+    expect(script).toContain("n === 'eyeBlinkRight'");
+    expect(script).toContain("n === 'eyeBlinkLeft'");
+    expect(script).toContain('blinkOpenness(EYE_LINES.indexOf(e))');
+    expect(script).toContain('return Number.isNaN(b) ? 1 :');
+    // 11-07: no upward bias: the line stays on the lid points unless the lash line is read, and rises at most 1.5%.
+    expect(script).toContain('d0: 0,');
+    expect(script).toContain('lo: -0.04, hi: 0.015,');
+    expect(script).toContain('if (side.ready && side.measured && side.offS < L.holdS) { side.active = false; side.conf.fill(0); return side.x; }');
     expect(script).toContain('lowD0: 0.005, lowLo: -0.01, lowHi: 0.03');
     // Face lost: the offsets are dropped, so nobody inherits the last person's lash line.
     expect(script).toContain('resetLidFit();');
@@ -441,6 +640,7 @@ describe('face tracker page', () => {
     expect(script).toContain('for (const w of [k, -1.06 * k])');
     // Open mouth: the inner curve is the hole; closed: the gap is painted.
     expect(script).toContain('if (!mouthClosed()) {');
+    expect(script).toContain("float inside = mix(soft, o0, uMouthOpen * (1.0 - smoothstep(0.18, 0.55, o0)));");
     // The A2 measured outline is gone (worse than landmarks on 200 real faces).
     expect(script).not.toContain('drawLipShape');
   });
@@ -458,7 +658,7 @@ describe('face tracker page', () => {
     // Volume = Lambert of the form under the estimated light; highlight = sharp source reflection + glow,
     // also from the always-present frontal source, scaled by scene brightness and finish smoothness.
     expect(script).toContain('float form = max(dot(lipFormN, lV), 0.0) / max(dot(lipBaseN, lV), 0.2);');
-    expect(script).toContain('uFrontGloss * (sharpF + uWideGloss * wF)');
+    expect(script).toContain('uFrontGloss * (uSharpW * sharpF + uWideGloss * wF)');
     expect(script).toContain('* mix(0.25, uSkinMeanLum, uGlossShape.z) * uGlossGain');
     // Flat selfie: form gloss rises when the camera has no specular; matte (smooth1²) stays dull.
     expect(script).toContain('uGlossFlat * (1.0 - smoothstep(0.02, 0.12, camSpec)) * smooth1 * smooth1');
@@ -477,8 +677,8 @@ describe('face tracker page', () => {
     const script = moduleScript(FACE_TRACKER_HTML);
     // Inner line moved into the mouth by openness (LaPa: 13% of open-mouth lip lay inside it).
     expect(script).toContain('const fixedInset = mouthClosed() ? 0 : inset;');
-    expect(script).toContain('? LIPS_INNER.map((_, j) => (lipInner.conf[j] >= 0.5 ? lipInner.t[j] : fixedInset)) : fixedInset);');
-    expect(script).toContain('innerInset: [0.05, 0.2]');
+    expect(script).toContain('? LIPS_INNER.map((_, j) => Math.max(fixedInset, lipInner.conf[j] >= 0.5 ? lipInner.t[j] : fixedInset)) : fixedInset);');
+    expect(script).toContain('innerInset: [0.12, 0.28]');
     // Close-ups: vertices outside the frame never feed the light estimate.
     expect(script).toContain('const skinIn = masks.skinVerts.filter((i) => meshNrm[i * 3 + 2] >= 0.35 && inFrame(i));');
   });
@@ -490,10 +690,24 @@ describe('face tracker page', () => {
     expect(script).toContain('for (let i = 0; i < n; i++) { sx[i] = ax(i) + ox[i]; sy[i] = ay(i) + oy[i]; }');
   });
 
+  it('keeps the eye canvas opaque: the brow is its own texture, never packed into alpha (11-06 /ar-debug)', () => {
+    const script = moduleScript(FACE_TRACKER_HTML);
+    // A 2D canvas stores premultiplied colour: alpha 0 outside the brow wiped liner (r) and mascara (g) in every look
+    // with a brow (phone and headless both reported a0 'lost'). The brow canvas goes up on texture unit 9 instead.
+    expect(script).not.toContain('putImageData(packed');
+    expect(script).not.toContain('eyeC.a');
+    expect(script).not.toMatch(/eyeAt\([^)]*\)\.a/);
+    expect(script).toContain("'float browAt(vec2 s) {',");
+    expect(script).toContain("texture2D(uBrowTex, p).g");
+    expect(script).toContain("'uEye', 'uBrowTex', 'uEyeRect',");
+    expect(script).toContain('if (eyesOn && (browZ || mascara)) uploadEyeLayer(gl, browCanvas, browTexSize);');
+    expect(script).toContain('gl.uniform1i(u.uBrowTex, 9);');
+  });
+
   it('draws eyeliner and mascara from the lid landmarks, following blinks (10-25)', () => {
     const script = moduleScript(FACE_TRACKER_HTML);
     // Screen-space eye canvas, uploaded only while a liner or mascara is on.
-    expect(script).toContain('const mascara = null;');
+    expect(script).toContain('const mascara = makeup.mascara || null;');
     expect(script).toContain('const hl = makeup.highlighter || null;');
     expect(script).toContain('const contourZ = makeup.contour || null;');
     expect(script).toContain('const eyesOn = liner || mascara || innerPt || browZ ? drawEyes(W, H, liner, mascara, eye, browZ) : false;');
@@ -501,7 +715,7 @@ describe('face tracker page', () => {
     expect(script).toContain('const wdir = [axis[0] * Math.cos(ang) + nUp[0] * Math.sin(ang), axis[1] * Math.cos(ang) + nUp[1] * Math.sin(ang)];');
     expect(script).toContain('const g = Object.assign({}, TUNING.liner, liner.geometry || {});');
     // Lashes rise on an open eye and hang down on a closed one; strands are seeded, never random per frame.
-    expect(script).toContain('const openness = clamp((gap - 0.06) / 0.18, 0, 1);');
+    expect(script).toContain('const openness = Math.min(clamp((gap - 0.06) / 0.18, 0, 1), blinkOpenness(EYE_LINES.indexOf(e)));');
     expect(script).toContain('function seeded(i)');
     expect(script).not.toMatch(/Math\.random\(/);
     // The far eye of a turned head fades; eye-opening triangles carry lashes only.
@@ -515,16 +729,30 @@ describe('face tracker page', () => {
     expect(script).toContain('c.save(); c.translate(2 * midU, 0); c.scale(-1, 1); drawSide(); c.restore();');
     expect(script).toContain('const inside = clamp01((faceFill[i] - 0.5) * 2);');
     // Intensity off → zero coverage (pixel untouched).
-    expect(script).toContain('gl.uniform1f(u.uHlCov, hl ? clamp01(hl.intensity) * TUNING.hlCoverage * hlGain : 0);');
-    expect(script).toContain('gl.uniform1f(u.uContourCov, contourZ ? clamp01(contourZ.intensity) * TUNING.contourCoverage : 0);');
+    // Intensity 0 → zero coverage (pixel untouched); natural mode maps the slider to hlSlider [0.5, 1.1] of the old linear strength.
+    // The video-look commit (c9a0f331) computes the coverage in two steps (an applicationProfile can reshape it) before the uniform.
+    expect(script).toContain('let hlCov = hl ? hlS * TUNING.hlCoverage * hlGain : 0;');
+    expect(script).toContain('gl.uniform1f(u.uHlCov, hlCov);');
+    expect(script).toContain('hlSlider: [0.5, 1.1],');
+    expect(script).toContain('const hlS = !TUNING.hlNatural ? hlI : hlI <= 0 ? 0 : (TUNING.hlSlider[0] + (TUNING.hlSlider[1] - TUNING.hlSlider[0]) * hlI) * Math.min(1, hlI / 0.05);');
+    expect(script).toContain("gl.uniform1f(u.uContourCov, contourZ ? clamp01(contourZ.intensity) * (jawShade ? 0.85 : TUNING.contourCoverage) : 0);");
     expect(script).toContain('gl.uniform1f(u.uFoundCov, foundZ ? span(TUNING.foundCoverage) : 0);');
     expect(FACE_TRACKER_HTML).toContain('object-fit: cover');
     expect(script).toContain('foundSkinBin[i] = cat[i] === 3 ? 255 : 0;');
     // The skin mask still gates the paint (11-02: below the eyes it gets a floor, see the lower-face test).
-    expect(script).toContain('float skinM = uFoundSkinOn > 0.5 ? texture2D(uFoundSkin, suv).r');
+    expect(script).toContain('float skinM = uFoundSkinOn > 0.5 ? texture2D(uFoundSkin, fuv).r');
     expect(script).toContain('foundA *= skinM;');
     expect(script).toContain('foundSegEveryMs: 120');
     expect(script).toContain('foundSegEveryLowFpsMs: 400');
+    // 11-08: a still face in a still scene waits longer between skin masks (segmentation took 108 ms, 2-3 times a second).
+    expect(script).toContain('foundSegStillMs: 1500,');
+    expect(script).toContain('lightStillMs: 1500,');
+    // 11-08 debug: a HUD-only button flips lightMatch on / off for an on-phone comparison.
+    expect(script).toContain("lightBtn.addEventListener('click'");
+    expect(script).toContain('TUNING.lightMatch = !TUNING.lightMatch;');
+    expect(script).toContain('now - lastSceneAt >= (still ? TUNING.lightStillMs : 0)');
+    expect(script).toContain('now - lastFoundSegAt > skinSegGap()');
+    expect(script).toContain('faceSpeed < TUNING.faceStillSpeed && sceneChange < TUNING.sceneStillDiff');
     // Forehead: the mesh stops at landmark 10, so a foundation-only cap continues it to the hairline; the skin mask cuts the hair.
     expect(script).toContain('const FOREHEAD_CAP = [127, 162, 21, 54, 103, 67, 109, 10, 338, 297, 332, 284, 251, 389, 356];');
     expect(script).toContain('gl.drawElements(gl.TRIANGLES, capIdx.length, gl.UNSIGNED_SHORT, 0);');
@@ -553,10 +781,22 @@ describe('face tracker page', () => {
     // the hairs only (camera brightness kept, chromaticity moved). No generated strands, no flat color.
     expect(script).toContain('uniform vec2 uBrowSkin[12];');
     expect(script).toContain('float skinRef = max(max(sBelow, sAbove) / 3.0, 1e-3);');
-    expect(script).toContain('float hairW = smoothstep(0.10, 0.45, 1.0 - camL / skinRef)');
-    expect(script).toContain('col = mix(col, powder(cam, uBrowAlbedo), browA * uBrowPowder);');
-    expect(script).toContain('vec3 tinted = col * clamp(chromaP / max(chromaC, vec3(1e-4)), 0.0, 1.5);');
-    expect(script).toContain('col = mix(col, tinted, browA * hairW);');
+    // 11-17 v3: hair = darker than the LOCAL skin (8 taps), normalised by the brow's darkest hair; zone and regions are soft.
+    expect(script).toContain('float localSkin = max(min(lmax, 1.3 * skinRef), uBrowSkinFloor * skinRef);');
+    expect(script).toContain('float hairW = smoothstep(uBrowHairEdge, uBrowHairEdge + max(0.15, darkest), hairD)');
+    expect(script).toContain('col = mix(col, powder(cam, uBrowAlbedo), browA * uBrowPowder * region * mix(0.3, 1.0, hairW));');
+    expect(script).toContain('vec3 hairCol = uBrowAlbedo * uLightColor / max(lum(uBrowAlbedo * uLightColor), 1e-4) * newL;');
+    expect(script).toContain('col = mix(col, hairCol, smoothstep(0.0, 0.75, uBrowCov) * hairW * browZone * region);');
+    expect(script).not.toContain('browCore');
+    expect(script).toContain('float strandCut = smoothstep(1.0, 2.8, bangCont) * hairW;');
+    expect(script).toContain('float skinG = uFoundSkinOn > 0.5 ? smoothstep(uBrowBang.x, uBrowBang.y, texture2D(uFoundSkin, fuv).r) : 1.0;');
+    expect(script).toContain('float underHair = skinG * (1.0 - max(denseCut, 0.9 * strandCut));');
+    expect(script).toContain('bangSkin: [0.2, 0.55]');
+    expect(script).toContain("gl.uniform2f(u.uBrowBang, EYEBROW_PRESET.bangSkin[0], EYEBROW_PRESET.bangSkin[1]);");
+    expect(script).toContain('gl.uniform2fv(u.uBrowUp, bg.up);');
+    expect(script).toContain('makeup.foundation || jawline || makeup.brow || (TUNING.makeupOcclusion && occMakeupOn())');
+    expect(script).toContain('gl.uniform1f(u.uFoundSkinOn, (foundZ || jawShadeOn || browZ) && foundSkinReady ? 1 : 0);');
+    expect(script).toContain('region *= underHair;');
     expect(script).toContain('vec2 bo = uTexel * uBrowSoft;');
     expect(script).toContain('function browGuides(W, H)');
     for (const gone of ['uBrowStrand', 'strandFreq', 'recol', 'uBrowHue', 'vec3 dyed', 'localMax']) expect(script).not.toContain(gone);
@@ -569,7 +809,9 @@ describe('face tracker page', () => {
     expect(script).not.toMatch(/bisenet|huggingface|stable.?diffusion|psgan|face-parsing/i);
     expect(script).toContain('rgba2[i * 4 + 3] = Math.round(clamp01(foundInside * (1 - lipShape[i]) * (1 - eyesCut[i]) * (1 - browCut[i])) * 255);');
     expect(script).toContain('if (browPaint) {');
-    expect(script).toContain('path(lower.concat(upper));');
+    expect(script).toContain('pathOn(browCtx, lower.concat(upper));');
+    expect(script).toContain('vec4 eyeAt(vec2 s) {');
+    expect(script).toContain('float browG = uEyeRect.x > -1.0 ? browAt(suv) : 0.0;');
     expect(script).toContain('for (const ids of [BROWS.slice(0, 10), BROWS.slice(10)]) {');
     expect(script).not.toContain('0.07 * eyeW');
     // Translucent powder tints the skin (no ashy patch on deep skin); no skin smoothing anywhere.
@@ -582,13 +824,29 @@ describe('face tracker page', () => {
     // Second color: wedge at the outer corner and a stroke along the lower lash line, per eye, in UV mask 2 (B).
     expect(script).toContain('const shadowDark = layer(() => {');
     expect(script).toContain("rgba2[i * 4 + 2] = Math.round(clamp01(shadowDark[i] * inside) * 255);");
-    expect(script).toContain("if (darkA > 0.002) col = mix(col, powder(cam, uShadow2Albedo), darkA);");
+    // A video look keeps the powder second colour; a product shadow layers it over the first (11-17).
+    expect(script).toContain("if (darkA > 0.002) col = mix(col, uShadowZoned > 0.5 ? shadowPack(col, cam, uShadow2Albedo) : powder(cam, uShadow2Albedo), darkA);");
     expect(script).toContain('gl.uniform1f(u.uShadow2Cov, eye && eye.hexTo ? clamp01(eye.intensity) * TUNING.shadow2Coverage : 0);');
-    // Without a second color the shadow is unchanged (coverage 0), and the eyeball is never painted.
+    // The eyeball is never painted.
     expect(script).toContain('darkA = 0.0; innerA = 0.0; foundA = 0.0; browA = 0.0; }');
     // Mascara length and density come from geometry (defaults 1, clamped), never random per frame.
     expect(script).toContain("const mg = Object.assign({ length: 1, thickness: 1 }, mascara.geometry || {});");
-    expect(script).toContain('const nLash = clamp(Math.round(TUNING.lashCount * mg.thickness), 12, 72);');
+    // 11-07 natural mascara lash: few strands, tapered C-curve ribbons fading to the tip, faint lash line and lower lashes.
+    // 11-09: a look can carry its own lash shape (count, sweep, clump, fan, jitter, lower length / opacity, width); unset = TUNING.
+    expect(script).toContain('const nLash = mg.lashCount ? clamp(Math.round(mg.lashCount), 6, 40) : clamp(Math.round(TUNING.lashCount * mg.thickness), 8, 24);');
+    expect(script).toContain('const lashSweepK = mg.lashSweep != null ? clamp(mg.lashSweep, 0, 1.2) : TUNING.lashSweep;');
+    expect(script).toContain('const lashClumpK = mg.lashClump != null ? clamp(mg.lashClump, 0, 0.5) : TUNING.lashClump;');
+    expect(script).toContain('const lowerAlphaK = mg.lowerAlpha != null ? clamp(mg.lowerAlpha, 0, 4) : 1;');
+    expect(script).toContain('const sweep = (u) => lashSweepK * (0.25 + clamp01(u));');
+    expect(script).toContain('lashCount: 14,');
+    expect(script).toContain('const wPx = Math.max(w * k, TUNING.lashMinPx * Math.min(1, w / (eyeW * TUNING.lashWidth)) * k) * (keepW ? 1 : widthShrink);');
+    expect(script).toContain('lashMinPx: 1.3,');
+    expect(script).toContain("c.fillStyle = 'rgb(0,' + Math.round(255 * clamp01(dark) * (1 - TUNING.lashTipFade * tm)) + ',0)';");
+    expect(script).toContain('const pullK = clamp01(lashClumpK * clamp01(mascara.intensity) * 2);');
+    expect(script).toContain('const L = eyeW * TUNING.lashLength * lengthen * prof * (1 + (0.78 + 0.34 * seeded(i + 100) - 1) * lashJitterK) * (lashJitterK < 0.5 ? 1 : wisp);');
+    expect(script).toContain('c.lineWidth = Math.max(0.6, TUNING.lashLineWidth * eyeW * k);');
+    expect(script).not.toContain('0.035 * eyeW * k');
+    expect(script).not.toContain('smoothstep(0.05, 0.45, lashG)');
     expect(script).not.toMatch(/Math\.random\(/);
     // Highlighter also covers the forehead centre and under the eyes.
     expect(script).toContain('ellipse(fc, [fc[0] + 1, fc[1]], 0.9 * fw, 0.5 * fw, 0.55);');
@@ -617,10 +875,10 @@ describe('face tracker page', () => {
     const script = moduleScript(FACE_TRACKER_HTML);
     expect(script).toContain('const ip = shadow && shadow.geometry && shadow.geometry.innerPoint;');
     expect(script).toContain('const len = Math.min(g.length * eyeW, 0.8 * dist(outer, edgeP));');
-    expect(script).toContain('const nLow = mg.lower === false ? 0 : Math.round(nLash / 3);');
+    expect(script).toContain('const nLow = mg.lower === false ? 0 : mg.lowerCount != null ? clamp(Math.round(mg.lowerCount), 0, 12) : Math.min(8, Math.round(nLash / 3));');
     // Named areas come from mask 3; with none named the default mask (and its pixels) is used.
     expect(script).toContain('float hlMask = uHlLegacy > 0.5 ? m2.r : clamp(dot(m3, uHlAreas), 0.0, 1.0);');
-    expect(script).toContain("gl.uniform1f(u.uHlLegacy, hlAreas ? 0 : 1);");
+    expect(script).toContain("gl.uniform1f(u.uHlLegacy, TUNING.hlFaceLayout || !hlAreas ? 1 : 0);");
     // Highlighter stays a product color on fixed regions (AR_SPEC 1-2, 1-3): no luminance-only skin lift.
     expect(script).not.toMatch(/uBrighten|mode: 'brighten'/);
   });
@@ -675,7 +933,7 @@ describe('face tracker page', () => {
 
   it('glides the light direction only behind its switch and snaps the estimate past the snap angle', () => {
     const script = moduleScript(FACE_TRACKER_HTML);
-    expect(script).toContain('lightDirGlide: false,');
+    expect(script).toContain('lightDirGlide: true,');
     expect(script).toContain('lightDirSec: 0.4,');
     expect(script).toContain('lightDirSnapDeg: 25,');
     // Switch off: the shader still gets the 0.5 s estimate exactly as before.
@@ -689,6 +947,7 @@ describe('face tracker page', () => {
       new Function('glideOn', `
         const TUNING = { lightDirGlide: glideOn, lightDirSec: 0.4, lightDisplaySec: 0.6, skinRefLum: 0.34, exposureRange: [0.2, 1.6] };
         const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+        const exposureFor = (v) => clamp(v / TUNING.skinRefLum, TUNING.exposureRange[0], TUNING.exposureRange[1]);   // no session reference
         const light = { color: [1, 1, 1], colorConf: 0, dir: [1, 0, 0], strength: 1.5, dirConf: 1, skinMeanLum: 0.34, sh: [1, 0, 0, 0, 0, 0, 0, 0, 0] };
         const shownLight = { color: [1, 1, 1], exposure: 1, skinMeanLum: 0.34, dir: [0, 0, 1], strength: 1, conf: 0, sh: [1, 0, 0, 0, 0, 0, 0, 0, 0], t: 0 };
         ${glideSrc}
@@ -801,8 +1060,8 @@ describe('face tracker page', () => {
 
   it('mixes Gray-Edge into the background light color only behind its switch', () => {
     const script = moduleScript(FACE_TRACKER_HTML);
-    expect(script).toContain('lightColorEdge: false,');
-    expect(script).toContain('lightColorEdgeMix: [0.25, 0.75],');
+    expect(script).toContain('lightColorEdge: true,');
+    expect(script).toContain('lightColorEdgeMix: [0.75, 0.75],');
     // Off: the Gray World estimate and the one-color check on the raw sums, as before.
     expect(script).toContain('let est = [r / Y, g / Y, bl / Y];');
     expect(script).toContain('let chroma = Math.max(r, g, bl) / Math.max(1e-6, Math.min(r, g, bl));');
@@ -840,12 +1099,12 @@ describe('face tracker page', () => {
     expect(script).toContain("'      lipM *= 1.0 - band * max(notRed * pale * flatL, dark);',");
     expect(script.indexOf('if (TUNING.lipForm) drawLipForm(srcW, srcH);')).toBeLessThan(script.indexOf("c.globalCompositeOperation = 'multiply';"));
     // Pull-in never pushes the outer line out.
-    expect(script).toContain('return j % 10 === 0 || lipEdge.conf[r] <= 0.5 || t >= 1 ? 0 : -Math.min(1 - t, TUNING.lipEdgePullMax);');
+    expect(script).toContain('else target = j % 10 === 0 || t >= 1 ? 0 : -Math.min(1 - t, TUNING.lipEdgePullMax) * clamp((lipEdge.conf[r] - 0.35) / 0.3, 0, 1);');
 
     const ring = script.slice(script.indexOf('  function lipRing('), script.indexOf('  // Cubic curve through the ring'));
     const inner = script.slice(script.indexOf('  const lipInner = {'), script.indexOf('  // Lip outline in screen space'));
     const run = new Function(`
-      const TUNING = { lipOutlineSmooth: 0, lipInnerEveryMs: 100, refineMinContrast: 0.02, teethDark: 0.3, innerInset: [0.05, 0.2] };
+      const TUNING = { lipOutlineSmooth: 0, lipInnerEveryMs: 100, refineMinContrast: 0.02, teethDark: 0.3, innerInset: [0.12, 0.28] };
       const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
       const toLin = (c) => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
       const lumOf = (r, g, b) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
@@ -889,8 +1148,8 @@ describe('face tracker page', () => {
     expect(run.conf[0]).toBe(0);
     expect(run.conf[10]).toBe(0);
     for (const j of [1, 5, 9, 11, 15, 19]) {
-      expect(run.t[j]).toBeGreaterThan(0.05);
-      expect(run.t[j]).toBeLessThan(0.15);
+      expect(run.t[j]).toBeGreaterThanOrEqual(0.119);
+      expect(run.t[j]).toBeLessThan(0.16);
       expect(run.conf[j]).toBeGreaterThanOrEqual(0.5);
     }
     // A second call within lipInnerEveryMs is skipped.
@@ -1015,9 +1274,10 @@ describe('face tracker page', () => {
     // Every liner is one flat opaque ink (10-29): a half-texel anti-alias read, the core snapped to full coverage,
     // no matte halo and no gloss sheen; a smudge style only adds a halo and never lowers the core.
     expect(script).not.toContain('halo');
-    expect(script).toContain('linerR = smoothstep(0.05, 0.45, linerR);');
+    expect(script).toContain('linerR = smoothstep(0.03, 0.5, linerR);');
     expect(script).toContain('linerR = max(linerR, mix(linerR, min(wide * (1.0 + 2.5 * uLinerSoft), 1.0), uLinerSoft));');
-    expect(script).toContain('col = mix(col, uLinerAlbedo * uLightColor * uExposure, linerA);');
+    expect(script).toContain('vec3 ink = uLinerAlbedo * uLightColor * uExposure * mix(1.0, clamp(lum(cam) / max(uSkinMeanLum, 1e-3), 0.7, 1.1), uLinerShade);');
+    expect(script).toContain('col = mix(col, ink, linerA);');
     expect(script).not.toContain('layer(cam, uLinerAlbedo');
     expect(script).not.toContain('uLinerCrisp');
     expect(script).toContain('thickness: 0.09');
@@ -1077,8 +1337,9 @@ describe('face tracker page', () => {
     expect(script).toContain('glossy:  { opacity: 0.25, roughness: 0.05, sparkleDensity: 0.0, specular: 0.9 }');
     expect(script).toContain('shimmerScale: 520');
     expect(script).toContain('float lidPearlFade(float maskB)');
-    expect(script).toContain('col = mix(col, col * tint, shadowA)');
-    expect(script).toContain('float isGloss = (1.0 - hasPearl) * (1.0 - step(0.97, uFaceRough.y));');
+    // Video looks keep the plain multiply; a product shadow is layered (shadowPack, 11-17).
+    expect(script).toContain('col = mix(col, uShadowZoned > 0.5 ? shadowPack(col, cam, uShadowAlbedo) : col * tint, shadowA)');
+    expect(script).toContain('float isGloss = max((1.0 - hasPearl) * (1.0 - step(0.97, uFaceRough.y)), uShadowMetal);');
     expect(script).toContain('vec3(0.93, 0.96, 1.0)');
     expect(script).toContain('glitterScale: 600');
     expect(script).toContain('if (hash(cell) >= uShadowFlakeDensity) return 0.0;');
@@ -1092,7 +1353,7 @@ describe('face tracker page', () => {
     expect(script).not.toContain('sparkleSheen:');
     expect(script).not.toContain('lidNdh * lidNdh');
     expect(script).not.toContain('uniform float uGlitter');
-    expect(script).toContain('gl.uniform1f(u.uShadowCov, eye ? clamp01(eye.intensity) * eyeFinish.opacity : 0)');
+    expect(script).toContain('gl.uniform1f(u.uShadowCov, eye ? clamp01(eye.intensity) * shadowOpacity(eye, eyeFinish) : 0)');
     expect(script).toContain('YouCam glowIntensity stays 0');
     expect(script).not.toContain('makeupar.com');
     expect(script).not.toContain('YOUCAM_API_KEY');
@@ -1112,7 +1373,7 @@ describe('face tracker page', () => {
       const paint = bare.map((b, k) => b + (albedo[k] - b) * cov);
       const filt = albedo.map((v) => Math.min(1, v / 0.85));
       const fl = lum(filt);
-      return paint.map((p, k) => p * (1 + (filt[k] / fl - 1) * cov * translucent));
+      return paint.map((p, k) => p + bare[k] * (filt[k] / fl - 1) * cov * translucent * (1 - cov));
     };
     const coral = '#F2735B';
     // Red and pale-red bare lips (linear, as the camera sees them): the result keeps at least the brightness of the
@@ -1121,6 +1382,20 @@ describe('face tracker page', () => {
       const out = sheer(bare, coral, 0.38, 3 * 0.56, 0.8);
       expect(lum(out)).toBeGreaterThan(Math.min(lum(bare), lum(rgb(coral))) * 0.97);
     }
+  });
+
+  it('does not double-filter the pigment at full coverage or change the bare lip at zero coverage', () => {
+    const bare = [0.23, 0.11, 0.09];
+    const pigment = [0.55, 0.18, 0.21];
+    const luminance = (v: number[]) => 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+    const filtered = (coverage: number, translucent: number) => {
+      const l = luminance(pigment);
+      return bare.map((v, i) => v * (1 - coverage) + pigment[i] * coverage
+        + v * (pigment[i] / l - 1) * coverage * translucent * (1 - coverage));
+    };
+    expect(filtered(0, 1)).toEqual(bare);
+    expect(filtered(1, 1)).toEqual(pigment);
+    expect(filtered(0.5, 0)).toEqual(bare.map((v, i) => (v + pigment[i]) * 0.5));
   });
 
   it('keeps medium satin coverage below a sticker-like full cover', () => {
@@ -1142,5 +1417,63 @@ describe('face tracker page', () => {
     expect(script).toContain('landmarker.close()');
     expect(script).toContain('segmenter.close()');
     expect(script).toContain('t.stop()');
+  });
+});
+
+describe('turning head: makeup follows (11-11 phone, fps 16)', () => {
+  const script = moduleScript(FACE_TRACKER_HTML);
+  const seg = script.slice(script.indexOf('  // ── One Euro filter over all landmarks'), script.indexOf('  // ── UV masks'));
+  const grab = (re: RegExp) => (script.match(re) as RegExpMatchArray)[0];
+  const consts = [grab(/const FACE_UV = \[[^\]]*\];/), grab(/const LIPS_OUTER = \[[^\]]*\];/), grab(/const LIPS_INNER = \[[^\]]*\];/)].join(';');
+  type Pt = { x: number; y: number; z: number };
+  const make = (smoothPose: boolean) => new Function(`
+    const N_MESH = 468, N_LANDMARKS = 478, EYES = [], EYE_LINES = [];
+    function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+    let faceSpeed = 1;
+    const TUNING = { smoothMinCutoff: 1.5, smoothBeta: 25, smoothDCutoff: 2.0, eyeSmooth: { minCutoff: 3.0, beta: 200, dCutoff: 6.0 }, smoothPose: ${smoothPose} };
+    ${consts}
+    ${seg}
+    return { filterLandmarks, sx, sy };`)() as { filterLandmarks: (f: Pt[], t: number, W: number, H: number) => void; sx: Float32Array; sy: Float32Array };
+  // A face from the canonical UV layout with depth (a curved front), rotated about its centre.
+  const uv: number[] = JSON.parse((script.match(/const FACE_UV = (\[[^\]]*\]);/) as RegExpMatchArray)[1]);
+  const base: Pt[] = Array.from({ length: 478 }, (_, i) => {
+    const x = i < 468 ? uv[2 * i] : 0.5, y = i < 468 ? 1 - uv[2 * i + 1] : 0.4;
+    return { x: 0.3 + 0.4 * x, y: 0.25 + 0.5 * y, z: 0.08 * ((x - 0.5) ** 2 + (y - 0.5) ** 2) };
+  });
+  const W = 720, H = 960;
+  const posed = (roll: number, yaw: number) => base.map((p) => {
+    let X = (p.x - 0.5) * W, Y = (p.y - 0.5) * H, Z = p.z * W;
+    [X, Z] = [Math.cos(yaw) * X + Math.sin(yaw) * Z, -Math.sin(yaw) * X + Math.cos(yaw) * Z];
+    [X, Y] = [Math.cos(roll) * X - Math.sin(roll) * Y, Math.sin(roll) * X + Math.cos(roll) * Y];
+    return { x: X / W + 0.5, y: Y / H + 0.5, z: Z / W };
+  });
+  function maxLag(smoothPose: boolean) {
+    const F = make(smoothPose);
+    let worst = 0;
+    for (let k = 0; k < 40; k++) {
+      const t = k / 16, u = Math.min(1, Math.max(0, (t - 0.5) / 0.5));
+      const truth = posed(0.35 * u, 0.5 * u);
+      F.filterLandmarks(truth, t, W, H);
+      let e = 0;
+      for (let i = 0; i < 468; i++) e += Math.hypot((F.sx[i] - truth[i].x) * W, (F.sy[i] - truth[i].y) * H);
+      worst = Math.max(worst, e / 468);
+    }
+    return worst;
+  }
+
+  it('takes the rigid head pose out before the One Euro filter, so a turn and tilt are not delayed', () => {
+    expect(script).toContain('smoothPose: true,');
+    const off = maxLag(false), on = maxLag(true);
+    expect(off).toBeGreaterThan(1);
+    expect(on).toBeLessThan(0.1);
+  });
+
+  it('reads the skin mask where each vertex was when the mask was made', () => {
+    expect(script).toContain('foundSegWarp: true,');
+    expect(script).toContain('vSeg = aSeg;');
+    expect(script).toContain("'  vec2 fuv = mix(suv, vSeg, uSegWarp);',");
+    expect(script).not.toContain('texture2D(uFoundSkin, suv)');
+    expect(script).toContain('if (hasFace) snapSegPos(); else segWarpReady = false;');
+    expect(script).toContain('gl.uniform1f(u.uSegWarp, TUNING.foundSegWarp && segWarpReady && foundSkinReady ? 1 : 0);');
   });
 });

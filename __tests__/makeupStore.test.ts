@@ -1,5 +1,6 @@
 import { AR_PAINT_ZONES, arPaintMakeup, MAKEUP_ZONES, useMakeupStore, type ArProposal } from '@/store/makeupStore';
 import type { CelebLook, Product } from '@/types';
+import { PEARL_FINISH_IDS, glitterTraitsOf } from '@/lib/shadowFinishes';
 
 describe('makeup store zones', () => {
   beforeEach(() => useMakeupStore.getState().reset());
@@ -117,6 +118,27 @@ describe('makeup store zones', () => {
       expect(s.modified).toEqual(['eyeliner']);
     });
 
+    it('reads metallic / sequin / holo glitter traits from the product name (11-17 v7)', () => {
+      const metal = { id: 'm', name: '홀리카홀리카 아이메탈글리터', makeupZone: 'eyeshadow', texture: 'shimmer', shades: [] } as unknown as Product;
+      useMakeupStore.getState().applyShade(metal, shade('x', '#C9A27E'));
+      expect(useMakeupStore.getState().makeup.eyeshadow?.particle).toEqual({ metal: true, large: false, holo: false });
+      const sequin = { id: 'q', name: '홀리카홀리카 아이스팽글리터', makeupZone: 'eyeshadow', texture: 'shimmer', shades: [] } as unknown as Product;
+      useMakeupStore.getState().applyShade(sequin, shade('y', '#E0C0A0'));
+      expect(useMakeupStore.getState().makeup.eyeshadow?.particle).toEqual({ metal: false, large: true, holo: false });
+      expect(glitterTraitsOf('바닐라코 하이퍼 홀로빔 아이 글리터').holo).toBe(true);
+      expect(PEARL_FINISH_IDS).toEqual(['shimmer', 'glitter']);
+    });
+
+    it('sets and removes the eyeshadow point colour (11-17)', () => {
+      const shadow = { id: 's', makeupZone: 'eyeshadow', texture: 'matte', shades: [] } as unknown as Product;
+      useMakeupStore.getState().applyShade(shadow, shade('x', '#C9A27E'));
+      useMakeupStore.getState().setShadowPoint('#6B4A3F');
+      expect(useMakeupStore.getState().makeup.eyeshadow).toMatchObject({ hex: '#C9A27E', hexTo: '#6B4A3F' });
+      useMakeupStore.getState().setShadowPoint(null);
+      expect(useMakeupStore.getState().makeup.eyeshadow?.hexTo).toBeUndefined();
+      expect(useMakeupStore.getState().makeup.eyeshadow?.hex).toBe('#C9A27E');
+    });
+
     it('keeps the second shadow tone when the shadow color is swapped', () => {
       const shadow = { id: 's', makeupZone: 'eyeshadow', texture: 'shimmer', shades: [] } as unknown as Product;
       useMakeupStore.getState().applyShade(shadow, shade('x', '#B08A8C'));
@@ -157,7 +179,7 @@ describe('makeup store zones', () => {
       expect(s.modified).toEqual([]);
     });
 
-    it('AR paint strips mascara even when a look names it, and keeps highlighter and contour', () => {
+    it('AR paint keeps look mascara, highlighter and contour, and explore chips still omit mascara', () => {
       const look = {
         id: 'full',
         title: 'Full',
@@ -167,16 +189,17 @@ describe('makeup store zones', () => {
           blush: null,
           eyeshadow: null,
           eyeliner: null,
+          mascara: { hex: '#121010', intensity: 0.7, texture: 'matte' },
           highlighter: { hex: '#F2DCC4', intensity: 0.7, texture: 'shimmer' },
           contour: { hex: '#8A5A44', intensity: 0.5, texture: 'matte' },
         },
       } as unknown as CelebLook;
       useMakeupStore.getState().applyLook(look, []);
       const worn = useMakeupStore.getState().makeup;
-      expect(worn.mascara).toBeNull();
+      expect(worn.mascara?.hex).toBe('#121010');
       expect(worn.highlighter?.hex).toBe('#F2DCC4');
       expect(worn.contour?.hex).toBe('#8A5A44');
-      expect(arPaintMakeup(worn).mascara).toBeNull();
+      expect(arPaintMakeup(worn).mascara?.hex).toBe('#121010');
       expect(arPaintMakeup(worn).highlighter?.hex).toBe('#F2DCC4');
       expect(arPaintMakeup(worn).contour?.hex).toBe('#8A5A44');
       expect(arPaintMakeup(worn).lip?.hex).toBe('#B3202E');
@@ -190,6 +213,9 @@ describe('makeup store zones', () => {
         'brow',
         'foundation',
       ]);
+      useMakeupStore.getState().clearLookMascara();
+      expect(useMakeupStore.getState().makeup.mascara).toBeNull();
+      expect(useMakeupStore.getState().makeup.lip?.hex).toBe('#B3202E');
     });
 
     it('a new look replaces the old origin, and reset forgets it', () => {
@@ -265,7 +291,7 @@ describe('AR command state', () => {
   let serial = 0;
   let session: string;
   let request: string;
-  let proposal: ArProposal;
+  let proposal: Extract<ArProposal, { action: 'set_intensity' }>;
 
   beforeEach(() => {
     const store = useMakeupStore.getState();
@@ -304,6 +330,20 @@ describe('AR command state', () => {
     expect(store.finishArCommand(proposal.commandId, session, 'rendered')).toEqual({
       status: 'NO_CHANGE', actualStateVersion: proposal.expectedStateVersion,
     });
+  });
+
+  it('invalidates undo after a manual edit, even if a proposal uses the new version', () => {
+    const store = useMakeupStore.getState();
+    const previous = store.makeup.lip!.intensity;
+    expect(store.prepareArCommand(request, session, proposal).status).toBe('PENDING');
+    expect(store.finishArCommand(proposal.commandId, session, 'rendered').status).toBe('APPLIED');
+    expect(useMakeupStore.getState().arUndo).toEqual({ zone: 'lip', value: previous });
+    store.setIntensity('lip', 0.8);
+    const latest = useMakeupStore.getState();
+    expect(latest.arUndo).toBeNull();
+    expect(store.prepareArCommand('second', session, {
+      ...proposal, commandId: 'undo', expectedStateVersion: latest.arVersion, action: 'undo', value: previous,
+    }).status).toBe('REJECTED');
   });
 
   it.each(['failed', 'unknown'] as const)('does not change makeup when render is %s', (result) => {
@@ -362,5 +402,58 @@ describe('AR command state', () => {
     const store = useMakeupStore.getState();
     store.setIntensity('lip', store.makeup.lip!.intensity);
     expect(store.prepareArCommand(request, session, proposal).status).toBe('REJECTED');
+  });
+
+  it('applies highlighter placement after render confirmation without changing hex', () => {
+    const store = useMakeupStore.getState();
+    const highlighter = { id: 'hl-ar', makeupZone: 'highlighter', texture: 'shimmer' } as unknown as Product;
+    const hlShade = { id: 'glow', name: 'Glow', hex: '#F2E6DC' };
+    store.applyShade(highlighter, hlShade);
+    const before = useMakeupStore.getState().makeup.highlighter;
+    const geometryProposal: ArProposal = {
+      commandId: `geo-${serial}`, expectedStateVersion: useMakeupStore.getState().arVersion,
+      action: 'set_geometry', zone: 'highlighter', style: 'nose_tip', geometry: { hlStyle: 'nose_tip' },
+      productId: highlighter.id, shadeId: hlShade.id,
+    };
+    expect(store.prepareArCommand(`geo-req-${serial}`, session, geometryProposal).status).toBe('PENDING');
+    expect(useMakeupStore.getState().makeup.highlighter).toEqual(before);
+    expect(store.finishArCommand(geometryProposal.commandId, session, 'rendered')).toEqual({
+      status: 'APPLIED', actualStateVersion: geometryProposal.expectedStateVersion + 1,
+    });
+    expect(useMakeupStore.getState().makeup.highlighter).toEqual({ ...before, geometry: { hlStyle: 'nose_tip' } });
+  });
+});
+
+describe('product lip finish on applyShade', () => {
+  beforeEach(() => useMakeupStore.getState().reset());
+
+  it('attaches the 3CE Murmuring soft-matte profile and keeps catalog hex', () => {
+    const product = {
+      id: 'oy-a000000148167',
+      makeupZone: 'lip',
+      texture: 'matte',
+      name: '3CE Soft Matte',
+      shades: [],
+    } as unknown as Product;
+    const shade = { id: 'a000000148167-017', name: '머머링', hex: '#DD7C6F' };
+    useMakeupStore.getState().applyShade(product, shade);
+    expect(useMakeupStore.getState().makeup.lip).toMatchObject({
+      hex: '#DD7C6F',
+      texture: 'matte',
+      applicationProfile: { coverageMultiplier: 0.9, material: { a1: 0.52, glossScale: 0.2 } },
+    });
+  });
+
+  it('leaves other lip shades on texture defaults', () => {
+    const product = {
+      id: 'oy-a000000148167',
+      makeupZone: 'lip',
+      texture: 'matte',
+      name: '3CE Soft Matte',
+      shades: [],
+    } as unknown as Product;
+    useMakeupStore.getState().applyShade(product, { id: 'a000000148167-009', name: '웨이백', hex: '#C37463' });
+    expect(useMakeupStore.getState().makeup.lip).toMatchObject({ hex: '#C37463', texture: 'matte' });
+    expect(useMakeupStore.getState().makeup.lip?.applicationProfile).toBeUndefined();
   });
 });

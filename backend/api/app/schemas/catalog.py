@@ -2,10 +2,12 @@ from typing import Any, Literal, get_args
 
 from pydantic import Field, SerializerFunctionWrapHandler, field_validator, model_serializer
 
+from app.core.ar_palette import ColorFamily
 from app.core.oliveyoung_image import public_oliveyoung_image_url
 from app.schemas.base import ApiModel, OmitNoneModel
 
-ProductCategory = Literal["lip", "cheek", "eye", "base", "skincare", "suncare"]
+ProductCategory = Literal["lip", "cheek", "eye", "base", "skincare", "suncare", "tool"]
+DiscoveryChart = Literal["makeup", "skincare", "new"]
 MakeupZone = Literal[
     "lip",
     "blush",
@@ -19,6 +21,9 @@ MakeupZone = Literal[
 ]
 Texture = Literal["matte", "velvet", "glossy", "satin", "sheer", "cream", "shimmer"]
 ShadowFinish = Literal["matte", "shimmer", "glitter", "glossy"]
+# Reviewed eyeshadow finish of one shade (AR finish chart). Same six values as the app's
+# ShadowFinish type in types/index.ts; the look geometry ShadowFinish above keeps its four.
+ShadeFinish = Literal["matte", "satin", "shimmer", "metallic", "glitter", "glossy"]
 LookStep = Literal["prep", "base", "eyes", "cheeks", "lips"]
 SkinConcern = Literal[
     "dryness", "oiliness", "sensitivity", "blemish", "pores", "pigmentation", "wrinkles"
@@ -45,6 +50,8 @@ class Shade(OmitNoneModel):
         | None
     ) = None
     color_confidence: float | None = Field(default=None, ge=0, le=1)
+    finish: ShadeFinish | None = None
+    color_family: ColorFamily | None = None
 
 
 class Product(ApiModel):
@@ -79,6 +86,15 @@ class LookItem(OmitNoneModel):
 HighlightArea = Literal["forehead", "nose_bridge", "under_eye", "chin"]
 BlushPlacement = Literal["apple", "under_eye", "side"]
 LinerStyle = Literal["classic_winged", "puppy", "tightline"]
+HighlighterStyle = Literal[
+    "natural_cheek",
+    "glass_c_zone",
+    "nose_tip",
+    "under_eye_smile",
+    "cupid_bow",
+    "forehead_center",
+]
+ContourStyle = Literal["jawline", "nose"]
 
 
 class InnerPoint(ApiModel):
@@ -112,6 +128,8 @@ class ZoneGeometry(OmitNoneModel):
     center_highlight: float | None = Field(default=None, ge=0, le=0.3)
     inner_point: InnerPoint | None = None
     areas: list[HighlightArea] | None = None
+    hl_style: HighlighterStyle | None = None
+    contour_style: ContourStyle | None = None
     pearl: float | None = Field(default=None, ge=0, le=0.5)
     sparkle: float | None = Field(default=None, ge=0, le=1)
     glitter: bool | None = None
@@ -197,6 +215,14 @@ class CatalogBundle(ApiModel):
 
 class ProductsResponse(ApiModel):
     products: list[Product]
+    has_more: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class ProductDiscoveryOrder(ApiModel):
+    hot: list[str]
+    makeup: list[str]
+    skincare: list[str]
+    new_arrivals: list[str]
 
 
 class ProductResponse(ApiModel):

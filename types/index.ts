@@ -1,13 +1,18 @@
 /** Domain types shared by the app (client) and API routes (server). */
 
-export type ProductCategory = 'lip' | 'cheek' | 'eye' | 'base' | 'skincare' | 'suncare';
+export type ProductCategory = 'lip' | 'cheek' | 'eye' | 'base' | 'skincare' | 'suncare' | 'tool';
 
 export type MakeupZone = 'lip' | 'blush' | 'eyeshadow' | 'eyeliner' | 'mascara' | 'highlighter' | 'contour' | 'brow' | 'foundation';
 
 export type Texture = 'matte' | 'velvet' | 'glossy' | 'satin' | 'sheer' | 'cream' | 'shimmer';
 /** Lid paint chips only. Catalog Texture stays the 7 product names. */
-export type ShadowFinish = 'matte' | 'shimmer' | 'glitter' | 'glossy';
-
+export type ShadowFinish = 'matte' | 'satin' | 'shimmer' | 'metallic' | 'glitter' | 'glossy';
+/** Glitter traits read from the product name: metallic glitter, sequin-size flakes, strong iridescence. */
+export interface ShadowParticle {
+  metal: boolean;
+  large: boolean;
+  holo: boolean;
+}
 /** How a shade color was obtained (AR_SPEC 1-8). Measured values always win over estimates. */
 export type MeasureMethod = 'measured' | 'user_verified' | 'estimated' | 'placeholder';
 
@@ -32,6 +37,13 @@ export interface ProductQuery {
   q?: string;
   category?: ProductCategory;
   concerns?: SkinConcern[];
+}
+
+export interface ProductDiscoveryOrder {
+  hot: string[];
+  makeup: string[];
+  skincare: string[];
+  newArrivals: string[];
 }
 
 /** Concern codes derived on device from analysis + survey and confirmed by the user. */
@@ -61,10 +73,13 @@ export interface Shade {
   measureMethod?: MeasureMethod;
   /** Where an estimated color came from (AR_SPEC 6-15-2). */
   colorSource?: 'measured' | 'option_chip' | 'color_compare' | 'product_photo' | 'official_hex' | 'placeholder';
+  colorFamily?: 'red' | 'coral' | 'pink' | 'berry' | 'nude' | 'brown';
   labEstimated?: LabColor;
   /** 0..1 confidence of the color extraction, when the source reports one. */
   colorConfidence?: number;
   colorCheckedAt?: string;
+  /** Optional research-derived application characteristics for this exact shade. */
+  applicationProfile?: ApplicationProfile;
 }
 
 export interface Product {
@@ -101,7 +116,16 @@ export interface LookItem {
   step: 'prep' | 'base' | 'eyes' | 'cheeks' | 'lips';
 }
 
-export type HighlightArea = 'forehead' | 'nose_bridge' | 'under_eye' | 'chin';
+/** Highlighter regions: forehead centre, nose T-zone, under-eye triangle, philtrum, chin tip, cheekbone (11-11). */
+export type HighlightArea = 'forehead' | 'nose_bridge' | 'under_eye' | 'chin' | 'philtrum' | 'cheekbone';
+/**
+ * Face type the highlighter layout follows (11-11 user reference chart): the five shapes the page can measure, plus
+ * gaunt (볼살이 적은 타입), which only the user can pick. It sets which regions are on and their shape and direction.
+ */
+export type HighlightFace = 'round' | 'square' | 'oblong' | 'oval' | 'heart' | 'gaunt';
+/** Placement templates for the face-fit highlighter and shading (ids only; no template means today's shape). */
+export type HighlighterStyle = 'natural_cheek' | 'glass_c_zone' | 'nose_tip' | 'under_eye_smile' | 'cupid_bow' | 'forehead_center';
+export type ContourStyle = 'jawline' | 'nose';
 
 /** Where the blush sits: on the cheekbone apple, closer to the eye, or out toward the ear. */
 export type BlushPlacement = 'apple' | 'under_eye' | 'side';
@@ -132,11 +156,47 @@ export interface InnerPoint {
  * sparkle 0 still means matte (no particles) for older looks. glitter bool is unused.
  * Blush: blushPlacement, blushSize (multiple of the default size) and blushSoftness (0 hard edge .. 1 very soft)
  * make the cheek ellipse follow the face points instead of the default shape.
- * Highlighter: areas = only these regions (default: the standard set), intensity = multiple of its strength.
+ * Highlighter: areas = only these regions (default: the set the face type recommends), hlFace = face type the layout
+ * follows (absent = measured on the page, oval until measured), intensity = multiple of its strength.
+ * hlStyle / contourStyle = placement template of the highlighter / shading (absent = the standard shape).
  */
 export type EyelinerStyle = 'classic_winged' | 'puppy' | 'tightline';
 
+/**
+ * One bunch of attached false lashes (look camera only, drawn with the mascara).
+ * u: 0 inner corner → 1 outer corner. mm: strand length. spread: root spacing across the bunch (share of the lid).
+ * converge: 0 = tips fan out, 1 = tips meet (A-shape). lift: curl strength, 1 = same as the natural mascara lashes.
+ */
+export interface FalseLashCluster {
+  edge: 'upper' | 'lower';
+  u: number;
+  mm: number;
+  strands: number;
+  spread: number;
+  converge: number;
+  lift: number;
+}
+
 export interface ZoneGeometry {
+  falseLash?: FalseLashCluster[];
+  /**
+   * Mascara lash shape read from the look video (research/lash_ref/looks.json). All optional; unset = renderer default.
+   * lashCount: strands per upper lid (6..40). lashSweep: bend toward the outer corner (0 = straight). lashClump: tip pull
+   * toward the 3-strand group (0..0.5). lashFan: spread over the lid in degrees (0 = parallel). lashJitter: 0 evenly
+   * spaced and equal length .. 1.5 uneven. lowerLen / lowerAlpha: lower lash length / opacity multiple. lashWidth: strand width multiple.
+   */
+  lashCount?: number;
+  lashSweep?: number;
+  lashClump?: number;
+  lashFan?: number;
+  lashJitter?: number;
+  lowerLen?: number;
+  lowerAlpha?: number;
+  /** Lower lash strands per eye (0..12); unset = a quarter of the upper count, at most 8. */
+  lowerCount?: number;
+  /** Attached bunch length multiple (falseLash). */
+  falseLashLen?: number;
+  lashWidth?: number;
   length?: number;
   angle?: number;
   thickness?: number;
@@ -157,6 +217,9 @@ export interface ZoneGeometry {
   centerHighlight?: number;
   innerPoint?: InnerPoint;
   areas?: HighlightArea[];
+  hlFace?: HighlightFace;
+  hlStyle?: HighlighterStyle;
+  contourStyle?: ContourStyle;
   pearl?: number;
   sparkle?: number;
   glitter?: boolean;
@@ -174,17 +237,120 @@ export interface ColorLink {
   followOnChange: boolean;
 }
 
+/** Lip oil / balm family (lib/lipCare.ts): drawn see-through with the shine kept; tint 0..1 = how much of the chip colour may show. */
+export interface ZoneCare {
+  kind: 'oil' | 'balm';
+  tint: number;
+}
+
+/** Bounded renderer controls; omitted fields retain the existing texture defaults. */
+export interface ApplicationProfileOverrides {
+  material?: Partial<
+    Record<
+      | 'a1'
+      | 'translucent'
+      | 'detail'
+      | 'roughness'
+      | 'specular'
+      | 'glossScale'
+      | 'rimTilt'
+      | 'overlay'
+      | 'opacity'
+      | 'cavity'
+      | 'shadeMatch',
+      number
+    >
+  >;
+  shadowFinish?: Partial<Record<'opacity' | 'roughness' | 'sparkleDensity' | 'specular', number>>;
+  /** Multiplies the existing coverage, preserving the user's intensity control. */
+  coverageMultiplier?: number;
+  /** Video look only (blush): soft-light blend at this gain on the blush coverage instead of the powder layer. */
+  softLight?: number;
+  /** Video look only (foundation): skin graded toward `tint` by soft light (`tone` 0..1) and small dark spots evened (`clean` 0..1). */
+  skin?: { tint: string; tone: number; clean: number };
+  /** Video look only (highlighter): screen-blended glow at this gain on the highlighter coverage. */
+  glow?: number;
+  /** Video look lip: inner color strength fading at the outer edge, and central lower-lip wet reflection. */
+  lipGradient?: number;
+  lipGloss?: number;
+  /** Video look only: a joined Bezier wing instead of the polygon tail. */
+  linerTaper?: number;
+  /** Video look only: cubic, individually curled and tapered lash ribbons (0..1). */
+  lashCurl?: number;
+  /** Video look only: wider, skin-colour-rejected blemish ring, 8 additional camera samples (0..1). */
+  skinWide?: number;
+  /** Video look only: softly feathered pearl band just below the lower lash line (0..1). */
+  underEyePearl?: number;
+  /** Video look only (foundation): frequency-separated tone evening, fine texture kept (0..1). */
+  skinEven?: number;
+  /** Video look only: colour-blend gain of the blush hue on its coverage (0..8), and of the lip hue on the inner lip (0..1). */
+  blushColor?: number;
+  lipColor?: number;
+  /** Video look only: small pigment correction above a measured skin warmth threshold (both 0..1). */
+  skinAdapt?: number;
+  skinWarmth?: number;
+  /**
+   * Video look only: multiply look foundation tint / blush / lip pigment by the estimated scene light colour and
+   * exposure (0..1), keeping luminance so coverage feel stays. 0 = product/look colours unchanged.
+   */
+  lightAdapt?: number;
+  /**
+   * Video look only (read from foundation): pull liner / mascara / lip layer brightness toward the camera pixel's
+   * luminance vs face mean (0..1). Cheap local tone match; 0 = unchanged.
+   */
+  toneMap?: number;
+}
+
+/** Video-fit evidence must include a separate validation comparison. */
+export interface ApplicationProfile {
+  source: 'video-fit';
+  videoId: string;
+  fitFrameSeconds: number;
+  validationFrameSeconds: number;
+  validationView: 'different-angle';
+  fitErrorBefore: number;
+  fitErrorAfter: number;
+  validationErrorBefore: number;
+  validationErrorAfter: number;
+  overrides: ApplicationProfileOverrides;
+}
+
+/** Scene labels are identifiers, not timestamps: manually captured filenames may have inaccurate times. */
+export interface LookApplicationProfile {
+  source: 'video-fit';
+  videoId: string;
+  fitFrame: string;
+  validationFrame: string;
+  validationView: 'left' | 'right' | 'open';
+  fitErrorBefore: number;
+  fitErrorAfter: number;
+  validationErrorBefore: number;
+  validationErrorAfter: number;
+  overrides: ApplicationProfileOverrides;
+  /** Optional color for rendering the video look only; the selected product's shade remains unchanged. */
+  lookHex?: string;
+  geometry?: ZoneGeometry;
+  /** Lip looks also need a separate open-mouth comparison in addition to the angle view. */
+  lipOpenValidation?: { frame: string; errorBefore: number; errorAfter: number };
+}
+
 export interface ZoneSetting {
   hex: string;
+  /** Set only on a lip oil / balm product. */
+  care?: ZoneCare;
   /** Second color of a two-tone eyeshadow: fades in at the outer corner and along the lower lash line. */
   hexTo?: string;
+  /** Eyeshadow glitter traits estimated from the product name (lib/shadowFinishes glitterTraitsOf). */
+  particle?: ShadowParticle;
   /** 0..1 */
   intensity: number;
   texture: Texture;
   geometry?: ZoneGeometry;
+  applicationProfile?: ApplicationProfileOverrides;
 }
 
 export interface ArRenderCommand {
+  zone?: MakeupZone;
   commandId: string;
   renderSeq: number;
   rendererId: string;
@@ -210,12 +376,16 @@ export interface MakeupState {
   contour?: ZoneSetting | null;
   brow?: ZoneSetting | null;
   foundation?: ZoneSetting | null;
+  /** Lip oil / balm layer worn over `lip` (or over the bare lip). Its `care` field says which and how much colour may show. */
+  lipCare?: ZoneSetting | null;
 }
 
 export interface VideoProductMapping {
   mappingVerified?: boolean;
   catalogProductId?: string;
   catalogShadeId?: string;
+  catalogOptionId?: string;
+  catalogOptionSource?: string;
 }
 
 export interface ProductVideo {
@@ -260,12 +430,36 @@ export interface StyleLookProduct extends VideoProductMapping {
 }
 
 export interface StyleLook {
+  recipe?: ReviewedStyleRecipe;
   id: string;
   title: string;
   group: string;
   tag: string;
   videoUrl: string;
   products: StyleLookProduct[];
+}
+
+/** Reviewed consultation instructions; not AR geometry or product efficacy evidence. */
+export interface ReviewedProductUsage {
+  stepOrder: number;
+  productId: string;
+  shadeId: string;
+  evidenceId: string;
+  source: string;
+}
+
+export interface ReviewedStyleRecipe {
+  productUsages?: ReviewedProductUsage[];
+  lookId: string;
+  kind: 'video';
+  version: string;
+  reviewStatus: 'verified';
+  reviewerId: string;
+  source: string;
+  evidenceId: string;
+  synthetic: boolean;
+  features: string[];
+  steps: { order: number; zone: MakeupZone; title: string; description: string; guideKey?: MakeupZone | null }[];
 }
 
 export interface CelebLook {
@@ -299,11 +493,37 @@ export interface Store {
   pickupAvailable: boolean;
 }
 
+export interface CartEventSource {
+  ownerId: string;
+  eventId: string;
+}
+
 export interface CartItem {
+  /** Exact sale identity, independent of AR shade. */
+  optionId?: string;
   productId: string;
   shadeId?: string;
   quantity: number;
   addedFromLookId?: string;
+  arCartSources?: (CartEventSource | null)[];
+  skincareCartSources?: (CartEventSource | null)[];
+  cartRecommendationSources?: (CartEventSource | null)[];
+}
+
+export interface CartRecommendationCandidate {
+  candidateId: string;
+  productId: string;
+  shadeId: string;
+  makeupZone: 'lip' | 'blush';
+  position: number;
+  originalRank: number;
+  policyVersion: string;
+  arRequestId?: string | null;
+}
+
+export interface CartRecommendations {
+  cartVisitId: string;
+  candidates: CartRecommendationCandidate[];
 }
 
 export interface ShoppingListLine {
@@ -421,8 +641,135 @@ export interface ChatProductRef {
   category: string;
 }
 
+export type RecentChatMessage = { id: string; role: 'user' | 'assistant'; text: string };
+export type PendingClarification = {
+  id: string; missingSlot: 'product' | 'shade'; productId?: string | null;
+  resultSetId: string; createdRequestId: string; createdStateVersion: number; expiresAt: number;
+  ingredientConditions: { ingredientName: string; operator: 'includes' | 'excludes' }[];
+};
+
+export type KnowledgeEvidence = {
+  id: string; documentId: number; chunkId: string; title: string; sourceFileId: number;
+  sourceVersion: string; blockOrder: number; startUtf16: number; endUtf16: number;
+  sourceLocator: Record<string, unknown>; quote: string; relevance: 'essential' | 'support';
+};
+
+export type KnowledgeReply = {
+  status: 'answered' | 'partial' | 'insufficient_evidence' | 'error';
+  claims: { claim: string; citations: string[] }[];
+  evidence: KnowledgeEvidence[];
+  findings: {
+    index: number; label: 'SUPPORTED' | 'OVERGENERALIZED' | 'CONTRADICTED' | 'UNSUPPORTED';
+    reason: string;
+  }[];
+  limitations: string;
+};
+
+export type ChatBaseProductType = 'foundation' | 'cushion';
+export type OptionPriceBasis = 'current_offer' | 'catalog_reference' | 'collected_snapshot';
+export interface ChatOptionSearch {
+  schemaVersion: 1;
+  limitations?: string[];
+  effectiveRequest?: {
+    query: string; category?: Product['category'] | null; productIds?: string[] | null;
+    productType?: ChatBaseProductType | null;
+    optionScope?: { productId: string; shadeId?: string | null; optionId?: string | null }[] | null;
+    texture?: 'matte' | null; maxPriceKRW?: number | null; priceBasis: OptionPriceBasis;
+    ingredientConditions: { ingredientName: string; operator: 'includes' | 'excludes' }[];
+    fragranceFree: boolean; moisturizing: boolean; unsupportedConditions: string[];
+  } | null;
+  checkedAt?: string | null;
+  status: 'SUCCESS' | 'PARTIAL' | 'ERROR';
+  items: {
+    productId: string; shadeId: string | null; optionId: string; optionName?: string | null; sourceVersion: string;
+    productType?: ChatBaseProductType | null;
+    group: 'ELIGIBLE' | 'REFERENCE_ONLY' | 'EXCLUDED'; synthetic: boolean;
+    ingredientEntryCount?: number | null; ingredientIdentityCount?: number | null;
+    checks: { condition: string; verdict: IngredientVerdict; reason: string;
+      ingredientName?: string | null; operator?: 'includes' | 'excludes' | null;
+      evidenceId?: string | null; sourceVersion?: string | null;
+      sourceRef?: string | null; reviewRef?: string | null; observedAt?: string | null; reviewedAt?: string | null;
+      ingredientCoverage?: 'full' | 'partial' | 'unknown' | null;
+      normalizationStatus?: 'verified' | 'unverified' | null;
+      reviewStatus?: 'verified' | 'unreviewed' | 'rejected' | null; limitations?: string[];
+      textureBasis?: 'product_name' | 'review_survey' | 'review_ai' | 'catalog_metadata' | 'official_reviewed' | null; textureCode?: string | null }[];
+    price?: { requestedBasis: OptionPriceBasis; observedBasis: 'catalog_reference' | 'collected_snapshot';
+      observedAtRaw?: string | null; limitations?: string[];
+      amountKRW: number; observedAt?: string | null; checkedAt: string; sourceRef: string; sourceVersion: string } | null;
+  }[];
+  products: Product[];
+  checkedScope: { candidateProducts: number; candidateOptions: number; checkedOptions: number;
+    unidentifiedOptions: number; exhaustive: boolean; stoppedReason: 'COMPLETE' | 'PRODUCT_LIMIT' | 'WORK_LIMIT' | 'TIMEOUT' | 'INGREDIENT_CONFIRMATION'; errors: number };
+  excludedCount: number; omittedCount: number;
+}
+
+export interface CompoundConsultation {
+  planVersion: number;
+  goal: {
+    goals: import('./skincare').CareGoal[];
+    maxPriceKRW?: number | null;
+    excludedIngredients: string[];
+    wantsKnowledge: boolean;
+    wantsProducts: boolean;
+    fragranceFree: boolean;
+    unsupportedConditions: string[];
+  };
+  options: {
+    candidate: {
+      rank: number; productId: string; optionId: string; optionName: string;
+      productName: string; brand: string; hasShades: boolean; dataVersion?: string | null;
+      ingredientCodes: string[];
+      reasons?: import('./skincare').HybridMatch['reasons'];
+    };
+    outcome: 'eligible' | 'excluded' | 'unknown' | 'failed';
+    verification?: ChatOptionSearch['items'][number] | null;
+    reason?: string | null;
+  }[];
+  batches: {
+    productIds: string[];
+    scope?: ChatOptionSearch['checkedScope'] | null;
+    reason?: string | null;
+    request?: ChatOptionSearch['effectiveRequest'];
+    status?: string | null;
+    omittedCount?: number;
+    excludedCount?: number;
+    limitations?: string[];
+    ingredientResolutions?: {
+      ingredientName: string; operator: 'includes' | 'excludes';
+      status: 'resolved' | 'literal' | 'unresolved' | 'ambiguous' | 'unverified_alias' | 'unsupported_group' | 'conflict';
+      canonicalName?: string | null; suggestions: string[];
+    }[];
+  }[];
+  limitations: string[];
+}
+
+export interface OwnedLookOptionDisplay {
+  selections: { productId: string; shadeId?: string | null; optionId: string;
+    productName: string; brand: string; shadeName: string }[];
+  batches: ChatOptionSearch[];
+  failedProductIds: string[];
+}
+
 export interface ChatResponse {
+  consultation?: {
+    status: 'completed' | 'partial' | 'waiting_user' | 'failed' | 'cancelled' | 'pending';
+    hasPendingInput: boolean;
+    displaySelectionRequired: boolean;
+    displayChoices: { taskId: string; label: string }[];
+    selectedTaskId?: string | null;
+  };
+  ownedLookOptions?: OwnedLookOptionDisplay;
+
+  compound?: CompoundConsultation | null;
+  conversation?: { id: string; version: number; turnId: string; persistenceStatus: 'stored' };
+  memoryProposal?: ChatMemoryProposal | null;
+  appliedMemories?: ChatAppliedMemory[];
+  knowledge?: KnowledgeReply;
+  optionSearch?: ChatOptionSearch;
+  pendingClarification?: PendingClarification | null;
   styleRecipe?: ChatStyleRecipe;
+  styleCandidates?: ChatStyleCandidate[];
+  styleConditions?: ChatStyleCondition[];
   styleContext?: ChatStyleContext;
   styleStatus?: 'ready' | 'clarification' | 'not_found' | 'error' | 'unsupported';
   answer: string;
@@ -431,7 +778,92 @@ export interface ChatResponse {
   resultType?: 'recommendations' | 'product_detail' | 'clarification' | 'empty';
   evidence?: ChatProductEvidence[];
   ingredientResults?: ChatIngredientResult[];
+  ingredientComparison?: ChatIngredientComparison;
+  fragranceSearchSummary?: { checked: number; total: number; verifiedProductIds: string[] };
   sessionStatus?: 'stored' | 'unchanged' | 'unavailable';
+}
+
+export interface ChatMemoryProposal {
+  proposalId: string;
+  version: number;
+  kind: 'preference' | 'profile' | 'owned_product';
+  value: string;
+  consentScope: 'future_consultations';
+  expiresAt: string;
+}
+
+export interface ChatMemory {
+  id: string;
+  kind: 'preference' | 'profile' | 'owned_product';
+  value: string;
+  version: number;
+  consentScope: 'future_consultations';
+  schemaVersion?: 2;
+  key?: StructuredMemoryKey;
+  editableValue?: string;
+  choices?: [string, string][];
+}
+
+export interface ChatMemorySettings {
+  enabled: boolean;
+  version: number;
+  noticeAcknowledged: boolean;
+  memorySetRevision: string;
+}
+
+export type StructuredMemoryKey = 'skin.type' | 'makeup.color' | 'makeup.finish' | 'inventory.product';
+
+export type ChatAppliedMemory = {
+  memoryId: string;
+  version: number;
+} & (
+  | { key: 'makeup.finish'; tool: 'catalog.search_products'; field: 'texture'; applicationKind: 'ranking' }
+  | { key: 'skin.type'; tool: 'skincare.recommend'; field: 'skinType'; applicationKind: 'candidate_selection' }
+  | {
+      key: 'makeup.color'; tool: 'catalog.search_products'; field: 'shadeColorFamily'; applicationKind: 'ranking';
+      matches: { productId: string; shadeId: string; basis: 'measured' | 'user_verified' | 'estimated' | 'catalog_name' }[];
+    }
+  | {
+      key: 'inventory.product'; tool: 'catalog.search_products'; field: 'productId'; applicationKind: 'candidate_filter';
+      action: 'include' | 'exclude'; productId: string; shadeId?: string;
+    }
+);
+
+export interface ChatMemoryProposalItem {
+  itemId: string;
+  key: StructuredMemoryKey;
+  kind: ChatMemory['kind'];
+  version: number;
+  status: 'pending' | 'deferred';
+  value: Record<string, string>;
+  displayValue: string;
+  previousDisplayValue?: string | null;
+  editableValue: string;
+  choices: [string, string][];
+}
+
+export interface ChatMemoryProposalGroup {
+  groupId: string;
+  conversationId: string;
+  expiresAt: string;
+  items: ChatMemoryProposalItem[];
+}
+
+export type ChatMemoryDecision = { itemId: string; expectedVersion: number } & (
+  { action: 'approve'; confirmed: true } | { action: 'defer' | 'reject' }
+);
+
+export interface ChatStyleCandidate {
+  kind: 'video' | 'catalog';
+  lookId: string;
+  title: string;
+  tags: string[];
+  match?: string | null;
+}
+
+export interface ChatStyleCondition {
+  slot: 'occasion' | 'mood' | 'eyes' | 'lips' | 'sparkle' | 'color' | 'finish';
+  value: string;
 }
 
 /** Ephemeral progress hint. The server reloads content and checks recipe identity/version. */
@@ -452,6 +884,8 @@ export interface ChatStyleRecipe {
   title: string;
   basis: 'reviewed_recipe' | 'catalog_settings' | 'video_metadata';
   reviewStatus: 'verified' | 'unreviewed' | 'not_applicable';
+  productUsageTrusted?: boolean;
+  productQuestion?: boolean;
   videoAnalyzed: false;
   synthetic: boolean;
   source: string;
@@ -460,7 +894,8 @@ export interface ChatStyleRecipe {
   steps: { order: number; zone: MakeupZone; title: string; description?: string | null; guideKey?: MakeupZone | null }[];
   currentStep: number;
   products: { label: string; zone: string; productId?: string | null; shadeId?: string | null;
-    mappingStatus: 'verified' | 'unknown' | 'invalid'; catalogValid: boolean; arEligible: boolean }[];
+    optionId?: string | null; optionName?: string | null; optionSource?: string | null; consultationZone?: string | null;
+    mappingStatus: 'verified' | 'product_only' | 'unknown' | 'invalid' | 'unavailable'; catalogValid: boolean; arEligible: boolean; productUsages?: ReviewedProductUsage[] }[];
   arEligible: boolean;
   reason: 'reviewed_recipe' | 'catalog_settings' | 'video_not_analyzed' | 'no_steps' | 'recipe_changed';
   makeup?: Partial<MakeupState> | null;
@@ -475,7 +910,17 @@ export interface ChatSessionRef {
   expiresAt: number;
 }
 
+export interface ChatIngredientComparison {
+  currentProductId: string;
+  targetProductId: string;
+  currentShadeId?: string | null;
+  targetShadeId?: string | null;
+  awaiting: 'current' | 'target';
+}
+
 export interface ChatScreenContext {
+  optionId?: string | null;
+  ingredientComparison?: ChatIngredientComparison;
   screenId?: string | null;
   productId?: string | null;
   shadeId?: string | null;
@@ -484,6 +929,17 @@ export interface ChatScreenContext {
 }
 
 export type IngredientVerdict = 'MATCH' | 'NOT_MATCH' | 'UNKNOWN' | 'ERROR';
+export interface IngredientIdentity {
+  mfdsIngredientId: number;
+  nameKo: string;
+  sourceHash: string;
+  matchMethod: 'standard_name' | 'english_name' | 'official_synonym' | 'exact_name' |
+    'amount_suffix_exact' | 'amount_suffix_synonym' | 'manual';
+  ruleVersion?: string | null;
+  reviewedBy?: string | null;
+  reviewedAt?: string | null;
+}
+
 export interface ChatIngredientCondition {
   productId: string;
   shadeId: string | null;
@@ -495,22 +951,26 @@ export interface ChatIngredientCondition {
   reason: string;
   evidenceId?: string | null;
   synthetic?: boolean;
+  queryIdentity?: IngredientIdentity | null;
 }
 
 export interface ChatIngredientResult {
   productId: string;
   shadeId: string | null;
+  shadeName?: string | null;
   optionId?: string | null;
   status: 'ok' | 'unknown' | 'error';
   verdict: IngredientVerdict;
-  mappingStatus: 'reproduced' | 'candidate' | 'ambiguous' | 'unmapped' | 'mismatch';
+  mappingStatus: 'reproduced' | 'directly_reviewed' | 'candidate' | 'ambiguous' | 'unmapped' | 'mismatch';
   ingredientCoverage: 'full' | 'partial' | 'unknown';
   reviewStatus: 'verified' | 'unreviewed' | 'rejected';
   normalizationStatus: 'verified' | 'unverified';
-  ingredients: { name: string; sequence: number | null }[];
+  ingredients: { name: string; sequence: number | null; identity?: IngredientIdentity | null }[];
   source?: string | null;
   collectedAt?: string | null;
   collectedAtRaw?: string | null;
+  reviewedAt?: string | null;
+  reviewRef?: string | null;
   sourceVersion?: string | null;
   sourceFingerprint?: string | null;
   generatorVersion?: string | null;
@@ -522,6 +982,11 @@ export interface ChatIngredientResult {
 }
 
 export interface BeautyChatFilters {
+  productType?: ChatBaseProductType | null;
+  optionSearch?: boolean;
+  unsupportedConditions?: string[];
+  priceBasis?: OptionPriceBasis | null;
+  texture?: 'matte' | null;
   category: ProductCategory | null;
   maxPriceKRW: number | null;
   fragranceFree: boolean;
@@ -532,12 +997,14 @@ export interface BeautyChatFilters {
 
 /** Ephemeral, client-carried context. The server revalidates all IDs and product facts. */
 export interface BeautyChatContext {
+  optionScope?: { productId: string; shadeId: string | null; optionId: string | null }[] | null;
   version: 1;
   issuedAt: number;
   filters: BeautyChatFilters;
   candidateIds: string[];
   scopeIds: string[];
   selectedProductId: string | null;
+  selectedOptionId?: string | null;
   shadeSelections?: Record<string, string>;
   session?: ChatSessionRef;
 }
@@ -571,13 +1038,41 @@ export interface ApiErrorBody {
   code?: string;
 }
 
+export interface RewardCoupon {
+  id: string;
+  expiresAt: string;
+  status: 'available' | 'reserved' | 'used' | 'expired';
+  reservedOrderId: string | null;
+}
+
+export interface RewardWallet {
+  stamps: number;
+  goal: number;
+  checkedToday: boolean;
+  refreshAt: string;
+  coupons: RewardCoupon[];
+}
+
 export interface CreateOrderResponse {
   orderId: string;
   amount: number;
   checkoutUrl: string;
+  localCheckoutPath?: string | null;
 }
 
 export interface OrderStatusResponse {
   orderId: string;
-  status: 'pending' | 'paid';
+  status: 'pending' | 'paid' | 'canceled';
+}
+
+export interface ProductOption {
+  productId: string;
+  optionId: string;
+  name: string;
+  priceKRW: number | null;
+  priceBasis: 'collected_snapshot';
+  observedAt: string | null;
+  sourceUrl: string | null;
+  image: { url: string; kind: 'option' | 'color_chip' | 'color_compare' } | null;
+  arShadeId: string | null;
 }

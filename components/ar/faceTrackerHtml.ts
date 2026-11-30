@@ -48,6 +48,9 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
   canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; transform-origin: 50% 50%; }
   #hud { position: absolute; left: 8px; top: 84px; padding: 6px 8px; border-radius: 6px; display: none;
          background: rgba(0,0,0,0.55); color: #fff; font: 11px/1.4 monospace; white-space: pre; pointer-events: none; }
+  #lightBtn, #envBtn { position: absolute; right: 8px; top: 52%; display: none; padding: 9px 13px; border-radius: 18px;
+              background: rgba(0,0,0,0.65); color: #fff; font: 13px sans-serif; z-index: 5; }
+  #envBtn { top: 60%; }
 </style>
 </head>
 <body>
@@ -55,6 +58,8 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
 <canvas id="canvas"></canvas>
 <canvas id="overlay" style="pointer-events: none"></canvas>
 <div id="hud"></div>
+<div id="lightBtn"></div>
+<div id="envBtn"></div>
 <script type="module">
   const VERSION = '${MEDIAPIPE_VERSION}';
   const MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
@@ -66,21 +71,52 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
 
   // ── Tuning: adjust these on real devices ─────────────────────────────
   const TUNING = {
+    // Screen-height targets keep the face near half the preview; separate exit limits prevent flicker.
+    pose: { small: 0.35, smallExit: 0.39, large: 0.75, largeExit: 0.70, edge: 0.20, edgeExit: 0.16, yaw: 0.36, yawExit: 0.27, pitch: 0.18, pitchExit: 0.13, debounceMs: 800 },
     // One Euro on each point's offset from the raw face centre (the centre itself is unfiltered).
     smoothMinCutoff: 1.5,       // lower = steadier when still (more lag in expression changes)
     smoothBeta: 25,             // higher = less lag when the face changes shape or turns
     smoothDCutoff: 2.0,         // speed estimate cutoff: 1.0 made the filter open late when motion began
+    // 11-11 phone (fps 16): makeup trailed a turning head. The anchors remove translation only, so a turn or tilt reached the
+    // filter as a change of every offset. On: the rigid head pose (rotation, scale, translation, fitted on stable points) is
+    // taken out before the filter and the current unfiltered pose put back, so only expression and noise are smoothed.
+    smoothPose: true,
     // 눈꺼풀·홍채: 깜빡임은 약 100ms에 닫히는데, 얼굴 전체 값이면 아이라인이 실제 눈꺼풀보다 1~2프레임 늦는다.
     // beta와 속도 컷오프를 높이면 깜빡이는 그 프레임 안에서 필터가 열린다.
     eyeSmooth: { minCutoff: 3.0, beta: 200, dCutoff: 6.0 },
+    blinkSmooth: 0.7,           // eyeBlink blendshape EMA weight of the new value (1 = no smoothing)
+    blinkOpen: 0.35,            // blink score at or below this: lashes fully open
+    blinkClosed: 0.8,           // blink score at or above this: lashes fully closed
+    lashYawLean: 0.35,          // turned head (2.5D): strands lean toward where the eye surface faces, share of the strand length
+    lashFadeSpan: 0.2,          // far eye of a turned head: lashes reach full strength this far above the cutoff (liner: 0.35), so the far eye keeps its lashes
+    lashSweep: 0.6,             // strands bend toward the outer corner along their length (a C seen from the front); 0 = straight sticks
+    lashFacingMin: 0.5,         // turned head: lowest eye facing used to undo the foreshortening of the lash height (1 / facing, at most 2x)
+    lashTurnFrom: 0.92,         // eye facing (normal z) below this counts as turned; frontal eyes get no lean
     maskSize: 1024,             // UV mask texture size
     lipFeatherPx: 3,            // UV-space blur radii (≈ screen px at a normal distance)
     lipEdgePx: 2,               // outer lip line: crisp like a real lipstick edge
     // Screen-space outline softness = lipEdgeBlurK × measured camera blur (px), within [0.5, lipEdgeSoftMax]. 11-02 (survey: edge
     // 75% "too crisp"): 0.5 → 1.2. Offline, the paint edge was 2.1 px against ~8 px for the photo's own lip edge (0.27×).
     // The cap keeps a blurry video (blur 4) from smearing: 2.5 px is what 10-22 measured as matching the camera there.
-    lipEdgeBlurK: 1.2,
-    lipEdgeSoftMax: 2.5,
+    // 11-13 (user: softer outer edge, closer fit). The paint edge measured 5.4 px against 7.4 px for the bare lip's own edge; 9-tap kernel
+    // (see 'soft' below) so a wider radius stays a smooth ramp. 1.5 x blur 2.16 = 3.2 px, capped at 3.0 (3.5 measured: skin-ring spill dE 5.3 vs 4.8 for 3.0, 3.0 before).
+    lipEdgeBlurK: 1.5,
+    lipEdgeSoftMax: 3.0,
+    // Outer edge that scales with the lip (11-13 phone capture, close selfie: the paint edge read as a drawn line). The radius above is
+    // a fixed ~3 px, 1% of the mouth width at close range, while a real lip edge blurs in proportion to the lip's size.
+    // lipEdgeFeatherK x mean lip thickness (video px) is the wanted radius, lipEdgeSoftMaxK x thickness the cap (never below lipEdgeSoftMax).
+    // lipEdgeInset [a, b, w]: the blurred outline is remapped smoothstep(a, b), so the paint thins out inside the lip line instead of
+    // spilling onto skin; w = weight of a second, half-radius ring in the kernel (smooth ramp at a large radius). 0 / [0,1,0] = as before.
+    // 11-15 (phone capture, close dark selfie: the lip area kept moving and read lumpy). 0.40 / 0.80 gave a 10-20 px radius at close range
+    // that jumped with the per-frame thickness; now smaller, the thickness is smoothed (lipThickSmooth) and the kernel has 16 taps.
+    lipEdgeFeatherK: 0.25,
+    lipEdgeSoftMaxK: 0.45,
+    lipEdgeInset: [0.08, 0.85, 0.4],
+    lipThickSmooth: 0.15,       // per-frame share of the new thickness in the edge radius (1 = unsmoothed)
+    // The camera-colour pull/push of the outline (lipEdgePull / lipEdgePushUp) used to switch vertices on and off at fixed confidence
+    // thresholds each frame. Now its confidence is a ramp, and each vertex moves toward its target slowly and by a capped step.
+    lipEdgePullSmooth: 0.15,    // per-frame share of the way to the new pull/push target (1 = jumps as before)
+    lipEdgeStepMax: 0.04,       // largest change of one vertex's pull/push per frame, in lip thickness
     innerFadeStrength: 0,       // 0 = same coverage to the inner line (no 농도 그라데이션)
     // A real lipstick reaches the mouth corners (10-25 reference photo); 0.12 / 0.35 left the corner
     // tip at 0.22 of the lip's color on 60 real faces, now 0.50 together with lipFill.
@@ -100,7 +136,9 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     // beak corners, and the 256 px UV redness band grew lumps). Drawn each frame from the landmarks.
     lipOutlinePx: 512,          // longest side of the outline crop texture
     lipOutlineSmooth: 0.5,      // Taubin smoothing of the landmark ring (corners and Cupid's bow fixed)
-    innerInset: [0.05, 0.2],    // open mouth: inner line moved into the mouth (share of lip thickness), slightly → wide open
+    // Open mouth: keep the hole at least this far into the mouth so the inner landmark (often on the teeth)
+    // is not the paint edge. Upper bound still matches the measured wet line.
+    innerInset: [0.12, 0.28],
     // Open mouth over the teeth (device 11-04: the inset above and the reflection rule painted the front teeth). Each off
     // = as before. Guard: along the inner line only, pixels that look like teeth or the dark mouth lose the paint.
     lipTeethGuard: true,
@@ -115,6 +153,37 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     // out (the 10-25 camera outline grew onto warm skin); at most this share of the lip thickness.
     lipEdgePull: true,
     lipEdgePullMax: 0.15,
+    // Upper lip only (11-10 phone capture, camera looking up at the face: the top of the upper lip was left unpainted, the camera
+    // edge sat up to ~0.5 lip thickness above the landmark line). Pushed out where the camera edge rays agree, never into a ray that
+    // found no edge (t at the search cap = warm skin all the way), smoothed along the lip and capped. 0 = off (as before).
+    lipEdgePushUp: 0.5,
+    lipEdgePushValid: 1.55,     // a ray at or beyond this found no edge (search cap 1.6): ignored
+    // 11-26 (user: the upper lip's Cupid's bow, sides and tips were left short of the applied lipstick). The worn-lipstick photo of
+    // the same face, aligned onto the AR frame, reached 8-10 px (≈ 0.3 of the upper-lip thickness) above the paint at the bow and
+    // 12-13 px past each mouth corner (mouth 190 px); the camera edge rays above stop at the redness midpoint, inside that line.
+    // lipUpperGrow: every upper outer point (corners excluded) moved out by this share of the lip thickness there, on top of the
+    // pull / push. lipCornerGrow: both mouth corners moved out along the mouth line by this share of the mouth width (their
+    // neighbours by half). Rendered (close selfie, paint region read from a vivid test colour): IoU with the worn lipstick
+    // 0.855 → 0.880, bow gap 7-10 px → 1-3 px, corner gap 13-15 px → 3-4 px; the sloped sides now sit 4-8 px above it
+    // (0.3 / 0.4 overshot more: IoU 0.858 / 0.818). One face only; not yet seen on a phone. 0 / 0 = as before.
+    // 11-26 (user: 0.2 / 0.05 spills too far) halved to the midpoint of before and after; this midpoint was not re-measured.
+    // 11-26 (user: 0.1 still spills past the lip line, the bow included; below 0.15 / 0.1 everywhere): one value per upper
+    // point j = 1..9 (185, 40, 39, 37, 0, 267, 269, 270, 409). Bow and centre 0.05, beside the bow 0.03, sloped sides and
+    // next to the corners 0 (at 0.2 the sides were 4-8 px over the worn lipstick, at 0 already within -3..+4 px).
+    lipUpperGrow: [0, 0, 0.03, 0.05, 0.05, 0.05, 0.03, 0, 0],
+    lipUpperGrowStart: 0.1,     // every upper point when a face is first found; each settles to lipUpperGrow (below)
+    lipUpperGrowSettleS: 1.5,   // seconds to settle where the camera edge rays around that point are confident (4x elsewhere)
+    lipCornerGrow: 0.025,
+    // On-lip colour (onLipAlbedo below): k = how much of the product's hue, kL = how much of its lightness against the bare
+    // lip, dark = film darkening. null = the hex as before.
+    // alpha = share of the product colour over the bare lip (translucent coat), dark = film darkening (1 = none).
+    // 11-26 headless, cheek-relative Lab gap to the worn photos (matte / velvet / glossy): hex as before 26.5 / 17.9 / 19.9,
+    // alpha 0.35 12.5 / 10.2 / 11.5, 0.5 16.2 / 11.8 / 13.6, 0.65 19.6 / 13.6 / 15.4. 0.4: the product colour still reads.
+    // Still lighter than every worn photo (L* +3..+15), so the film darkens too. With two more worn products of the same face
+    // (10 에이쁘 블러 틴 팟 피칸버터 #8E463F, 12 힌스 로 글로우 젤 틴트 시나몬 #A66050; the team's photos, 11-26), gap
+    // matte / velvet / glossy / 10 / 12: alpha 0.4 dark 1 14.2 / 10.6 / 12.4 / - / -, alpha 0.4 dark 0.72 7.7 / 8.7 / 10.1 /
+    // 5.5 / 7.3 (0.35/0.8, 0.35/0.7 and 0.45/0.65 all within 0.1 of it on average; 0.72 spreads the L* error most evenly).
+    onLip: { alpha: 0.4, dark: 0.72 },
     // Lip form (10-25 "직접 바른 느낌", user request): each lip is a rounded body built from this
     // person's outline (upper and lower lip apart, split at the inner line). Its normal shades the
     // paint (Lambert under the estimated light) and places each finish's GGX highlight, so a gloss
@@ -126,7 +195,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     formTilt: 1.0,              // max tilt of the form normal at the lip line (≈ 45°)
     lipVolume: 0.3,             // share of the form's Lambert falloff applied to the paint (was 0.6; 11-02: the camera already carries the lip's own shading, the added form shade read as a dark band along the lower lip)
     seamPx: 0.12,               // closed mouth: seam split width as a share of the lip thickness
-    glossMax: [0.04, 0.45],     // form highlight peak: matte → glossy (by (1 - roughness)³; satin ≈ 0.2). Was 0.85: survey 11-02, glossy lips read as plastic (white streak on the lower lip)
+    glossMax: [0.04, 0.65],     // form highlight peak: matte → glossy (by (1 - roughness)³; satin ≈ 0.2). Was 0.85: survey 11-02, glossy lips read as plastic (white streak on the lower lip); 0.45 -> 0.65 on 11-26 (user: glossy needs more shine and reflection)
     glossGain: 3.0,             // highlight peak = glossMax × skin luminance × this (light sources ≫ skin)
     frontGloss: 0.6,            // share of the peak from the always-present frontal source (screen, room)
     // Flat selfie: the camera has no specular, so keepHl adds nothing and gloss looked like matte
@@ -161,7 +230,15 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     // creases. 5 still faces, 2 vs 0: correlation of the shine with the bare lip's lines inside the shine gloss −0.05 → 0.41,
     // satin 0.03 → 0.62; lip-core mean colour ΔE2000 ≤ 0.15. 0 = off.
     glossCavity: 2,
-    wideDetail: 0,               // share of the detail normal in the broad glow and sheen (satin's look); 0 = smooth form only (needs lipDetail)
+    // 11-10 environment reflection for smooth finishes (user reference photo: thin horizontal light-bar streaks broken by the
+    // lip's lines). glossEnv 0 = the previous round blob; soft = bar edge softness; lines = vertical lip lines across the mouth;
+    // lineCut = how much of the reflection a crease removes. Off by default (11-10 user decision after comparing on the phone: lightMatch ON + gloss env OFF); the HUD button 'gloss env' turns it on
+    // (0 and GLOSS_ENV_ON) to compare with the old round blob on the phone.
+    // Lip oil / balm layer (11-10, user: reflection and texture natural and soft): soft knee on the added shine, how much of the sharp
+    // hot spot stays, how much the broad glow grows, and a lighter crease cut than a regular gloss (2).
+    careKnee: 0.3, careSharpOil: 0.6, careSharpBalm: 0.45, careWideOil: 1.4, careWideBalm: 1.8, careCavity: 1,
+    glossEnv: 0, glossEnvSoft: 0.15, lipLineCount: 30, lipLineCut: 1,
+    wideDetail: 0,              // share of the detail normal in the broad glow and sheen (satin's look); 0 = smooth form only (needs lipDetail)
     // Unresolved vertical lip lines spread the reflection across the mouth: the GGX lobes get a larger roughness along the mouth
     // axis than across it (area kept: αx = α(1 + k), αy = α / (1 + k)). 0 = isotropic. Off: 0.6 on top of wideDetail 0.5 lowered
     // the shine-follows-lines correlation (gloss 0.08 → 0.06, satin 0.19 → 0.13) and moved a matte's mean colour most (ΔE 0.56).
@@ -177,6 +254,23 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     ratioMax: 4.0,              // cap on layered/bare reflectance per channel (bright paint on dark lips)
     lumGainMax: 1.15,           // estimated chip hex may not make the lip brighter than bare × this
     creaseCover: 0.15,          // matte pigment collects in creases (+), gloss thins on ridges (−)
+    // Lip contrast match (11-13, plan C of Desktop/lip_ABC, user-approved). Paint lifts the lip, and the same light/dark ratio
+    // then reads deeper in L*: the seam where the lips meet went from L* 11.0 deep (bare) to 15–16 under every finish and read
+    // as a drawn line. Pixels darker than their reference are lifted only by the part deeper than on the bare lip, so the gap
+    // keeps the bare lip's own depth and is never filled. Seam reference = lips on both sides, lipSeamRefK × mean lip thickness
+    // across the mouth; elsewhere the 3 px mean (MATERIALS shadeMatch). 0 = off.
+    lipSeamMatch: 1.0,
+    lipSeamRefK: 0.25,
+    // Matte specular mask (11-13, user): [reflection strength, extra on ridges, local-contrast scale]. The mask is built from the camera's own
+    // lip luminance as a LOCAL contrast (this pixel vs its 3 px surround), so a wrinkle (darker than its surround) gets no reflection and a ridge
+    // keeps / gains a soft powder reflection; a lip that is dark as a whole (upper-lip shade) is not suppressed. Only roughness > 0.8 (matte).
+    // final = base + specular x mask. 0 = off.
+    // 11-23 finish plan D (user): ridge extra 0.6 -> 0.2. With the form highlight it lit every ridge 1.6x and read as frost on a
+    // matte (phone capture); only roughness > 0.8 uses it, i.e. matte alone.
+    matteSpecMask: [0.05, 0.2, 0.10],
+    // Product-colour Overlay layer (plan C, adaptive: Soft Light on dark pixels), share = MATERIALS overlay × cov. On by the
+    // user's decision (11-13): plan C had it on; it raises chroma (velvet 50.6 -> 58.4 headless), accepted (AR_SPEC ΔC is a note).
+    lipOverlay: true,
     mouthClosedGap: 0.06,       // inner-lip gap / mouth width below which the mouth hole is painted
     // Teeth (11-03): on a slightly open mouth the landmark inner line can lie on the teeth (a still face: upper and lower inner
     // points 0–4 px apart, page gap 0.050 of the width, while ~9 px of teeth show), so the outline painted them red. Within
@@ -204,31 +298,109 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     hlSparkle: 1,
     opaqueShadeGamma: 0.85,     // large-scale brightness swing kept under fully opaque paint (1 = all, 0 = flat sticker). Was 0.6; 0.85 keeps more of the camera's shading and keeps colour ΔE within 4 after the gloss cut
     lowReach: 0.35,             // radius of the large-scale lip brightness, share of the lip thickness
-    lipSpecMax: 0.18,           // cap on the added clear-coat highlight (tinted, lower-centre only)
+    lipSpecMax: 0.26,           // cap on the added clear-coat highlight (tinted, lower-centre only); 0.18 -> 0.26 on 11-26 with glossMax
     lipSheen: 0.35,             // broad clear-coat sheen × (1 - roughness)²; coarse mesh normals miss the narrow peak
     hlKeep: [0.15, 1.0],        // camera highlight kept under the paint: matte → glossy (by 1 - roughness); never amplified
     blushFeatherPx: 28,
     // Highlighter and contour (10-25, user request): product color on fixed UV regions only, like
     // blush. Intensity 0 leaves the image untouched; no shape change (AR_SPEC 1-2, 1-3).
     hlFeatherPx: 18,
-    contourFeatherPx: 28,
-    faceEdgeFadePx: 36,         // contour / highlighter fade-out width inside the face outline (UV px)
+    contourFeatherPx: 22,
+    faceEdgeFadePx: 28,         // contour / highlighter fade-out width inside the face outline (UV px)
     hlCoverage: 0.5,
-    contourCoverage: 0.55,
+    // 11-11 (user reference charts): the highlighter follows the face type: the regions it turns on and their shape and
+    // direction (round: vertical forehead / chin; oblong: horizontal; square / heart: round forehead and the under-eye
+    // triangle), drawn into mask 2 R. Off: the old fixed mask (and mask 3 for named areas).
+    hlFaceLayout: true,
+    // 11-11 (user: "the forehead highlighter is a white circle"). Cause (code): the highlight (1) mixed 35% toward the product
+    // colour (a pale patch with the shape of the mask), (2) ADDED near-white light (product + 30% white, scaled by a broad GGX
+    // lobe) inside that same mask, (3) added a 1-px white spark per ~1.5% of UV cells (480 cells/unit = about one video pixel
+    // at phone size: single white dots), and nothing looked at how bright the skin already was.
+    // hlNatural on: the camera pixel is lifted in proportion to itself (its own colour and texture stay, never a white add), with
+    // headroom (bright skin / a bright room gets less, nothing clips), a faint product tint, a soft lobe sheen in the pixel's own
+    // colour, round soft glints instead of 1-px dots, and the forehead stays off hair and bangs (skin mask). Off = the old look.
+    hlNatural: true,
+    hlLift: 0.45,               // brightening of a pixel at full mask (x the mask, which peaks around 0.15 at the default strength)
+    hlHeadroom: [0.72, 0.93],   // the pixel's display brightness (0..1): full lift below the first, none at the second (nothing blows out)
+    hlRelief: [1.1, 1.8],       // pixel brightness / the face's mean: above the first the lift fades (up to 60% less at the second: a bright room)
+    hlTint: 0.10,               // share of the product colour's hue mixed in (0 = the lift keeps the skin colour exactly)
+    hlGloss: 0.45,              // soft lobe sheen, in the pixel's own colour (x lobe x mask)
+    hlGlintScale: 170,          // glint cells per UV unit (about 2.5 video px at phone size; was 480 = 1 px dots)
+    hlGlintDensity: 0.965,      // share of cells without a glint
+    hlGlint: 0.35,              // glint strength (x pixel colour, never white)
+    // 11-11 (user: "too faint to see; keep the light end of the slider as it is now, make the dark end as strong as the older look"):
+    // natural mode maps the slider to this range of the old linear strength (0.5 = the faint look of the first natural build, 1.1 = about
+    // the old composite's default strength, whose peak was ~1.6x the faint one). Slider 0 stays off (untouched pixels, AR_SPEC 1-2);
+    // it ramps in over the first 5% so the first step does not jump.
+    hlSlider: [0.5, 1.1],
+    hlForeheadSkin: [0.45, 0.8], // forehead only: face-skin probability below the first = no highlight (bangs, hair), full above
+    contourCoverage: 0.8,
+    // Face-fit placement (11-04, plan step 1). Off: highlighter and shading keep today's fixed UV shape, pixel for pixel.
+    // On: the style template named by geometry.hlStyle / contourStyle is drawn, with length and width nudged by this
+    // person's measured face ratios. Position only; no shape change of the face (AR_SPEC 1-3).
+    faceFit: true,              // identical to off until a style is picked (no hlStyle / contourStyle = default layers)
+    // 11-06 (user: "personalized within 3 s or keep the default"): the shading is drawn from the first tracked frame; this analysis only
+    // refines it. With the shading on, the skin segmenter runs every ~120 ms and the page drops to ~8-15 fps, so the old 24 frontal frames
+    // took 2-5 s or more. The landmarks themselves are averaged (centred and scaled by the face width) and the features are computed
+    // once: averaging per-frame features keeps the noise bias of the angles (offline jitter test, 1 px: 8 averaged landmark frames keep
+    // the noise-free top class 72% vs 63% for 8 and 62% for 24 averaged features).
+    faceFitFrames: 10,          // frontal frames averaged before the measurement is frozen
+    faceFitYaw: [0.85, 1.18],   // nose-to-left-cheek over nose-to-right-cheek distance accepted as frontal
+    faceFitRollDeg: 10,         // head roll accepted as frontal (same gate as the offline fit)
+    faceFitDeadlineMs: 2000,    // from the first measured frame: after this, finish with what there is (at least faceFitMinFrames)
+    faceFitMinFrames: 4,
+    faceFitYawLoose: [0.75, 1.33], // after the deadline with too few frontal frames: wider pose gate (outside the fitted data range)
+    faceFitRollLooseDeg: 15,
+    faceFitGiveUpMs: 3000,      // no result by then: status 'fallback' (the default shading stays), the analysis keeps retrying quietly
+    // Default -> personalized shading: built in slices (jobBudgetMs per frame) and mixed over contourFadeMs on the GPU (stepped repaints
+    // on a device with fewer than 9 texture units).
+    // 11-06 (device: nothing showed): the shading is the default one (jawline + nose) unless these are switched on. Both stay off until
+    // they have been measured on a phone (CPU 4x throttled in the headless check is a floor, not a phone).
+    shadePersonalize: false,    // face-shape analysis, status messages and the default -> personalized transition
+    cheekHollow: false,         // the soft hollow under the cheekbone (never seen on a device yet)
+    jobBudgetMs: 4,
+    contourFadeMs: 450,
+    // Face shape (11-06): standardise + softmax of 8 landmark features, fitted offline on 3816 frontal photos of a Roboflow face-shape set
+    // (research/face_shape/RESULTS.md: test accuracy 0.61, top-2 0.86; labels are subjective). Numbers only, the same as
+    // research/face_shape/model.json (a test compares them). The result is shown as a name, never as a probability.
+    faceShapeModel: {"classes":["round","square","oblong","heart","oval"],"features":["faceLong","cheekWide","foreheadW","jawEarW","chinW","jawAngle","jawCurve","chinAngle"],"mean":[1.20543,1.24502,0.84773,0.95218,0.22551,164.68174,0.25651,160.11759],"std":[0.06576,0.03559,0.03253,0.01554,0.00868,2.01147,0.0168,1.15891],"W":[[-2.1166,1.4686,0.19,1.1422,0.337,-0.8474,-0.2016,-0.3215],[-1.2095,-0.7381,0.6794,0.4241,-0.4102,-0.8209,-0.5715,0.4463],[3.048,-0.7666,-1.0887,-1.1375,0.2199,0.6361,0.1643,0.2482],[0.1487,-0.2028,0.4767,-0.1455,-0.1601,0.8346,0.4826,-0.1809],[0.1294,0.2389,-0.2574,-0.2833,0.0134,0.1976,0.1262,-0.192]],"b":[0.1137,-0.8464,-0.8428,0.6111,0.9644]},
+    // Volume (11-04, plan step 2). Off: flat masks, pixel-identical. On: the shading deepens where the surface turns
+    // away and the highlighter strengthens where it faces the camera / light. Light direction counts only as far as
+    // the estimate is trusted (uLightConf); it over-reads side light, so it is blended in, never relied on.
+    hlContourVolume: false,
+    volumeGain: [0.6, 0.5],     // contour deepening, highlighter strengthening (share of the product's own strength)
+    volumeLight: 0.7,           // how much of the facing term may come from the light direction at full confidence
+    faceFitRefs: { cheekWide: 1.2, faceLong: 1.35 }, // heuristic neutral ratios (not validated on a dataset)
     // Two-tone shadow (10-26 gal look): the second color fades in at the outer corner and along the
     // lower lash line; each eye's masks come from its own lid landmarks.
     shadow2Coverage: 0.8,
     shadow2Feather: 14,
-    powderTint: 0.6,            // blush / contour: share that tints the skin (translucent) instead of covering it
+    // 11-17 layered product shadow (not video looks): one product is built up like a brush does it. A sheer wash over
+    // the lid (lighter at the inner corner), the same pigment packed again at the outer V and the crease, and a light
+    // shade can lift the lid (powder) instead of only darkening it (multiply). The hex is never changed (1-1).
+    shadowDepthSelf: 0.55,     // (v9: 0.45 -> 0.55) packed second pass of the same colour at the outer V / crease (x intensity)
+    shadowInnerSheer: 0.55,     // wash strength at the inner corner relative to the outer half
+    shadowLift: 0.75,           // max share of the lifting powder for shades lighter than the lid
+    // 11-17 v6: eye-only makeup draws the face mesh through a scissor around the eyes and brows (padding as a share of
+    // the eye-and-brow box width / height), so the shader does not run over the whole face.
+    eyeScissor: true,
+    eyeScissorPad: [0.12, 0.45],
+    powderTint: 0.4,            // blush / contour: share that tints the skin (translucent) instead of covering it
     faceSheen: 0.5,             // finish sheen on blush / shadow / highlighter: peak × skin luminance, by smoothness
     // Eyeliner and mascara: drawn in screen space each frame from the lid landmarks (thin lines
     // must follow the lid exactly; a UV line warps per mesh triangle).
-    eyeCanvasPx: 512,
+    eyeCanvasPx: 768,
+    eyeCanvasScale: 2,          // eye canvas texels per video pixel (11-06: 1 px lash strands were stretched and soft on the phone screen)
     // Lid fit: the liner is placed on the lash line the camera shows, per eye and per frame, as offsets from the
     // MediaPipe lid points in eye widths. No per-person table: every number is a share of that eye's width.
     lidFit: {
-      d0: 0.02,                 // upper line: offset used where the camera shows no edge (the lid points sit on the lid margin)
-      lo: -0.01, hi: 0.05,      // upper offset range
+      // 11-07 /ar-debug (liner and lashes floated above the eye, phone captures): the MediaPipe upper lid points sit on
+      // the eye's top edge (phone HUD and the user's frontal capture: cyan points on the edge), but the fit lifted the line
+      // above them: prior +0.02 when no edge is read, and up to +0.05 when the strongest "dark below, bright above" edge
+      // was a lid fold or the shadow's edge (user capture: d +0.03, skin gap between the line and the eye). The line now
+      // stays on the points unless the camera shows the lash line, and may rise only a little.
+      d0: 0,                    // upper line: offset used where the camera shows no edge (the lid points are on the edge)
+      lo: -0.04, hi: 0.015,     // upper offset range (was -0.01 .. 0.05)
       lowD0: 0.005, lowLo: -0.01, lowHi: 0.03, lowTrust: 0.6, // lower line: same idea, downward, trusted less
       span: 0.06,               // profile read this far each side of a lid point
       samples: 17, tangent: 0.03, // profile samples and the tangent spread averaged per sample
@@ -239,15 +411,48 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
       faceZ: 0.35,              // eye normal z below which the read is off (turned head)
       minCutoff: 1.0, beta: 5, dCutoff: 1.0, // One Euro on the offsets (eye-width units)
       staleS: 0.5,              // no read for this long: restart from the first new value
+      holdS: 4,                 // read switched off (head turned, small eye): keep the last measured line this long instead of the prior
       cropPx: 128,              // crop width read per eye
     },
     linerLowerThickness: 0.03,  // lower liner band, share of the eye width (geometry.linerLowerThickness)
     liner: { length: 0.18, angle: 15, thickness: 0.09 }, // defaults: wing length / eye width, degrees, outer thickness / eye width
     linerInnerThin: 0.3,        // inner-corner thickness as a share of the outer thickness
-    lashCount: 32,              // mascara strands per upper lid
-    lashLength: 0.1,            // longest strand, share of the eye width (front view foreshortens lashes)
-    lashWidth: 0.012,           // strand width, share of the eye width
-    lowerLash: 0.4,             // lower lashes: length share of the upper
+    // Mascara lashes (11-07 /ar-debug, user: "a black comb, not a mascara lash"; target = sparse wispy natural mascara
+    // lash). Fewer, thinner strands that taper to nothing and fade toward the tip, a soft C curl, a faint lash line.
+    lashCount: 14,              // mascara strands per upper lid (was 32: the comb)
+    lashLength: 0.145,          // longest strand, share of the eye width (front view foreshortens lashes)
+    lashWidth: 0.009,           // strand ROOT width, share of the eye width; tapers to 0 at the tip (was 0.018 with round caps)
+    // 11-11 /ar-debug (user: "the six looks' lashes all look the same"): at phone distance (eye ~70 px) the share above gave a
+    // 0.6-0.8 px root that faded to the tip, so no look's lashes showed and only the liners differed (headless at that size:
+    // a mascara-only look darkened 4 pixels by 30/255). Root width never goes under this many video pixels; a close-up
+    // (eye 138 px: 1.2-2.5 px roots) is unchanged.
+    lashMinPx: 1.3,
+    lashTipFade: 0.45,          // strand darkness lost from root to tip (root darker, tip lighter)
+    lashClump: 0.06,            // tip pull toward the 3-strand group (was 0.18: strands read as one black patch)
+    lashLineWidth: 0.016,       // lash line at the roots, share of the eye width (was 0.035 at full strength: a thick band)
+    lashLineAlpha: 0.6,
+    lowerLash: 0.3,             // lower lashes: length share of the upper
+    lowerLashAlpha: 0.35,       // (unused since v2: see lower)
+    lower: { length: 0.3, width: 0.75, alpha: 0.7, inset: 0.004, rootStage: 0.08 }, // length: the looks' lowerLen (1-3) multiplies it
+    lashTotal: 28,              // upper strands per eye a density-1 look aims for (clusters fill up to it) // 11-16 v2 lower lashes, own settings: length share of the upper, root width multiple, opacity, root inset (eye widths)
+    lashRootStage: 0.22,        // share of a strand drawn as the short dark root stage before the curl
+    lashZoneCurl: [-12, 14, 36],  // extra outward tip curl in degrees: inner, middle, outer zone
+    lashCore: 0.92,             // coverage of a strand's core (the look coverage applies to its faint parts only)       // lower lashes stay barely there (was 0.5)
+    // Attached lashes: eye-width share per mm. 11-06: 0.0125 made a 10 mm bunch as long as the mascara-lengthened natural
+    // strands (0.125 vs 0.119 eye widths, Karina look), so the bunches vanished among them. 0.018 puts them ~1.5x past.
+    falseLashMm: 0.018,
+    falseLashWidth: 1.2,        // bunch root width, multiple of lashWidth (11-07: 1.7 read as thick spikes)
+    // 11-16 (user: lashes and liner should sit on the eye, keep the volume, soften the edges). Every value is a share of
+    // the eye width unless noted; 0 switches the item off.
+    lashRootInset: 0.006,       // strand roots start this far inside the fitted lash line (no skin strip between lash and eye)
+    lashBackLayer: 0.6,         // back-row strands between the main ones: 0.75x width, 0.85x length, this share of the darkness (x1.5 shader gain: paler than the main strands)
+    lashRootHold: 0.3,         // share of the strand length that keeps full darkness from the root before it fades
+    lashRootBand: 0.35,         // darkness of the soft shadow band under the lash roots (the lashes grow from a dense line)
+    linerRootInset: 0.015,      // liner lower edge sits this far inside the fitted line (closes the gap to the lash roots)
+    linerShade: 0.4,            // share of the camera shading the liner ink follows (0 = flat ink)
+    lashGloss: 0.18,            // lash glint: share of the room light added along the curl of each strand (R of the brow canvas)
+    lowerLineAlpha: 0.2,        // soft shade line along the fitted lower lid line under the lower lashes
+    linerEdgeSoft: [1.0, 0.5],  // liner edge softness in eye-canvas texels: [lash side, lid side]; core stays opaque
     shadowFeatherPx: 10,
     blushSize: [0.17, 0.11],    // ellipse radii relative to the UV face width
     appleScale: 0.8,            // the face-point blush (placement / size / softness set) is this much smaller than the baked default
@@ -261,12 +466,31 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     foundOpaque: [0.15, 0.9],     // opaque pigment share, sheer → full coverage
     foundHair: [0.3, 0.55],       // brightness / mean skin brightness: below 0.3 no foundation (hair, brows), full above 0.55 — fallback if the segmenter is off
     foundSegEveryMs: 120,         // face-skin mask while foundation is on (~8/s, so a forehead uncovered by lifted bangs fills in quickly)
+    // 11-08 phone HUD: one segmentation call stood the frame still for 108 ms and ran 2-3 times a second (22-32% of the time),
+    // so fps fell from 16 to 11-12 once the mask was ready. A face that has not moved and a scene that has not changed give
+    // the same mask: those frames wait foundSegStillMs. A moving face or a changing scene (a hand coming in) keeps the pace.
+    foundSegStillMs: 1500,
+    browSegEveryMs: 400,          // 11-17: mask refresh when only the brow (fringe guard) needs it
+    eyeSegEveryMs: 400,           // 11-17 v6: occlusion mask refresh with eye zones only (was 120 ms at >= 20 fps)
+    lightStillMs: 1500,           // scene / light estimate re-read gap while the face and the scene are still (else lightEveryMs)
+    sceneStillDiff: 2.5,          // mean |luma change| (0..255) between two scene samples below which the scene counts as still
+    faceStillSpeed: 0.05,         // face centre speed (share of the frame per second) below which the face counts as still
     foundSegEveryLowFpsMs: 400,   // under segmentMinFps the mask still refreshes this often (it used to stop, freezing the hairline)
     foundSegMix: 0.15,            // keep this share of the previous mask when hair appears (bangs falling back: drop the paint fast)
     foundSegMixRise: 0.12,        // keep little of the previous mask when skin is newly visible
+    // 11-11 phone (fps 16, so a new mask every 400 ms while moving): the skin mask is a screen texture, so on a turning head the
+    // foundation's forehead / temple edge, the jaw shading and the hand / hair cut-outs trailed the face. On: each face vertex
+    // also carries where it was on screen when the mask was made, and the mask is read there, so the mask moves with the face.
+    foundSegWarp: true,
     foundEdgeFadePx: 90,          // foundation-only outline fade (UV px, box blur ~ this wide); the contour fade stays at faceEdgeFadePx
     foundEdgeLo: 0.5,             // blurred outline value that still gets 0 foundation (0.5 = the mesh outline itself: the product is 0 exactly where the mesh ends)
     foundCapLen: 2.2,             // forehead cap above the mesh (which stops mid-forehead): height × (brow centre 9 → mesh top 10); 1.2 ended below the hairline on a high forehead (horizontal seam)
+    // Jawline shading (11-05 /ar-debug): one UV ribbon (JAW_RIBBON). The skin mask cuts hair / neck / background, but it is a few
+    // frames old: on a jaw side that the fresh mask saw fully uncovered, the paint keeps this floor so a lagging mask edge does
+    // not punch skin-coloured gaps into the band. 0 = mask only.
+    jawLowerFloor: 0.9,
+    jawSkirt: 0.06,               // skirt past the mesh jaw outline, share of the face width (234–454); the skin mask cuts it. 0 = off
+    contourDebug: false,          // dev only: paint the final shading alpha magenta (mesh ribbon after all gates)
     foundCapFade: 0.6,            // cap share that is full; it fades to 0 above this (fallback when the skin mask is off: brightness gate only)
     foundCapFadeMasked: 0.9,      // same, while the skin mask is on: the mask cuts hair / background, so only the last tenth of the cap fades
     foundEdgeHi: 0.98,            // ... and the value that gets full foundation (smoothstep between: no visible rim)
@@ -290,7 +514,9 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     lightDisplaySec: 0.6,         // light color / exposure / skin brightness glide to each new estimate (no 0.5 s steps)
     // Light direction / strength / confidence glide every frame too (off: the shader gets the 0.5 s estimate as it is).
     // A new fit more than lightDirSnapDeg away from the estimate replaces it at once instead of the 0.35 EMA.
-    lightDirGlide: false,
+    // 11-19 on: off, the direction-driven terms (pearl flash, lip gloss, highlighter sheen) stepped every 0.5 s sample
+    // (11-03 glide_sim: largest change per frame 10.4 deg off -> 2.3 deg on; a 15 deg step settles 2.50 -> 2.93 s).
+    lightDirGlide: true,
     lightDirSec: 0.4,
     lightDirSnapDeg: 25,
     // Huber IRLS for the normal→brightness fit instead of dropping the worst 20% once (off: the old fit).
@@ -344,6 +570,13 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     lightEveryMs: 500,
     segmentEveryMs: 2000,       // background segmentation (light color) is heavier: run less often
     segmentMinFps: 20,          // and skip it while the frame rate is low
+    // Video-look skin finish (skinEven / skinWide / clean, 8 camera taps each) is quality-first (user, 11-17): it stays on
+    // in full and only backs off when the page is close to unusable (AR_SPEC look-mode budget: below 10 fps drop extras).
+    // fps === 0 (first second) keeps full quality.
+    lookSkinMinFps: 10,
+    lookSkinHardFps: 7,
+    lookSkinSoft: 0.5,          // skinEven / skinClean scale while lookSkinHardFps ≤ fps < lookSkinMinFps
+    eyeCanvasScaleLow: 1,       // eye canvas texels/video-px under lookSkinMinFps (full scale above)
     lightSmoothing: 0.35,
     // White balance unlocked (iPhone WebView refuses the lock): the camera keeps re-balancing, so the light color
     // estimate runs more often and follows faster, keeping the painted lip in step with the bare lip.
@@ -360,8 +593,17 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     // Gray-Edge mixed into the Gray World light color (off: Gray World only). Weight [normal background, one-color or
     // small background]; with it on, the one-color check runs on the mixed color. Not measured offline (no segmenter
     // there): check the HUD on a device before shipping it on.
-    lightColorEdge: false,
-    lightColorEdgeMix: [0.25, 0.75],
+    // 11-19 on at a fixed 0.75 (Gray-Edge: van de Weijer et al. 2007; the mix weight is ours). Test split (LaPa, painted
+    // walls): p90 estimate shift 37.8 deg (Gray World) -> 34.0 deg, warm / cool tracking p90 3.5 -> 2.2 deg; 1.0 was a
+    // little better in both splits (docs/AR_ENV_THRESHOLDS.md 4). The old switching mix [0.25, 0.75] flipped under a warm light.
+    // 11-19 step 6-1a (user): keep the last TRUSTED light colour (background big enough and not one colour, confidence > 0.5) at full
+    // strength while the estimate cannot be trusted (a painted wall, a close face), instead of fading the correction to none. Dropped
+    // at once when the skin colour jumps (the light changed: snap), and keepMs after the face was lost. Colour-wall test (LaPa 52,
+    // research/env_eval/step6_sim.py): shader colour error 0.16-0.17 -> 0 for red / blue walls (green / beige walls that pass the
+    // trust test stay 0.26-0.31). The estimate itself (light.color / colorConf, env conditions, light_hint) is unchanged.
+    lightTrustHold: true, lightTrustKeepMs: 10000,
+    lightColorEdge: true,
+    lightColorEdgeMix: [0.75, 0.75],
     clipLin: 0.92,              // linear value treated as blown out
     darkLum: 0.02,
     lightConfR2: [0.1, 0.4],    // R² of the normal→brightness fit mapped to confidence 0..1
@@ -373,6 +615,66 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     lightMatchSpread: 0.02,     // R² gap over which a runner-up candidate's weight in the blend falls by e
     lightChangeDelta: 6,        // CIE76 on mean skin Lab: above this, Gray World snaps (no smoothing)
     blownFaceFraction: 0.15,    // share of in-frame skin verts blown out → "light too strong"
+    // 11-19 environment state (envEvaluate): [enter, exit] thresholds per condition, a condition switches on after holding
+    // its enter test enterMs and off after holding its exit test exitMs. Baseline v1 (kept as is). What backs each value
+    // (outside research / VISHUE test split / inherited / assumption) and its measured rates: docs/AR_ENV_THRESHOLDS.md
+    // (fixed split, logs in research/data/env_eval_runs/2026-11-19). The first 11-19 numbers were in-sample and their logs
+    // were lost; they are not quoted here any more.
+    env: {
+      enterMs: 1500, exitMs: 1000, unevenEnterMs: 3000, readyEvals: 3,
+      // Low light: the whole frame is dark, or the skin noise is high once its shot-noise share of the skin brightness
+      // is taken out (grain x sqrt(skin), after the signal-dependent noise model of Foi et al. 2008), so a darker skin
+      // tone is not read as a dark room. Test split: normal-light false alarms dark / fair / light skin 0 / 0 / 0 %.
+      // v2 (11-19 decision 2-b): page grain read at 0.64 of offline (same-frame headless check, 0.60-0.68; decision A kept
+      // the page scale), so the offline candidate frame 0.03 / grainN 0.02 / grain 0.1 (select split: every skin tone's
+      // normal-light false alarms <= 2 %) becomes 0.03 / 0.0128 / 0.064 here. v1 (0.025 / 0.011 / 0.045) acted as offline
+      // ~0.017 / ~0.07 and false-alarmed on dark skin 6.7 % vs fair 0.8 % (select split). Test split for v2: false alarms
+      // dark / fair / light 0 / 0 / 0 %, LaPa 2.5 %; recall dark room 97.5 / 87.5 / 97.5 %, auto-exposed dark room
+      // 100 / 72.5 / 97.5 % (fair skin shows less noise in the same dim light). Exits keep v1's enter:exit proportions
+      // (an assumption). docs/AR_ENV_THRESHOLDS.md 4-2. The phone's own ratio: HUD 'env' line grain (3 decimals).
+      dark: { frameLum: [0.03, 0.04], grainN: [0.0128, 0.0093], grain: [0.064, 0.051] },
+      // Backlight: a fixed bg/face ratio misread normally lit dark skin before a bright wall as backlit far more often
+      // than lighter skin (auto exposure also differs by skin tone, Borek et al. 2024). So: relative to this session's own
+      // settled reference (face at most half as bright while bg/face doubled, bright background), plus an absolute rule
+      // only for an extremely dark face. Test split: 0 % false alarms for all three skin tones, recall 34-75 %.
+      backlight: { faceDrop: [0.5, 0.65], ratioRise: [2.0, 1.5], bgLum: 0.5, absFace: 0.04, absRatio: 8, refEvals: 4 },
+      // Left / right skin brightness: only a strong split, held 3 s, on a near-frontal face. Test split: this measure did
+      // not tell synthetic side light from normal photos (report 4); keep as an assumption until it is redesigned.
+      uneven: [2.5, 2.0], unevenMaxYaw: 20,
+      // Colour light from the unclamped Gray-Edge background estimate: test split warm recall LaPa 70 %, but ~0 % when the
+      // face fills the frame (background under bgMin). A red wall reads r/b > 2 too but its green share is low, so warm / cool need a neutral
+      // green share. Strong colours outside that (painted walls) go to 'estimating' through colorConf instead.
+      warm: [2.0, 1.8], cool: [0.7, 0.78], gmRange: [0.8, 1.2], bgMin: 0.15,
+      blown: [0.15, 0.08],
+      // Turn: the landmark yaw reads the Face Landmarker matrix yaw x1.09-1.10 (select / test split, r 0.997), pitch
+      // x1.08-1.11 with a -3.1 deg offset (added back below). 38 / 32 here ~ 35 / 30 deg; the 35 / 30 targets are assumed.
+      turnDeg: [38, 30], pitchDeg: [32, 26], pitchOffset: 3.1,
+      motion: { speed: [0.6, 0.3] },   // face centre speed, share of the frame per second
+      tooClose: [0.62, 0.55],   // outer eye-corner distance / frame width
+      tooFar: [26, 32],         // eye width in canvas px (the lid fit needs ~40 px; below ~26 lid paint thins out)
+      estimating: [0.5, 0.65],  // colorConf (the old light_hint 'low')
+      lightChanged: { exposure: 0.12, color: 0.05 },
+      // 11-19 plan step 3-a: after the page changes a camera setting (white-balance lock), the colour and exposure jump is
+      // the camera's, not the room's. For this long the colour / light-change conditions cannot switch on, the backlight
+      // reference is collected again and the light estimate snaps to the next sample. 1.5 s = the enter dwell (assumption).
+      camSettleMs: 1500,
+      // 3-c: from the change until 1 s after the hold, the light colour is re-read every 500 ms (not the locked 2 s), so
+      // neither a sample taken while the camera was still settling nor a real light change right after it sticks.
+      // research/env_eval/headless/sim_cam_settle.mjs (test split 200): colour error after the lock 1 s / 2 s / 2.5 s
+      // blip 0.080 / 0.091 / 0.101 (3-a 0.195 / 0.117 / 0.142), a real warm lamp 0.5 s later 0.077 (3-a 0.234).
+      camResampleMs: 500, camResampleTailMs: 1000,
+      // 5-d (11-19, user: R3): makeup exposure follows how much darker the skin got than this session's settled reference,
+      // not skin / 0.34 alone (that reads a dark skin tone as dim light and the 0.2 floor then left the makeup 2-4x brighter
+      // than the skin in a dark room). The reference is the skin brightness while the scene is clearly not dark (dark exit
+      // tests), not blown out and the light estimate is not moving (a reference taken too HIGH would darken the makeup in
+      // normal light; one taken too low only leaves today's behaviour, so backlight and the other flags do not block it);
+      // it follows a brighter room at once-ish (0.15 per 0.5 s) and a dimmer one slowly (0.02, about 25 s). It is kept for
+      // keepMs when the face is lost (a new person after a longer gap). Without a reference (start-up, a start in the
+      // dark) the old formula runs. floor = lowest share of the reference.
+      // research/env_eval/results/step5b_r3_render_2026-11-19.json: normal light unchanged (dE <= 0.2); very dark skin, light
+      // x0.2 / x0.1: makeup-to-skin brightness 1.96-2.57 / 2.58-3.95 -> 1.01-1.27 / 1.03-1.50.
+      expRef: { follow: [0.15, 0.02], nearFrac: 0.75, floor: 0.02, keepMs: 10000 },
+    },
   };
   // roughness/specular/flake: PBR_DEMO_SPEC 5 starting values, then detail/specular nudged
   // toward finish medians in research/data/reference/lip_texture/lip_texture.sqlite (Pexels/Unsplash
@@ -380,21 +682,220 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
   // a1: share of the lip covered by one swipe; translucent: 0 = paint over, 1 = tint like a filter;
   // detail: how much of the camera's wrinkle contrast stays under the paint (1 = all of it).
   // Lip shading itself is never a material value: it is the real camera shading (layering, 6-5-3).
+  // 11-13 plan C (Desktop/lip_ABC): shadeMatch = surface contrast match strength (TUNING.lipSeamMatch is the seam's), opacity =
+  // final share of the lip change over the camera (sheer 0.75: the see-through finish came out more saturated than matte),
+  // overlay = Overlay layer strength (only with TUNING.lipOverlay). detail lowered on velvet/cream/satin (plan C wrinkle smoothing).
   const MATERIALS = {
-    matte:   { roughness: 0.90, specular: 0.35, flake: 0, a1: 0.72, translucent: 0.0, detail: 1.15 },
-    velvet:  { roughness: 0.75, specular: 0.45, flake: 0, a1: 0.66, translucent: 0.0, detail: 1.10 },
-    cream:   { roughness: 0.55, specular: 0.60, flake: 0, a1: 0.58, translucent: 0.12, detail: 1.05 },
-    satin:   { roughness: 0.42, specular: 0.85, flake: 0, a1: 0.50, translucent: 0.12, detail: 1.15 },
-    sheer:   { roughness: 0.32, specular: 0.90, flake: 0, a1: 0.38, translucent: 0.8, detail: 1.05 },
-    glossy:  { roughness: 0.16, specular: 1.15, flake: 0, a1: 0.46, translucent: 0.28, detail: 0.95 },
-    shimmer: { roughness: 0.38, specular: 0.90, flake: 1, a1: 0.55, translucent: 0.12, detail: 1.10 },
+    // 11-23 finish plan D (user, phone captures: frost on a matte, a band along the upper lip on satin / glossy; 5 faces headless,
+    // research/makeup_gen/finish_candidates.py). glossScale scales the form highlight, rimTilt the upper lip's upward rim tilt for
+    // the shine only; both 1 when absent. matte: shine area 45 -> 6 % of the lip, mean lift +2.0 -> +0.9 L* (with matteSpecMask
+    // ridge 0.2). glossy (rimTilt only; cavity stays 1.2 by the user's 11-15 order, a thick clear gloss shows the lines least):
+    // band 26 -> 14 %, peak 12.9 -> 10.0 L*, shine follows the lines 0.19 -> 0.28. satin: band 22 -> 12 %, peak 9.3 -> 8.3 L*.
+    // 11-26 (user: match the worn photos; TUNING.onLip). matte glossScale 0.3 -> 0.1 and velvet 0.1 / overlay 0.35 -> 0: the worn
+    // matte / velvet lower lip had no shine at all (bright share 0 %), the AR 3-5 %; velvet's Overlay pushed b* +4 over the photo.
+    // onLipSat: extra chroma of the on-lip colour (a wet film reads more saturated).
+    // 11-26 later (user: the three finishes looked alike; the matte must show the lip lines more than the velvet, the glossy more
+    // shine and reflection). Texture apart: matte detail 1.15 -> 1.6 and no form shine, velvet detail 0.75 -> 0.3 (smoothed; cavity
+    // kept by the 11-15 order), glossy glossScale 0.3 -> 1.6 with TUNING glossMax 0.45 -> 0.65 and lipSpecMax 0.18 -> 0.26.
+    // Optional per finish on-lip values: onLipAlpha / onLipDark (over TUNING.onLip), onLipSat.
+    matte:   { roughness: 0.90, specular: 0.35, flake: 0, a1: 0.72, translucent: 0.0, detail: 1.6, shadeMatch: 0.5, opacity: 0.97, overlay: 0, cavity: 2, glossScale: 0 },   // overlay off (user, 11-13)
+    velvet:  { roughness: 0.75, specular: 0.45, flake: 0, a1: 0.66, translucent: 0.0, detail: 0.3, shadeMatch: 0.6, opacity: 0.97, overlay: 0, cavity: 2.5, glossScale: 0.1 },
+    cream:   { roughness: 0.55, specular: 0.60, flake: 0, a1: 0.58, translucent: 0.12, detail: 0.90, shadeMatch: 0.5, opacity: 0.97, overlay: 0.30, cavity: 2 },
+    satin:   { roughness: 0.42, specular: 0.85, flake: 0, a1: 0.50, translucent: 0.12, detail: 1.05, shadeMatch: 0.5, opacity: 0.96, overlay: 0.20, cavity: 2.3, rimTilt: 0.3 },
+    sheer:   { roughness: 0.32, specular: 0.90, flake: 0, a1: 0.38, translucent: 0.8, detail: 1.05, shadeMatch: 0.3, opacity: 0.75, overlay: 0.15, cavity: 2.2 },
+    // 11-23 GC (user): translucent 0.28 -> 0, overlay 0.20 -> 0.10. Target: FPMT (Pattern Recognition 2026) run on the AR's bare
+    // frame with the worn photo as reference (research/makeup_gen/COMPARE_LOCAL.md, fpmt_gap.py): the bare lip's yellow no longer
+    // shows through the film (03 Bare Grape #A26263 0.35: lip dE00 to the target 3.56 -> 2.28, b* 15.7 -> 13.3), a red glossy
+    // stops glowing (#B0283A 0.65 vs its hex 7.66 -> 4.87, chroma 62 -> 46 vs hex 59.5). One face, one worn photo; headless only.
+    // 11-26: glossScale 0.3 (worn glossy lower lip: bright share 0.6 %, AR 16 % -> 8.5 %), onLipSat 0.3 (worn: a* +7 over bare);
+    // later the same day back to glossScale 1 with onLipSat 0.5 and onLipK 0.45 / onLipDark 0.82 so glossy reads apart (above).
+    glossy:  { roughness: 0.16, specular: 1.15, flake: 0, a1: 0.46, translucent: 0.0, detail: 0.95, shadeMatch: 0.4, opacity: 0.95, overlay: 0.10, cavity: 1.2, rimTilt: 0.3, glossScale: 1.6 },
+    shimmer: { roughness: 0.38, specular: 0.90, flake: 1, a1: 0.55, translucent: 0.12, detail: 1.10, shadeMatch: 0.5, opacity: 1.0, overlay: 0, cavity: 1.6 },
+    // Lip oil / balm (11-10, user: 80~90% see-through, shine and the lip's lines kept, no sudden colour). Chosen by zone.care
+    // (lib/lipCare.ts), not by texture. a1 is unused for them: lipCoverage gives the colour cover, the shine has its own.
+    oil:     { roughness: 0.08, specular: 1.30, flake: 0, a1: 0.30, translucent: 1.0, detail: 1.0, shadeMatch: 0, opacity: 1.0, overlay: 0, cavity: 1 },
+    balm:    { roughness: 0.35, specular: 0.75, flake: 0, a1: 0.30, translucent: 0.95, detail: 0.85, shadeMatch: 0, opacity: 1.0, overlay: 0, cavity: 1 },
   };
   const SHADOW_FINISHES = {
     matte:   { opacity: 0.7,  roughness: 1.0, sparkleDensity: 0.0, specular: 0.0 },
     shimmer: { opacity: 0.3,  roughness: 0.4, sparkleDensity: 0.35, specular: 0.4 },
     glitter: { opacity: 0.3,  roughness: 0.2, sparkleDensity: 0.75, specular: 0.95 },
     glossy:  { opacity: 0.25, roughness: 0.05, sparkleDensity: 0.0, specular: 0.9 },
+    // 11-17: satin = a soft broad silk sheen, no particles; metallic = dense fine pearl and a wide sheen tinted by the shade.
+    satin:   { opacity: 0.55, roughness: 0.55, sparkleDensity: 0.0, specular: 0.45 },
+    metallic: { opacity: 0.6, roughness: 0.3, sparkleDensity: 0.2, specular: 1.0, metal: 1 },
   };
+  // 11-19 v9 (user: deeper shadow colour; on glitter the colour did not show): product AR coverage per finish (video
+  // looks keep SHADOW_FINISHES.opacity). Pearl finishes were the sheerest (0.3), so they rise the most. Hex unchanged.
+  const SHADOW_PRODUCT_OPACITY = { matte: 0.95, satin: 0.85, metallic: 0.85, shimmer: 0.65, glitter: 0.9, glossy: 0.5 };
+  function shadowOpacity(zone, f) {
+    if (!zone || zone.applicationProfile) return f.opacity;
+    const id = Object.keys(SHADOW_FINISHES).find((k) => SHADOW_FINISHES[k] === f);
+    return SHADOW_PRODUCT_OPACITY[id] != null ? SHADOW_PRODUCT_OPACITY[id] : f.opacity;
+  }
+  // 11-17 v3 product lid finish (video looks keep the older path). Each finish has its own shader path (mode) and a
+  // 0..100 row, mapped in pearlUniforms(): density, size (particle size distribution centre), brightness (how much a
+  // grain lifts the colour under it), sparkle (flash strength and sharpness), specular / specWidth (broad sheen strength
+  // and lobe width), roughness, micro (camera-relief normal strength), texture (overlay of the camera relief over the
+  // colour), crease (extra hold on the darker side of that relief), edge (fade at the lid edge), spread (relief radius:
+  // fine skin grain .. broad folds), shape (0 round grains .. 100 mixed angular flakes), orientation (facet tilt spread).
+  const SHADOW_PEARL = {
+    matte:    { density: 0,  size: 0,  brightness: 0,  sparkle: 0,  specular: 0,  specWidth: 50, roughness: 100, micro: 0,  texture: 70, crease: 80, edge: 50, spread: 30, shape: 0,   orientation: 0 },
+    satin:    { density: 0,  size: 0,  brightness: 0,  sparkle: 0,  specular: 55, specWidth: 75, roughness: 55,  micro: 45, texture: 60, crease: 70, edge: 60, spread: 60, shape: 0,   orientation: 0 },
+    shimmer:  { density: 70, size: 25, brightness: 45, sparkle: 35, specular: 25, specWidth: 55, roughness: 40,  micro: 45, texture: 50, crease: 60, edge: 55, spread: 40, shape: 0,   orientation: 45 },
+    metallic: { density: 35, size: 15, brightness: 25, sparkle: 25, specular: 95, specWidth: 40, roughness: 28,  micro: 60, texture: 35, crease: 50, edge: 55, spread: 50, shape: 0,   orientation: 60 },
+    glitter:  { density: 70, size: 80, brightness: 70, sparkle: 85, specular: 15, specWidth: 30, roughness: 30,  micro: 35, texture: 45, crease: 55, edge: 45, spread: 30, shape: 100, orientation: 90 },
+    glossy:   { density: 0,  size: 0,  brightness: 0,  sparkle: 0,  specular: 85, specWidth: 40, roughness: 6,   micro: 85, texture: 55, crease: 55, edge: 60, spread: 90, shape: 0,   orientation: 0 },
+  };
+  const SHADOW_MODE = { matte: 0, satin: 1, shimmer: 2, metallic: 3, glitter: 4, glossy: 5 };
+  // 11-17 v6/v7 Voronoi pearl per finish (like a Voronoi texture node). cell: grid multiple of the finish's base flake
+  // scale (higher = smaller grains); detail: extra octaves at twice the frequency (0..2, fractional); rough: octave
+  // weight mix(0.5, 1, rough)^n and the flash width; density: share of cells holding a grain; fill: 0 round dot at the
+  // cell point .. 1 the cell as a flat flake; gap: flake gap to the cell border; dot: dot radius (fill 0); sharp: flash
+  // sharpness at rough 0; irid: thin-film iridescence; body: how much a grain lifts the colour under it; flash: flash
+  // gain; sizeVar: random cell weight (size spread); edge: edge width px; micro: micro-shimmer dust layer; star: glint
+  // (4-ray star on a flashing flake); center: lid-centre reflection. 11-17 v7: metallic is a glitter whose product name
+  // says metal (lib/shadowFinishes glitterTraitsOf); glitter flakes no longer tile the lid (gap 0.18, density 0.55).
+  const SHADOW_VORO = {
+    shimmer:  { cell: 0.85, detail: 1.0, rough: 0.55, density: 0.75, fill: 0, gap: 0.0,  dot: 0.28, sharp: 24, irid: 0.1,  body: 0.45, flash: 1.2, sizeVar: 0.2, edge: 0.7, micro: 0.5, star: 0.0, center: 0.5 },
+    metallic: { cell: 0.75, detail: 1.5, rough: 0.3,  density: 1.0,  fill: 1, gap: 0.05, dot: 0.4,  sharp: 40, irid: 0.1,  body: 0.9,  flash: 3.0, sizeVar: 0.2, edge: 0.5, micro: 0.8, star: 0.5, center: 1.0 },
+    glitter:  { cell: 2.0,  detail: 1.0, rough: 0.2,  density: 0.75, fill: 1, gap: 0.14, dot: 0.4,  sharp: 50, irid: 0.35, body: 0.6,  flash: 5.5, sizeVar: 0.3, edge: 0.5, micro: 0.8, star: 1.0, center: 0.8, largeCell: 1.0 },
+  };
+  // 11-19 v8 (user: smaller glitter grains, more of them than shimmer): glitter cell 1.0 -> 2.0 (about half the grain
+  // size, a bit finer than shimmer), density 0.65 -> 0.75 (freq^2 x density ~1.4x shimmer), sharp 70 -> 50 (more grains
+  // flash at once). Sequin-size products keep the v7 cell (largeCell) so their flakes stay big.
+  // 11-17 v7 (user: keep the pearl as on the phone captures, no sliders): [grain size, detail, roughness] as the v6
+  // sliders read on those captures (0.5 = the table value). Glitter (not shown on a capture) takes the metallic size.
+  const VORO_FIXED = { shimmer: [0.27, 0.45, 0.32], metallic: [0.27, 0.86, 0.22], glitter: [0.27, 0.6, 0.25] };
+  const VORO_LARGE_SIZE = 0.75;   // sequin-size product (name: spangle, parts, chunky...): bigger grains + hexagon flakes
+  function voroUniforms(id, particle) {
+    const v = SHADOW_VORO[id];
+    if (!v) return null;
+    const p = particle || {};
+    const f = VORO_FIXED[id] || [0.5, 0.5, 0.5];
+    const size = p.large ? VORO_LARGE_SIZE : f[0];
+    return {
+      a: [(p.large && v.largeCell ? v.largeCell : v.cell) * Math.pow(2, (0.5 - size) * 2), clamp(v.detail + (f[1] - 0.5) * 2, 0, 2), clamp01(v.rough + (f[2] - 0.5)), v.density],
+      b: [v.fill, v.gap, v.sharp, p.holo ? 0.65 : v.irid],
+      c: [v.body, p.large ? 0.65 * v.flash : v.flash, v.sizeVar, v.dot],
+      d: [v.micro, v.star, p.large ? 1 : 0, v.center],
+      edge: v.edge,
+    };
+  }
+  function pearlUniforms(id) {
+    const p = SHADOW_PEARL[id] || SHADOW_PEARL.matte;
+    const q = (k) => clamp(p[k], 0, 100) / 100;
+    return {
+      // density, particle radius factor, grain lift, flash strength
+      a: [q('density'), 0.5 + 1.2 * q('size'), q('brightness'), 3.0 * q('sparkle')],
+      // flash sharpness, sheen strength, sheen lobe roughness (width), surface roughness
+      b: [8 + 120 * q('sparkle') * q('sparkle'), q('specular'), 0.05 + 0.75 * q('specWidth'), 0.08 + 0.92 * q('roughness')],
+      // micro-normal strength, relief radius px, overlay strength, edge feather (lid mask units)
+      c: [2.5 * q('micro'), 1.5 + 3.0 * q('spread'), q('texture'), 0.15 + 0.45 * q('edge')],
+      // facet tilt spread, shape variety, crease hold, mode
+      d: [0.3 + 1.2 * q('orientation'), q('shape'), q('crease'), SHADOW_MODE[id] == null ? 0 : SHADOW_MODE[id]],
+    };
+  }
+  // Video-fit overrides affect only explicitly profiled products. Without an
+  // override, retain the original material object and exact coverage value.
+  // Product lip finishes (lib/productLipFinishes.ts) may also set glossScale / rimTilt / overlay / opacity / cavity / shadeMatch.
+  const MATERIAL_PROFILE_RANGES = {
+    a1: [0, 1], translucent: [0, 1], detail: [0, 2], roughness: [0.02, 1], specular: [0, 2],
+    glossScale: [0, 2], rimTilt: [0, 2], overlay: [0, 1], opacity: [0, 1], cavity: [0.5, 4], shadeMatch: [0, 1],
+  };
+  const SHADOW_PROFILE_RANGES = { opacity: [0, 1], roughness: [0.02, 1], sparkleDensity: [0, 1], specular: [0, 2] };
+  function applyProfileValues(base, overrides, ranges) {
+    if (!overrides || typeof overrides !== 'object') return base;
+    let result = null;
+    for (const key of Object.keys(ranges)) {
+      const value = overrides[key];
+      if (typeof value !== 'number' || !Number.isFinite(value)) continue;
+      if (!result) result = Object.assign({}, base);
+      result[key] = clamp(value, ranges[key][0], ranges[key][1]);
+    }
+    return result || base;
+  }
+  // Video look finish values (applicationProfile.softLight / glow / skin); absent or invalid = 0, the product render.
+  function profileGain(zone, key, max) {
+    const value = zone && zone.applicationProfile && zone.applicationProfile[key];
+    return typeof value === 'number' && Number.isFinite(value) ? clamp(value, 0, max) : 0;
+  }
+  function profileSkin(zone) {
+    const skin = zone && zone.applicationProfile && zone.applicationProfile.skin;
+    if (!skin || typeof skin !== 'object' || !/^#[0-9a-f]{6}$/i.test(String(skin.tint))) return null;
+    const n = parseInt(skin.tint.slice(1), 16);
+    return { tint: [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255], tone: clamp01(skin.tone), clean: clamp01(skin.clean) };
+  }
+  function profilePigment(zone, pigment, skin) {
+    const gain = profileGain(zone, 'skinAdapt', 1);
+    const start = zone && zone.applicationProfile && zone.applicationProfile.skinWarmth;
+    if (gain <= 0.001 || typeof start !== 'number' || !Number.isFinite(start) || start < 0 || start > 1 ||
+        !Array.isArray(skin) || skin.length !== 3 || !skin.every(v => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1)) return pigment;
+    const warmth = (skin[0] - skin[2]) / Math.max(1e-4, skin[0] + skin[1] + skin[2]);
+    const t = clamp((warmth - start) / 0.18, 0, 1) * gain;
+    if (t <= 0.001) return pigment;
+    const corrected = [pigment[0] * (1 + 0.08*t), pigment[1] * (1 + 0.14*t), pigment[2] * (1 - 0.24*t)];
+    const luminance = c => 0.2126*c[0] + 0.7152*c[1] + 0.0722*c[2];
+    const scale = luminance(pigment) / Math.max(1e-4, luminance(corrected));
+    return corrected.map(v => clamp01(v * scale));
+  }
+  // On-lip colour (11-26, user decision: the AR lip must look like the worn photos; the catalogue hex itself is unchanged).
+  // A product's hex is the colour of the bullet / swatch. Worn on a lip it is a thin film over the bare lip: the three worn
+  // photos (3CE 머머링 #DD7C6F, 페리페라 집에모카 #C7796C, 삐아 땅콩당 #CC8F8E) all came out darker than the bare lip (L* -2..-6
+  // vs the cheek) and only a little redder, and almost alike (#8D5551 / #894E4D / #8B504E), while the AR, painting the hex
+  // nearly opaque (cover ≈ 0.92), lifted the lip 13-20 L* and added b* +12. A first fix built the paint from a darkened bare lip
+  // (gap to the photos 5-7) but made every product the same colour, which the user rejected; the paint is now a translucent coat
+  // of the product over the bare lip (below), optional chroma boost MATERIALS onLipSat. Headless on one face (close selfie,
+  // research/makeup_gen ar_zone_render.mjs), cheek-relative Lab gap to the worn photo (TUNING.onLip alpha 0.4, dark 0.72, the
+  // 11-26 finish textures): matte 26.5 -> 7.7, velvet 17.9 -> 8.7, glossy 19.9 -> 10.1; 피칸버터 5.5, 시나몬 7.3.
+  // Video looks (applicationProfile) and lip care keep their own colour. Not yet seen on a phone.
+  function onLipAlbedo(zone, mat, pigment, bare) {
+    const o = TUNING.onLip;
+    if (!o || !zone || zone.care || zone.applicationProfile) return pigment;
+    const L = (v) => 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+    if (!bare.every((v) => Number.isFinite(v) && v > 0)) return pigment;
+    // 11-26 later (user: "the product colour goes on see-through, so it never comes up as strong as the hex: put it on
+    // translucent" — the product's own coral / pink must stay, only thinner). The film model above made every product a darker
+    // bare lip; now the paint is a translucent coat of the product over the bare lip: bare × (1 - alpha) + product × alpha,
+    // × dark. Per finish MATERIALS onLipAlpha / onLipDark over the TUNING.onLip defaults.
+    const pick = (key, def) => (mat && Number.isFinite(mat[key]) ? mat[key] : def);
+    const alpha = clamp01(pick('onLipAlpha', o.alpha)), dark = pick('onLipDark', Number.isFinite(o.dark) ? o.dark : 1);
+    let out = bare.map((v, c) => (v * (1 - alpha) + pigment[c] * alpha) * dark);
+    const sat = mat && mat.onLipSat > 0 ? mat.onLipSat : 0;
+    if (sat) {
+      const l0 = Math.max(L(out), 1e-5);
+      const q = out.map((v) => Math.pow(Math.max(v, 1e-5) / l0, 1 + sat));
+      const lq = Math.max(L(q), 1e-5);
+      out = q.map((v) => (v / lq) * l0);
+    }
+    return out.map(clamp01);
+  }
+  // Video look only: tint look pigment by the estimated scene light colour × exposure, then restore luminance so
+  // coverage stays. gain 0 or neutral light (1,1,1)×exposure 1 returns the same array reference / equal values.
+  function profileLightAdapt(zone, pigment, lightColor, exposure, conf) {
+    const gain = profileGain(zone, 'lightAdapt', 1);
+    if (gain <= 0.001) return pigment;
+    if (!Array.isArray(pigment) || pigment.length !== 3 || !pigment.every(v => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1)) return pigment;
+    if (!Array.isArray(lightColor) || lightColor.length !== 3 || !lightColor.every(v => typeof v === 'number' && Number.isFinite(v) && v >= 0)) return pigment;
+    if (typeof exposure !== 'number' || !Number.isFinite(exposure) || exposure <= 0) return pigment;
+    const w = clamp01(gain * (typeof conf === 'number' && Number.isFinite(conf) ? clamp01(conf) : 1));
+    if (w <= 0.001) return pigment;
+    const lit = [pigment[0] * lightColor[0] * exposure, pigment[1] * lightColor[1] * exposure, pigment[2] * lightColor[2] * exposure];
+    const luminance = c => 0.2126*c[0] + 0.7152*c[1] + 0.0722*c[2];
+    const scale = luminance(pigment) / Math.max(1e-4, luminance(lit));
+    const adapted = [clamp01(lit[0] * scale), clamp01(lit[1] * scale), clamp01(lit[2] * scale)];
+    if (w >= 0.999) return adapted;
+    return [
+      pigment[0] + w * (adapted[0] - pigment[0]),
+      pigment[1] + w * (adapted[1] - pigment[1]),
+      pigment[2] + w * (adapted[2] - pigment[2]),
+    ];
+  }
+  function profileCoverage(zone, original) {
+    const multiplier = zone && zone.applicationProfile && zone.applicationProfile.coverageMultiplier;
+    if (typeof multiplier !== 'number' || !Number.isFinite(multiplier)) return original;
+    return clamp01(original * clamp(multiplier, 0, 2));
+  }
   // Brow: product hex on the person's landmark ring. Hair alpha is the camera, not a stock map.
   // Liner: every style is the same band + wing from the geometry numbers (lib/linerLooks.ts). The line is one
   // flat, fully opaque ink (10-29): no matte smudge ring, no gloss sheen, no camera shading, and nothing under it
@@ -412,19 +913,38 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     archDensity: 0.85,
     tailDensity: 0.9,
     hairOverlay: 0.0,
+    hairShift: 0.9,              // 11-17 v3: share of the way a hair's light moves to (product brightness x its own grain)
+    skinFloor: 0.85,             // local skin never below this share of the bare skin outside the brow (dense brows)
+    hairEdge: 0.04,              // darkness vs the local skin where a pixel starts to count as hair
+    headSoft: 0.55,              // colour share at the very head of the brow (rises to 1 by a quarter of its length)
+    tailFade: 0.5,               // how much the colour thins out past the last tenth of the tail
+    zoneSoft: 0.33,              // fade width of the brow ring, share of the brow height
+    ringWiden: 0.4,              // brow ring stroke, share of the brow height (head and top hairs inside it)
+    fringeGuard: 1.0,            // 11-17: 1 = no brow colour on segmenter "hair" that reaches down from the forehead (fringe)
+    hairDepth: 1.0,              // 11-17: tinted hairs sit at the product's own brightness (0.85 made a dense brow a near-black band)
     hairFloor: 0.0,
     hardLight: 0.0,
     feather: 1.0,
     hairMix: 1.0,
     dropTowardEye: 0.55,
     extraDrop: 0.0,
-    powder: 0.45,                // pencil/powder layer: translucent tint over skin and hair (never brightens)
+    powder: 0.25,                // pencil/powder layer: translucent tint over skin and hair (never brightens)
     lift: 0.35,                  // brow-mascara layer: how far a dark hair moves toward a lighter product tone
-    softness: 0.25,              // feather radius of the brow edge, share of the brow height
+    softness: 0.35,              // feather radius of the brow edge, share of the brow height
+    // 11-17: bangs over the brow were tinted as brow hairs (paint floated on hair). Face-skin mask cuts clear hair;
+    // without a mask, a dense dark neighbourhood (bang sheet) is cut the same way. Sparse brow hairs stay.
+    bangSkin: [0.2, 0.55],
   };
+  // A care product (oil / balm) covers only 10..20% with colour, times how much of its chip colour may show (zone.care.tint:
+  // 0 for a packaging-colour chip, so the lip keeps its own colour). Its shine covers the whole lip: lipGlossCoverage.
   function lipCoverage(zone, mat) {
+    // × 0.6: headless, a full-tint balm still moved a coral lip's chroma by 9.7 (a regular gloss: 7.7) at 16.5%.
+    if (zone.care) return (0.10 + 0.10 * clamp01(zone.intensity)) * clamp01(zone.care.tint) * 0.6;
     const layers = Math.max(0.3, clamp01(zone.intensity) * TUNING.layersPerIntensity);
     return 1 - Math.pow(1 - mat.a1, layers);
+  }
+  function lipGlossCoverage(zone, mat) {
+    return zone.care ? 0.6 + 0.4 * clamp01(zone.intensity) : lipCoverage(zone, mat);
   }
   // Keep the selected lip product, but bypass all lip shading at exactly zero intensity.
   function lipEffectEnabled(zone) { return !!zone && zone.intensity > 0; }
@@ -449,16 +969,22 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
   const video = document.getElementById('video');
   const glCanvas = document.getElementById('canvas');
   const hud = document.getElementById('hud');
+  const lightBtn = document.getElementById('lightBtn');
+  const envBtn = document.getElementById('envBtn');
+  const GLOSS_ENV_ON = 1;
   const overlay = document.getElementById('overlay');
   const overlayCtx = overlay.getContext('2d');
 
   let makeup = { lip: null, blush: null, eyeshadow: null, eyeliner: null, mascara: null, highlighter: null, contour: null, brow: null, foundation: null };
   let pendingRender = null;
+  let pendingRenderZone = 'lip';
   let pendingRestore = null;
   let commandRendererId = null;
   let lastRenderSeq = -1;
   let lastStateSeq = -1;
   let compare = false;
+  let lookMode = false;
+  let lookSceneDeferred = false;
   // Drawing guide (AR_SPEC 6-5-11): null, or { step, angle, length, style } from the app.
   let guide = null;
   let landmarker = null;
@@ -479,6 +1005,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
   function setStatus(next, detail) {
     if (status === next) return;
     status = next;
+    if (next !== 'tracking') clearPoseHint();
     post({ type: 'status', status: next, detail });
   }
   function handleMessage(raw) {
@@ -501,20 +1028,25 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
       lastRenderSeq = msg.renderSeq;
       pendingRender = null;
       pendingRestore = null;
-      const lip = msg.makeup && msg.makeup.lip;
+      const zone = restoring || msg.zone === undefined ? 'lip' : msg.zone;
+      const allowedZone = ['lip', 'blush', 'eyeshadow', 'eyeliner', 'highlighter', 'contour', 'brow', 'foundation'].includes(zone);
+      const layer = msg.makeup && msg.makeup[zone];
       const validMakeup = msg.makeup && typeof msg.makeup === 'object';
-      const validLip = lip && typeof lip.intensity === 'number' && Number.isFinite(lip.intensity) && lip.intensity >= 0 && lip.intensity <= 1;
+      const validLayer = layer && Number.isFinite(layer.intensity) && layer.intensity >= 0 && layer.intensity <= 1;
       const result = { commandId: msg.commandId, renderSeq: msg.renderSeq, rendererId: msg.rendererId };
       if (restoring) result.restoreId = msg.restoreId;
-      if (!validMakeup || (!restoring && !validLip) || (restoring && lip && !validLip)) {
+      if (!validMakeup || !allowedZone || ((!restoring || layer) && !validLayer)) {
         post(Object.assign({ type: restoring ? 'restore_result' : 'render_result', status: 'failed' }, result));
       } else {
         makeup = msg.makeup;
+        pendingRenderZone = zone;
         pendingRender = restoring ? null : result;
         pendingRestore = restoring ? result : null;
       }
     }
     if (msg.type === 'compare') compare = !!msg.value;
+    if (msg.type === 'look_mode') { lookMode = msg.value === true; lookSceneDeferred = false; }
+    if (msg.type === 'pose_enabled') { poseEnabled = msg.value === true; clearPoseHint(); }
     if (msg.type === 'preview') { /* capture already matches the phone screen; cover stays edge-to-edge */ }
     if (msg.type === 'guide') {
       guide = msg.guide && typeof msg.guide === 'object' ? msg.guide : null;
@@ -555,7 +1087,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
   const dvx = new Float32Array(N_LANDMARKS);
   const dvy = new Float32Array(N_LANDMARKS);
   let filterReady = false;
-  let filterT = 0;
+  let filterT = 0, lastCx = 0, lastCy = 0;
   function euroAlpha(cutoff, dt) { const tau = 1 / (2 * Math.PI * cutoff); return 1 / (1 + tau / dt); }
   // Anchors follow the raw landmarks with no filter, and One Euro smooths only each point's offset from
   // its anchor: a head shake or turn moves the makeup in the same frame (device 10-25: it trailed
@@ -586,13 +1118,137 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     }
     return w;
   }
-  function filterLandmarks(face, t) {
+  // Head pose for smoothPose: similarity transform (Horn quaternion fit) from the filtered head-space shape to this frame's raw
+  // landmarks, on points that move with the skull (forehead, nose bridge, temples, cheekbones, eye corners; no lips, no jaw).
+  // Units: x and y·H/W (both in frame widths) and z (MediaPipe z is in frame widths too), so the fit is not squashed.
+  const POSE_PTS = [10, 151, 9, 8, 168, 6, 197, 195, 5, 4, 234, 454, 93, 323, 127, 356, 21, 251, 54, 284, 103, 332, 33, 263, 133, 362, 116, 345];
+  const hx = new Float32Array(N_LANDMARKS), hy = new Float32Array(N_LANDMARKS), hz = new Float32Array(N_LANDMARKS);
+  const oz = new Float32Array(N_LANDMARKS);
+  const prx = new Float32Array(N_LANDMARKS), pry = new Float32Array(N_LANDMARKS), prz = new Float32Array(N_LANDMARKS);
+  const pose = { q: [1, 0, 0, 0], R: [1, 0, 0, 0, 1, 0, 0, 0, 1], s: 1, t: [0, 0, 0], ok: false };
+  function fitPose(face, asp) {
+    let cx = 0, cy = 0, cz = 0, px = 0, py = 0, pz = 0;
+    const m = POSE_PTS.length;
+    for (const i of POSE_PTS) { cx += hx[i]; cy += hy[i]; cz += hz[i]; px += face[i].x; py += face[i].y * asp; pz += face[i].z || 0; }
+    cx /= m; cy /= m; cz /= m; px /= m; py /= m; pz /= m;
+    let Sxx = 0, Sxy = 0, Sxz = 0, Syx = 0, Syy = 0, Syz = 0, Szx = 0, Szy = 0, Szz = 0, cc = 0;
+    for (const i of POSE_PTS) {
+      const ax = hx[i] - cx, ay = hy[i] - cy, az = hz[i] - cz;
+      const bx = face[i].x - px, by = face[i].y * asp - py, bz = (face[i].z || 0) - pz;
+      Sxx += ax * bx; Sxy += ax * by; Sxz += ax * bz; Syx += ay * bx; Syy += ay * by; Syz += ay * bz; Szx += az * bx; Szy += az * by; Szz += az * bz;
+      cc += ax * ax + ay * ay + az * az;
+    }
+    if (cc < 1e-10) return false;
+    const N = [
+      Sxx + Syy + Szz, Syz - Szy, Szx - Sxz, Sxy - Syx,
+      Syz - Szy, Sxx - Syy - Szz, Sxy + Syx, Szx + Sxz,
+      Szx - Sxz, Sxy + Syx, -Sxx + Syy - Szz, Syz + Szy,
+      Sxy - Syx, Szx + Sxz, Syz + Szy, -Sxx - Syy + Szz,
+    ];
+    // Largest eigenvector by power iteration on N + shift·I, warm-started from the last pose (it moves little between frames).
+    let shift = 0;
+    for (let k = 0; k < 16; k++) shift += Math.abs(N[k]);
+    let q = pose.q.slice();
+    for (let it = 0; it < 24; it++) {
+      const r = [0, 0, 0, 0];
+      for (let a = 0; a < 4; a++) { r[a] = shift * q[a]; for (let b = 0; b < 4; b++) r[a] += N[a * 4 + b] * q[b]; }
+      const l = Math.hypot(r[0], r[1], r[2], r[3]) || 1;
+      q = [r[0] / l, r[1] / l, r[2] / l, r[3] / l];
+    }
+    const w = q[0], x = q[1], y = q[2], z = q[3];
+    const R = [
+      w * w + x * x - y * y - z * z, 2 * (x * y - w * z), 2 * (x * z + w * y),
+      2 * (x * y + w * z), w * w - x * x + y * y - z * z, 2 * (y * z - w * x),
+      2 * (x * z - w * y), 2 * (y * z + w * x), w * w - x * x - y * y + z * z,
+    ];
+    // Scale: projection of the target on the rotated source.
+    let num = 0;
+    for (const i of POSE_PTS) {
+      const ax = hx[i] - cx, ay = hy[i] - cy, az = hz[i] - cz;
+      const bx = face[i].x - px, by = face[i].y * asp - py, bz = (face[i].z || 0) - pz;
+      num += bx * (R[0] * ax + R[1] * ay + R[2] * az) + by * (R[3] * ax + R[4] * ay + R[5] * az) + bz * (R[6] * ax + R[7] * ay + R[8] * az);
+    }
+    const sc = num / cc;
+    if (!(sc > 0.2 && sc < 5)) return false;
+    pose.q = q; pose.R = R; pose.s = sc;
+    pose.t = [px - sc * (R[0] * cx + R[1] * cy + R[2] * cz), py - sc * (R[3] * cx + R[4] * cy + R[5] * cz), pz - sc * (R[6] * cx + R[7] * cy + R[8] * cz)];
+    return true;
+  }
+  function filterLandmarksPose(face, t, asp, n) {
+    const reset = !filterReady || !pose.ok || t - filterT > 0.5;
+    let cx = 0, cy = 0;
+    for (let i = 0; i < n; i++) { cx += face[i].x; cy += face[i].y; }
+    cx /= n; cy /= n;
+    if (filterReady && t > filterT) faceSpeed += 0.3 * (Math.hypot(cx - lastCx, cy - lastCy) / (t - filterT) - faceSpeed);
+    lastCx = cx; lastCy = cy;
+    if (reset) {
+      // Head space = this frame's camera space (identity pose).
+      for (let i = 0; i < n; i++) { hx[i] = face[i].x; hy[i] = face[i].y * asp; hz[i] = face[i].z || 0; }
+      pose.q = [1, 0, 0, 0]; pose.R = [1, 0, 0, 0, 1, 0, 0, 0, 1]; pose.s = 1; pose.t = [0, 0, 0];
+    } else if (!fitPose(face, asp)) {
+      return false;
+    }
+    // Raw landmarks in head space: R^T (p - t) / s.
+    const R = pose.R, s = pose.s, T = pose.t;
+    let hcx = 0, hcy = 0, hcz = 0, hmx = 0, hmy = 0, hmz = 0;
+    for (let i = 0; i < n; i++) {
+      const dx = face[i].x - T[0], dy = face[i].y * asp - T[1], dz = (face[i].z || 0) - T[2];
+      prx[i] = (R[0] * dx + R[3] * dy + R[6] * dz) / s;
+      pry[i] = (R[1] * dx + R[4] * dy + R[7] * dz) / s;
+      prz[i] = (R[2] * dx + R[5] * dy + R[8] * dz) / s;
+      hcx += prx[i]; hcy += pry[i]; hcz += prz[i];
+    }
+    hcx /= n; hcy /= n; hcz /= n;
+    for (const i of LIPS_OUTER.concat(LIPS_INNER)) { hmx += prx[i]; hmy += pry[i]; hmz += prz[i]; }
+    const nm = LIPS_OUTER.length + LIPS_INNER.length;
+    hmx /= nm; hmy /= nm; hmz /= nm;
+    // Same anchors as the translation-only filter, now in head space: the mouth centre near the mouth (jaw opening is not
+    // filtered), the face centre elsewhere.
+    const ax = (i) => hcx + mouthW[i] * (hmx - hcx), ay = (i) => hcy + mouthW[i] * (hmy - hcy), az = (i) => hcz + mouthW[i] * (hmz - hcz);
+    if (reset) {
+      for (let i = 0; i < n; i++) { ox[i] = prx[i] - ax(i); oy[i] = pry[i] - ay(i); oz[i] = prz[i] - az(i); dvx[i] = 0; dvy[i] = 0; }
+      filterReady = true; filterT = t;
+    } else {
+      const dt = Math.max(0.001, t - filterT);
+      filterT = t;
+      const ad = euroAlpha(TUNING.smoothDCutoff, dt);
+      const ES = TUNING.eyeSmooth;
+      const adEye = euroAlpha(ES.dCutoff, dt);
+      for (let i = 0; i < n; i++) {
+        const x = prx[i] - ax(i), y = pry[i] - ay(i), z = prz[i] - az(i);
+        const eyeI = eyePt[i] === 1;
+        const adI = eyeI ? adEye : ad;
+        dvx[i] += adI * ((x - ox[i]) / dt - dvx[i]);
+        dvy[i] += adI * ((y - oy[i]) / dt - dvy[i]);
+        const speed = Math.sqrt(dvx[i] * dvx[i] + dvy[i] * dvy[i]);
+        const a = eyeI ? euroAlpha(ES.minCutoff + ES.beta * speed, dt) : euroAlpha(TUNING.smoothMinCutoff + TUNING.smoothBeta * speed, dt);
+        ox[i] += a * (x - ox[i]);
+        oy[i] += a * (y - oy[i]);
+        oz[i] += a * (z - oz[i]);
+      }
+    }
+    // Filtered head-space shape (the next fit's source), then back to the screen with this frame's unfiltered pose.
+    for (let i = 0; i < n; i++) {
+      hx[i] = ax(i) + ox[i]; hy[i] = ay(i) + oy[i]; hz[i] = az(i) + oz[i];
+      sx[i] = s * (R[0] * hx[i] + R[1] * hy[i] + R[2] * hz[i]) + T[0];
+      sy[i] = (s * (R[3] * hx[i] + R[4] * hy[i] + R[5] * hz[i]) + T[1]) / asp;
+      sz[i] = s * (R[6] * hx[i] + R[7] * hy[i] + R[8] * hz[i]) + T[2];
+    }
+    pose.ok = true;
+    return true;
+  }
+  function filterLandmarks(face, t, W, H) {
     const n = Math.min(N_LANDMARKS, face.length);
     if (!mouthW) mouthW = mouthWeights();
     if (!eyePt) eyePt = eyePoints();
+    if (TUNING.smoothPose && W > 0 && H > 0 && n >= N_MESH && filterLandmarksPose(face, t, H / W, n)) return;
+    // Off, or a failed fit: the translation-only filter below, restarted so the two paths never share state.
+    if (pose.ok) { pose.ok = false; filterReady = false; }
     let cx = 0, cy = 0, mx = 0, my = 0;
     for (let i = 0; i < n; i++) { cx += face[i].x; cy += face[i].y; }
     cx /= n; cy /= n;
+    if (filterReady && t > filterT) faceSpeed += 0.3 * (Math.hypot(cx - lastCx, cy - lastCy) / (t - filterT) - faceSpeed);
+    lastCx = cx; lastCy = cy;
     for (const i of LIPS_OUTER.concat(LIPS_INNER)) { mx += face[i].x; my += face[i].y; }
     mx /= LIPS_OUTER.length + LIPS_INNER.length; my /= LIPS_OUTER.length + LIPS_INNER.length;
     const ax = (i) => cx + mouthW[i] * (mx - cx), ay = (i) => cy + mouthW[i] * (my - cy);
@@ -663,6 +1319,36 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
   }
   function boxBlur(src, S, r) { return boxBlurRect(src, S, S, r); }
   // Two box passes (≈ a smooth bell) over a W × H field.
+  function* boxBlurGen(src, W, H, r) {
+    if (r < 1) return src;
+    let a = src;
+    const b = new Float32Array(W * H);
+    const w = 2 * r + 1;
+    for (let pass = 0; pass < 2; pass++) {
+      for (let y = 0; y < H; y++) {
+        const row = y * W;
+        let acc = 0;
+        for (let x = -r; x <= r; x++) acc += a[row + clamp(x, 0, W - 1)];
+        for (let x = 0; x < W; x++) {
+          b[row + x] = acc / w;
+          acc += a[row + Math.min(W - 1, x + r + 1)] - a[row + Math.max(0, x - r)];
+        }
+        if ((y & 31) === 31) yield;
+      }
+      const c = pass === 0 ? new Float32Array(W * H) : a;
+      for (let x = 0; x < W; x++) {
+        let acc = 0;
+        for (let y = -r; y <= r; y++) acc += b[clamp(y, 0, H - 1) * W + x];
+        for (let y = 0; y < H; y++) {
+          c[y * W + x] = acc / w;
+          acc += b[Math.min(H - 1, y + r + 1) * W + x] - b[Math.max(0, y - r) * W + x];
+        }
+        if ((x & 31) === 31) yield;
+      }
+      a = c;
+    }
+    return a;
+  }
   function boxBlurRect(src, W, H, r) {
     if (r < 1) return src;
     let a = src;
@@ -690,6 +1376,247 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
       a = c;
     }
     return a;
+  }
+  // ── Face-fit style templates (data, like LINER_LOOKS). Right side in UV; side:true mirrors it. ──
+  // ell: center = lerp of two landmarks (c: [a, b, mix]), toward = landmark, a / b = radii, in units of a reference length.
+  // stroke: landmark chain, w = width. fit names a measured multiplier. ref: cheek | eye | nose | mouth | jaw.
+  // Highlighter regions each face type turns on (11-11 user chart). Same table as lib/arFacePalette.ts (a test compares them).
+  const HL_FACE_AREAS = {
+    round: ['forehead', 'nose_bridge', 'chin'],
+    square: ['forehead', 'under_eye', 'nose_bridge', 'chin'],
+    oblong: ['forehead', 'under_eye', 'philtrum', 'chin', 'cheekbone'],
+    oval: ['forehead', 'under_eye', 'nose_bridge', 'philtrum', 'chin'],
+    heart: ['forehead', 'under_eye', 'nose_bridge', 'chin'],
+    gaunt: ['forehead', 'under_eye', 'nose_bridge', 'chin', 'cheekbone'],
+  };
+  const HL_AREA_IDS = ['forehead', 'under_eye', 'nose_bridge', 'philtrum', 'chin', 'cheekbone'];
+  // Face type: the user's pick, else the measured shape, else oval (the base positions every face shares). Areas: the user's
+  // own set, else the face type's. The app computes the same (lib/arFacePalette.ts), so its chips show what is painted.
+  function hlLayout(g, fitState) {
+    const pick = g && HL_FACE_AREAS[g.hlFace] ? g.hlFace : null;
+    const shape = pick || (fitState && HL_FACE_AREAS[fitState.shape] ? fitState.shape : 'oval');
+    const own = g && Array.isArray(g.areas) ? g.areas.filter((a) => HL_AREA_IDS.indexOf(a) >= 0) : [];
+    return { shape, areas: own.length ? own : HL_FACE_AREAS[shape] };
+  }
+  const HL_TEMPLATES = {
+    natural_cheek: [{ t: 'ell', side: true, c: [111, 143, 0.3], to: 34, a: 0.45, b: 0.14, ref: 'cheek', alpha: 0.85, fit: 'cheekLen' }],
+    glass_c_zone: [{ t: 'stroke', side: true, ids: [34, 143, 111, 117], w: 0.2, ref: 'cheek', alpha: 0.7, fit: 'cheekLen' }],
+    nose_tip: [
+      { t: 'stroke', ids: [168, 6, 197, 195, 5], w: 0.9, ref: 'nose', alpha: 1 },
+      { t: 'ell', c: [4, 4, 0], to: 5, a: 0.6, b: 0.5, ref: 'nose', alpha: 1 },
+    ],
+    under_eye_smile: [{ t: 'ell', side: true, c: [145, 205, 0.35], to: 33, a: 0.5, b: 0.22, ref: 'eye', alpha: 0.65 }],
+    cupid_bow: [{ t: 'ell', c: [0, 164, 0.55], to: 0, a: 0.45, b: 0.18, ref: 'eye', alpha: 1 }],
+    forehead_center: [{ t: 'ell', c: [151, 9, 0.3], to: 8, a: 0.9, b: 0.5, ref: 'eye', alpha: 0.6 }],
+  };
+  // Shading styles (11-04, user list): where the product goes only. The face itself is never reshaped (AR_SPEC 1-3).
+  const CONTOUR_TEMPLATES = {
+    // Filled band from the jaw outline inward on the skin (not a single stroke). Extra chin / angle / side
+    // patches follow measured ratios only.
+    // Jawline: one continuous ribbon (JAW_RIBBON), not drawTemplate band (11-05 ribbon rewrite).
+    jawline: [{ t: 'ribbon' }],
+    // From the triangle under the brow head down both sides of the bridge, with a light touch around the tip.
+    // Nose: not drawn by drawTemplate. Bridge sidewall + alar groove ribbon (NOSE_SHADE, noseShade in paintMasks).
+    nose: [{ t: 'noseShade' }],
+  };
+  // Jawline shading (11-05 /ar-debug). Before: a straight-edged UV band from 132, two ellipses (jaw angle toward 132, chin
+  // centre) and a screen-space quad from 132 toward the ear and 42% in toward the cheek (50 / 280). They met at 132 with
+  // different profiles, the quad doubled the paint inside the mesh with hard edges (the angular patch on the cheek), and the
+  // band's inner edge kinked at every landmark. Now: the jaw outline (one side, mirrored) is smoothed, and each atlas pixel
+  // gets weight(t) × fade(distance / reach(t)): full on the outline, fading inward, from 0 under the ear to the chin.
+  const JAW_RIBBON = {
+    ids: [93, 132, 58, 172, 136, 150, 149, 176, 148, 152],
+    weight: [0, 0.75, 1, 1, 1, 0.95, 0.9, 0.8, 0.72, 0.68],     // strength along the jaw: fades in under the ear
+    reach: [1.0, 1.6, 1.8, 1.8, 1.6, 1.4, 1.2, 1.05, 0.95, 0.9], // inward reach × jaw reference length (123–147)
+    core: 0.22,                                                  // share of the reach kept at full strength
+  };
+  // Runs a generator to the end (the sliced jobs step the same generators a few ms per frame).
+  function drive(g) { let r = g.next(); while (!r.done) r = g.next(); return r.value; }
+  // Soft ribbon along a landmark chain, max-combined into out (S × S). Self-contained (tests run it on the real atlas).
+  function* ribbonFieldGen(P, weight, reach, core, S, out) {
+    const ss = (a, b, x) => { const r = Math.min(1, Math.max(0, (x - a) / (b - a))); return r * r * (3 - 2 * r); };
+    // Catmull-Rom through the chain: no corner at any landmark, so the inner edge has no kinks.
+    const Q = [], Wt = [], Rc = [];
+    const n = P.length, SUB = 8;
+    for (let i = 0; i < n - 1; i++) {
+      const p0 = P[Math.max(0, i - 1)], p1 = P[i], p2 = P[i + 1], p3 = P[Math.min(n - 1, i + 2)];
+      for (let s = 0; s < SUB; s++) {
+        const t = s / SUB, t2 = t * t, t3 = t2 * t;
+        const f = (a, b, c, d) => 0.5 * (2 * b + (c - a) * t + (2 * a - 5 * b + 4 * c - d) * t2 + (3 * b - a - 3 * c + d) * t3);
+        Q.push([f(p0[0], p1[0], p2[0], p3[0]), f(p0[1], p1[1], p2[1], p3[1])]);
+        const e = t * t * (3 - 2 * t);
+        Wt.push(weight[i] + (weight[i + 1] - weight[i]) * e);
+        Rc.push(reach[i] + (reach[i + 1] - reach[i]) * e);
+      }
+    }
+    Q.push(P[n - 1]); Wt.push(weight[n - 1]); Rc.push(reach[n - 1]);
+    // Distance on a coarse node grid (every STEP px), each segment visiting only the nodes within its own reach, then
+    // bilinear up to S: the field is smooth, and a per-pixel search over every segment took > 1 s.
+    const STEP = 4, G = Math.ceil(S / STEP) + 1, m = Q.length - 1;
+    const bestD = new Float32Array(G * G).fill(1e18), bestW = new Float32Array(G * G), bestR = new Float32Array(G * G);
+    let gx0 = G, gy0 = G, gx1 = -1, gy1 = -1;
+    for (let j = 0; j < m; j++) {
+      const ax = Q[j][0], ay = Q[j][1], dx = Q[j + 1][0] - ax, dy = Q[j + 1][1] - ay;
+      const ll = dx * dx + dy * dy, rr = Math.max(Rc[j], Rc[j + 1]);
+      const sx0 = Math.max(0, Math.floor((Math.min(ax, ax + dx) - rr) / STEP)), sx1 = Math.min(G - 1, Math.ceil((Math.max(ax, ax + dx) + rr) / STEP));
+      const sy0 = Math.max(0, Math.floor((Math.min(ay, ay + dy) - rr) / STEP)), sy1 = Math.min(G - 1, Math.ceil((Math.max(ay, ay + dy) + rr) / STEP));
+      if (sx0 < gx0) gx0 = sx0; if (sy0 < gy0) gy0 = sy0; if (sx1 > gx1) gx1 = sx1; if (sy1 > gy1) gy1 = sy1;
+      for (let gy = sy0; gy <= sy1; gy++) {
+        for (let gx = sx0; gx <= sx1; gx++) {
+          const px = gx * STEP, py = gy * STEP;
+          let u = ll > 0 ? ((px - ax) * dx + (py - ay) * dy) / ll : 0;
+          u = u < 0 ? 0 : u > 1 ? 1 : u;
+          const ex = ax + dx * u - px, ey = ay + dy * u - py, d2 = ex * ex + ey * ey, g = gy * G + gx;
+          if (d2 < bestD[g]) { bestD[g] = d2; bestW[g] = Wt[j] + (Wt[j + 1] - Wt[j]) * u; bestR[g] = Rc[j] + (Rc[j + 1] - Rc[j]) * u; }
+        }
+      }
+      yield;
+    }
+    if (gx1 < 0) return out;
+    const A = new Float32Array(G * G);
+    for (let gy = gy0; gy <= gy1; gy++) {
+      for (let gx = gx0; gx <= gx1; gx++) {
+        const g = gy * G + gx;
+        if (bestD[g] > 1e17) continue;
+        const r = Math.sqrt(bestD[g]) / Math.max(bestR[g], 1e-3);
+        A[g] = r >= 1 ? 0 : bestW[g] * (1 - ss(core, 1, r));
+      }
+    }
+    for (let y = gy0 * STEP; y <= Math.min(S - 1, gy1 * STEP); y++) {
+      const fy = y / STEP, iy = Math.min(G - 2, Math.floor(fy)), ty = fy - iy;
+      for (let x = gx0 * STEP; x <= Math.min(S - 1, gx1 * STEP); x++) {
+        const fx = x / STEP, ix = Math.min(G - 2, Math.floor(fx)), tx = fx - ix, g = iy * G + ix;
+        const a = (A[g] * (1 - tx) + A[g + 1] * tx) * (1 - ty) + (A[g + G] * (1 - tx) + A[g + G + 1] * tx) * ty;
+        const k = y * S + x;
+        if (a > out[k]) out[k] = a;
+      }
+      if ((y & 31) === 31) yield;
+    }
+    return out;
+  }
+  function ribbonField(P, weight, reach, core, S, out) { return drive(ribbonFieldGen(P, weight, reach, core, S, out)); }
+  // end ribbonField
+  let jawRibbonMs = 0;  // last jawline ribbon paint time (HUD); runs once per style / measurement change, not per frame
+  // Nose shading (11-06, device capture: the old stroke 55-193-122-196-3-51-45 converged on the bridge and the tip, so it
+  // read as a line on the bridge and never reached the groove beside the nostril wing). Now one soft ribbon that starts under
+  // the brow head, runs down the side wall of the bridge (between the bridge edge 122/196/3/51 and the base of the side wall
+  // 245/174/236/134), then wraps the outside of the nostril wing in the alar groove (131 -> 49 -> 102 -> 64 -> 98).
+  // A cut keeps the bridge centre (the slim highlight line), the nostril wing, the nostrils and the philtrum clean.
+  const NOSE_SHADE = {
+    // [a, b, t] = lerp(landmark a, landmark b, t) in the atlas.
+    // Groove points sit just outside the nostril wing (toward 129 / 203): on the wing outline itself the cut erased half of them.
+    pts: [[193, 55, 0.4], [193, 245, 0.15], [122, 245, 0.35], [196, 174, 0.4], [3, 236, 0.45], [51, 134, 0.5],
+      [131, 220, 0.2], [49, 129, 0.2], [102, 129, 0.25], [64, 203, 0.3], [98, 203, 0.28]],
+    weight: [0, 0.5, 0.75, 0.82, 0.85, 0.85, 0.85, 0.9, 0.9, 0.7, 0],
+    // × bridge width (6-122). Wide on the side wall (a soft area, not a line), narrower in the groove so it stays off the cheek.
+    reach: [0.9, 1.1, 1.25, 1.25, 1.2, 1.1, 0.95, 0.8, 0.75, 0.7, 0.6],
+    core: 0.12,
+    cut: [45, 220, 115, 48, 64, 98, 97, 2, 1, 4],   // nostril wing + nostrils + columella + top of the philtrum (one side)
+    mid: [168, 6, 197, 195, 5, 4],                   // bridge centre line, kept as the slim highlight
+    midWidth: 0.6,                                   // × bridge width
+    cutFeather: 0.6,                                 // × bridge width: the groove edge fades instead of cutting
+  };
+  // Cheek hollow (11-06): the soft hollow under the cheekbone, from in front of the ear toward the mouth corner and fading out well
+  // before it (137 -> 147 -> 187 -> 207). The jaw ribbon is the band below, the blush / highlighter zone the one above.
+  const CHEEK_SHADE = {
+    pts: [[137, 227, 0.15], [147, 123, 0.1], [187, 147, 0.05], [207, 187, 0.05], [206, 207, 0.4]],
+    weight: [0.25, 0.7, 0.75, 0.55, 0],
+    reach: [0.7, 0.85, 0.85, 0.75, 0.6],   // x jaw reference length (123-147)
+    core: 0.15,
+  };
+  // begin faceShape
+  // Face shape from the landmarks (11-06): 8 scale-free features, same definition as research/face_shape/features.py.
+  // Coordinates are pixels (x * W, y * H, z * W). Left chain = one jaw side, right chain = its mirror.
+  const FS_LEFT = [132, 58, 172, 136, 150, 149, 176, 148, 152];
+  const FS_RIGHT = [361, 288, 397, 365, 379, 378, 400, 377, 152];
+  function faceShapeFeatures(sx, sy, sz, W, H) {
+    const P = (i) => [sx[i] * W, sy[i] * H, sz[i] * W];
+    const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    const len = (v) => Math.hypot(v[0], v[1], v[2]);
+    const d = (a, b) => len(sub(P(a), P(b)));
+    const angle = (a, b, c) => {
+      const u = sub(P(a), P(b)), v = sub(P(c), P(b));
+      const cs = (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / Math.max(1e-9, len(u) * len(v));
+      return Math.acos(Math.max(-1, Math.min(1, cs))) * 180 / Math.PI;
+    };
+    const width = d(234, 454), jaw = d(172, 397);
+    let angSum = 0, curveSum = 0;
+    for (const chain of [FS_LEFT, FS_RIGHT]) {
+      angSum += angle(chain[1], chain[2], chain[4]);
+      let mx = 0, sum = 0;
+      for (let k = 1; k < chain.length - 1; k++) {
+        const t = 180 - angle(chain[k - 1], chain[k], chain[k + 1]);
+        mx = Math.max(mx, t); sum += t;
+      }
+      curveSum += mx / Math.max(1e-6, sum);
+    }
+    return {
+      faceLong: d(10, 152) / width, cheekWide: width / jaw, foreheadW: d(54, 284) / width, jawEarW: d(132, 361) / width,
+      chinW: d(148, 377) / jaw, jawAngle: angSum / 2, jawCurve: curveSum / 2, chinAngle: angle(148, 152, 377),
+    };
+  }
+  function shapeProbs(model, f) {
+    const z = model.features.map((k, i) => (f[k] - model.mean[i]) / model.std[i]);
+    const logit = model.W.map((row, c) => row.reduce((s, w, i) => s + w * z[i], model.b[c]));
+    const m = Math.max.apply(null, logit);
+    const e = logit.map((v) => Math.exp(v - m));
+    const sum = e.reduce((a, b) => a + b, 0);
+    return e.map((v) => v / sum);
+  }
+  // Shading by face shape, as multipliers on the base shape of each part (the user's table, first values: to be tuned on a device).
+  // jaw: per jaw part [ear, angle, mid, chin]; nose / cheek: one weight and one reach. The rules are blended by the class
+  // probabilities, so a doubtful reading moves the shading a little and never flips it.
+  const JAW_SHAPE_GROUP = [0, 1, 1, 1, 2, 2, 3, 3, 3, 3];
+  const SHAPE_RULES = {
+    round: { jaw: { w: [1, 1, 1, 1], r: [1.5, 1.35, 1.2, 1], core: 0.6, start: 0.35 }, nose: { w: 1, r: 1.1 }, cheek: { w: 1, r: 1.2 } },
+    square: { jaw: { w: [1, 0.8, 1, 1], r: [1.3, 1.5, 1.2, 1], core: 0.5, start: 0 }, nose: { w: 1, r: 1 }, cheek: { w: 0.85, r: 1.1 } },
+    oblong: { jaw: { w: [1, 1, 0.9, 0.55], r: [1, 1, 0.9, 0.7], core: 1, start: 0 }, nose: { w: 0.9, r: 0.95 }, cheek: { w: 0.8, r: 0.9 } },
+    heart: { jaw: { w: [0.9, 0.9, 0.8, 0.3], r: [1, 1.1, 0.9, 0.6], core: 1, start: 0 }, nose: { w: 1.05, r: 1 }, cheek: { w: 0.9, r: 0.95 } },
+    oval: { jaw: { w: [0.75, 0.75, 0.75, 0.75], r: [1, 1, 1, 1], core: 1, start: 0 }, nose: { w: 0.85, r: 1 }, cheek: { w: 0.75, r: 1 } },
+  };
+  // part: 'jaw' | 'nose' | 'cheek'. t: 0 = the default shape, 1 = fully personalized (anything between is an exact mix).
+  function shadeProfile(part, classes, probs, t) {
+    if (t === undefined) t = 1;
+    const base = part === 'jaw' ? JAW_RIBBON : part === 'nose' ? NOSE_SHADE : CHEEK_SHADE;
+    const weight = base.weight.slice(), reach = base.reach.slice();
+    let core = base.core;
+    if (probs && t > 0) {
+      if (part === 'jaw') {
+        const mw = [0, 0, 0, 0], mr = [0, 0, 0, 0];
+        let mc = 0, ms = 0;
+        classes.forEach((c, k) => {
+          const R = SHAPE_RULES[c].jaw;
+          for (let g = 0; g < 4; g++) { mw[g] += probs[k] * R.w[g]; mr[g] += probs[k] * R.r[g]; }
+          mc += probs[k] * R.core;
+          ms += probs[k] * R.start;
+        });
+        for (let i = 0; i < weight.length; i++) {
+          weight[i] *= 1 + t * (mw[JAW_SHAPE_GROUP[i]] - 1);
+          reach[i] *= 1 + t * (mr[JAW_SHAPE_GROUP[i]] - 1);
+        }
+        weight[0] = t * ms;   // where the shading starts under the ear (round faces: higher up the side cheek)
+        core *= 1 + t * (mc - 1);
+      } else {
+        let mw = 0, mr = 0;
+        classes.forEach((c, k) => { const R = SHAPE_RULES[c][part]; mw += probs[k] * R.w; mr += probs[k] * R.r; });
+        for (let i = 0; i < weight.length; i++) { weight[i] *= 1 + t * (mw - 1); reach[i] *= 1 + t * (mr - 1); }
+      }
+    }
+    return { weight, reach, core };
+  }
+  // end faceShape
+  // Measured ratios of this face -> multipliers for the templates, and placement-text keys.
+  function faceFitFrom(r) {
+    const R = TUNING.faceFitRefs;
+    const wide = r.cheekWide - R.cheekWide, long = r.faceLong - R.faceLong;
+    const rec = [];
+    if (wide > 0.08) rec.push('cheek_wide'); else if (wide < -0.08) rec.push('cheek_narrow');
+    if (long > 0.1) rec.push('face_long'); else if (long < -0.1) rec.push('face_short');
+    if (!rec.length) rec.push('balanced');
+    const fit = {
+      cheekLen: clamp(1 - 0.8 * wide, 0.75, 1.2),
+    };
+    return { fit, rec };
   }
   function paintMasks() {
     const S = TUNING.maskSize;
@@ -801,6 +1728,42 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
       c.beginPath(); c.ellipse(0, 0, rMajor, rMinor, 0, 0, Math.PI * 2); c.fill(); c.restore();
     }
     const noseW = dist(U(6), U(122));
+    const refLen = { cheek: dist(U(117), U(34)), eye: dist(U(33), U(133)), nose: noseW, mouth: dist(U(0), U(164)), jaw: dist(U(123), U(147)) };
+    function drawTemplate(list, fit) {
+      c.fillStyle = '#fff'; c.strokeStyle = '#fff';
+      for (const e of list) {
+        const k = refLen[e.ref] * (e.fit && fit ? fit[e.fit] : 1);
+        const once = () => {
+          if (e.t === 'band' && e.ids) {
+            const o = U(e.toward || 4);
+            const outer = e.ids.map(U);
+            const inner = e.ids.map((id, j) => {
+              const base = e.insets ? e.insets[j] : e.inset;
+              const fk = e.insetFit && e.insetFit[j];
+              const w = fk && fit && fit[fk] != null ? fit[fk] : (e.fit && fit && fit[e.fit] ? fit[e.fit] : 1);
+              return lerp(U(id), o, base * w);
+            });
+            c.globalAlpha = e.alpha;
+            c.beginPath();
+            outer.forEach((q, i) => (i ? c.lineTo(q[0], q[1]) : c.moveTo(q[0], q[1])));
+            inner.slice().reverse().forEach((q) => c.lineTo(q[0], q[1]));
+            c.closePath();
+            c.fill();
+          } else if (e.t === 'stroke' && e.inset) {
+            // Points pulled toward a landmark inside the face: a stroke on the outline itself falls in the edge fade.
+            const o = U(e.toward || 4);
+            c.globalAlpha = e.alpha; c.lineWidth = e.w * k; c.lineCap = 'round'; c.lineJoin = 'round';
+            c.beginPath(); e.ids.map((i) => lerp(U(i), o, e.inset)).forEach((q, i) => (i ? c.lineTo(q[0], q[1]) : c.moveTo(q[0], q[1]))); c.stroke();
+          } else if (e.t === 'stroke') polyStroke(e.ids, e.w * k, e.alpha);
+          else {
+            const a = U(e.c[0]), b = U(e.c[1]), ctr = lerp(a, b, e.c[2]), to = U(e.to);
+            ellipse(ctr, to, e.a * k, e.b * refLen[e.ref], e.alpha);
+          }
+        };
+        if (e.side) bothSides(once); else once();
+      }
+      c.globalAlpha = 1;
+    }
     const highlight = layer(() => {
       c.fillStyle = '#fff'; c.strokeStyle = '#fff';
       bothSides(() => {
@@ -942,7 +1905,242 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
       if (at(lip, i) > 0.6) lipVerts.push(i);
       else if (at(lip, i) < 0.01 && at(shadow, i) < 0.01 && !excluded.has(i)) skinVerts.push(i);
     }
-    return { size: S, rgba, rgba2, rgba3, lipVerts, skinVerts };
+    // Jawline ribbon on both sides (the right one mirrored about the face midline, like bothSides). Its outer edge is the
+    // mesh outline itself, so it is not multiplied by the outline fade (the darkest part sits on the jaw).
+    // ── Shading zone masks (11-06). Every part is a generator that yields every ~1-3 ms of phone time: the personalized mask is
+    // built a few ms per frame (stepJob) while the default shading keeps showing, and the sync wrappers (used by the other styles
+    // and by the tests) drive the very same code to the end. ──
+    function* layerGen(draw, feather) {
+      c.globalCompositeOperation = 'source-over';
+      c.clearRect(0, 0, S, S);
+      draw();
+      const d = c.getImageData(0, 0, S, S).data;
+      const out = new Float32Array(S * S);
+      for (let i = 0; i < S * S; i++) { out[i] = d[i * 4 + 3] / 255; if ((i & 0x7fff) === 0x7fff) yield; }
+      return yield* boxBlurGen(out, S, S, Math.round(feather / 2));
+    }
+    // Same as layerGen for a shape that lives in one rectangle (x0, y0, w, h; padded by the caller to at least the blur radius):
+    // only that part is read back and blurred, in short steps. Returns { x0, y0, w, h, data }.
+    function* layerRectGen(draw, feather, x0, y0, w, h) {
+      c.globalCompositeOperation = 'source-over';
+      c.clearRect(0, 0, S, S);
+      draw();
+      const d = c.getImageData(x0, y0, w, h).data;
+      yield;
+      const out = new Float32Array(w * h);
+      for (let i = 0; i < w * h; i++) { out[i] = d[i * 4 + 3] / 255; if ((i & 0x7fff) === 0x7fff) yield; }
+      return { x0, y0, w, h, data: yield* boxBlurGen(out, w, h, Math.round(feather / 2)) };
+    }
+    // One part on both sides (the right side mirrored about the face midline, like bothSides), max-combined into out.
+    function* ribbonPair(side, prof, unit, out) {
+      const reach = prof.reach.map((v) => v * unit);
+      yield* ribbonFieldGen(side, prof.weight, reach, prof.core, S, out);
+      yield* ribbonFieldGen(side.map((q) => [2 * midU - q[0], q[1]]), prof.weight, reach, prof.core, S, out);
+      return out;
+    }
+    function* noseShadeGen(prof) {
+      const R = NOSE_SHADE, nw = refLen.nose, out = new Float32Array(S * S);
+      yield* ribbonPair(R.pts.map((q) => lerp(U(q[0]), U(q[1]), q[2])), prof, nw, out);
+      // The cut (nostril wing, nostrils, philtrum top, bridge centre line) lives in this rectangle: both sides + the line + the blur.
+      const pad = Math.ceil(R.midWidth * nw + R.cutFeather * nw) + 8;
+      let bx0 = S, by0 = S, bx1 = 0, by1 = 0;
+      for (const id of R.cut.concat(R.mid)) {
+        const q = U(id);
+        for (const x of [q[0], 2 * midU - q[0]]) { bx0 = Math.min(bx0, x); bx1 = Math.max(bx1, x); }
+        by0 = Math.min(by0, q[1]); by1 = Math.max(by1, q[1]);
+      }
+      const rx0 = Math.max(0, Math.floor(bx0 - pad)), ry0 = Math.max(0, Math.floor(by0 - pad));
+      const rw = Math.min(S, Math.ceil(bx1 + pad)) - rx0, rh = Math.min(S, Math.ceil(by1 + pad)) - ry0;
+      const cut = yield* layerRectGen(() => {
+        c.fillStyle = '#fff'; c.strokeStyle = '#fff';
+        bothSides(() => {
+          c.beginPath(); R.cut.map(U).forEach((q, i) => (i ? c.lineTo(q[0], q[1]) : c.moveTo(q[0], q[1]))); c.closePath(); c.fill();
+        });
+        polyStroke(R.mid, R.midWidth * nw, 1);
+        c.globalAlpha = 1;
+      }, Math.round(R.cutFeather * nw), rx0, ry0, rw, rh);
+      for (let y = 0; y < cut.h; y++) {
+        const o = (cut.y0 + y) * S + cut.x0, r = y * cut.w;
+        for (let x = 0; x < cut.w; x++) out[o + x] *= 1 - cut.data[r + x];
+        if ((y & 15) === 15) yield;
+      }
+      return out;
+    }
+    // Its outer edge is the mesh outline itself, so it is not multiplied by the outline fade (the darkest part sits on the jaw).
+    function* jawRibbonGen(prof) {
+      return yield* ribbonPair(JAW_RIBBON.ids.map(U), prof, refLen.jaw, new Float32Array(S * S));
+    }
+    function* cheekShadeGen(prof) {
+      return yield* ribbonPair(CHEEK_SHADE.pts.map((q) => lerp(U(q[0]), U(q[1]), q[2])), prof, refLen.jaw, new Float32Array(S * S));
+    }
+    const shapeClasses = () => TUNING.faceShapeModel.classes;
+    const fitBlend = (fit) => (fit && fit.blend != null ? fit.blend : 1);
+    function jawRibbon(fit) { return drive(jawRibbonGen(shadeProfile('jaw', shapeClasses(), fit && fit.shapeP, fitBlend(fit)))); }
+    function noseShade(fit) { return drive(noseShadeGen(shadeProfile('nose', shapeClasses(), fit && fit.shapeP, fitBlend(fit)))); }
+    function cheekShade(fit) { return drive(cheekShadeGen(shadeProfile('cheek', shapeClasses(), fit && fit.shapeP, fitBlend(fit)))); }
+    // The whole shading channel (jaw ribbon + nose + cheek hollow) as G values 0-255. fit null = the default shape.
+    function* autoGen(fit) {
+      const cls = shapeClasses(), probs = fit && fit.shapeP;
+      const jk = yield* jawRibbonGen(shadeProfile('jaw', cls, probs, 1));
+      const nk = yield* noseShadeGen(shadeProfile('nose', cls, probs, 1));
+      const ck = TUNING.cheekHollow ? yield* cheekShadeGen(shadeProfile('cheek', cls, probs, 1)) : null;
+      const g = new Uint8Array(S * S);
+      // One strength drives the whole channel (the jawline's 0.85 x intensity), so nose and cheek are scaled to contourCoverage.
+      const scale = Math.min(1, TUNING.contourCoverage / 0.85);
+      for (let i = 0; i < S * S; i++) {
+        const inside = clamp01((faceFill[i] - 0.5) * 2);
+        // The ribbon skips the outline fade; the nose bridge and the cheek hollow keep it.
+        g[i] = Math.round(clamp01(Math.max(jk[i], (ck ? Math.max(nk[i], ck[i]) : nk[i]) * inside * scale)) * 255);
+        if ((i & 0x7fff) === 0x7fff) yield;
+      }
+      return g;
+    }
+    // Default shading (no face measurement) and personalized shading (from the measured face shape); one background job at a time.
+    let autoDefaultG = null, autoPersonalG = null, autoG = null, job = null, lastJob = null, rgba2Prev = null;
+    function startJob(label, gen) { job = { label, gen, ms: 0, steps: 0, maxStep: 0 }; }
+    function stepJob(budgetMs) {
+      if (!job) return;
+      const t0 = performance.now();
+      let r = { done: false };
+      try {
+        do {
+          const s0 = performance.now();
+          r = job.gen.next();
+          const d = performance.now() - s0;
+          if (d > job.maxStep) job.maxStep = d;
+          job.steps++;
+        } while (!r.done && performance.now() - t0 < budgetMs);
+      } catch (e) { job = null; lastJob = { label: 'error', ms: 0, steps: 0 }; return; }
+      job.ms += performance.now() - t0;
+      if (r.done) {
+        if (job.label === 'default') autoDefaultG = r.value; else autoPersonalG = r.value;
+        jawRibbonMs = job.ms;
+        lastJob = { label: job.label, ms: job.ms, steps: job.steps, maxStep: job.maxStep };
+        job = null;
+      }
+    }
+    // The default shading is needed from the first tracked frame: if the idle job has not finished it is built now (never waits).
+    function ensureDefault() {
+      if (!autoDefaultG) {
+        const t0 = performance.now();
+        if (job && job.label === 'default') { const j = job; job = null; autoDefaultG = drive(j.gen); }   // finish the idle job
+        else autoDefaultG = drive(autoGen(null));
+        lastJob = { label: 'default (built on the spot)', ms: performance.now() - t0, steps: 0, maxStep: performance.now() - t0 };
+        jawRibbonMs = lastJob.ms;
+      }
+      return autoDefaultG;
+    }
+    function currentAuto() { if (!autoG) autoG = ensureDefault(); return autoG; }
+    function writeG(g) { for (let i = 0; i < S * S; i++) rgba2[i * 4 + 1] = g[i]; }
+    function startPersonal(fit) { autoPersonalG = null; startJob('personal', autoGen(fit)); }
+    function setAuto(kind) { autoG = kind === 'personal' && autoPersonalG ? autoPersonalG : ensureDefault(); writeG(autoG); }
+    function blendAuto(t) {
+      const a = ensureDefault(), b = autoPersonalG || a, g = new Uint8Array(S * S);
+      for (let i = 0; i < S * S; i++) g[i] = Math.round(a[i] + (b[i] - a[i]) * t);
+      autoG = g; writeG(g);
+    }
+    function snapshotPrev() { if (!rgba2Prev) rgba2Prev = new Uint8Array(rgba2.length); rgba2Prev.set(rgba2); return rgba2Prev; }
+    // Highlighter by face type (11-11). UV units below are shares of the atlas (v points up: brow top 0.744, landmark 151 at
+    // 0.809, mesh top 10 at 0.893). The forehead sits between 151 and 10, above the brows: the old mask centred it below 151
+    // and its lower half reached the brows / glabella (user capture 11-11).
+    function drawHlFace(shape, areas) {
+      c.fillStyle = '#fff'; c.strokeStyle = '#fff';
+      const on = (a) => areas.indexOf(a) >= 0;
+      const u = (v) => v * S;
+      const up = (q) => [q[0], q[1] + 1], side = (q) => [q[0] + 1, q[1]];
+      // A soft blob: alpha falls off smoothly to 0 at the rim (radial gradient, ~Gaussian), so no ellipse edge is ever drawn.
+      const soft = (ctr, toward, rx, ry, alpha) => {
+        c.save(); c.translate(ctr[0], ctr[1]); c.rotate(Math.atan2(toward[1] - ctr[1], toward[0] - ctr[0])); c.scale(rx, ry);
+        const g = c.createRadialGradient(0, 0, 0, 0, 0, 1);
+        g.addColorStop(0, 'rgba(255,255,255,' + alpha + ')');
+        g.addColorStop(0.25, 'rgba(255,255,255,' + alpha * 0.82 + ')');
+        g.addColorStop(0.5, 'rgba(255,255,255,' + alpha * 0.45 + ')');
+        g.addColorStop(0.75, 'rgba(255,255,255,' + alpha * 0.14 + ')');
+        g.addColorStop(1, 'rgba(255,255,255,0)');
+        c.fillStyle = g; c.beginPath(); c.arc(0, 0, 1, 0, Math.PI * 2); c.fill(); c.restore();
+      };
+      if (on('forehead')) {
+        // Wide and low on the forehead (never a round spot), two overlapping soft blobs of different size and place so the
+        // brightest part has no centre to read as a shape: a broad main one and a smaller one a little up and off to one side.
+        // Round / oval: taller; oblong / gaunt: wider; square / heart: between. Strength is low: the shader adds only light.
+        // The highlight only exists on the mesh, which ends at landmark 10 (v 0.893): the blobs fade to 0 before it (a blob running
+        // past it was cut there, the steepest edge in the headless check), and well above the brows (v 0.744).
+        const f = lerp(U(151), U(10), 0.15);
+        const wide = shape === 'oblong' || shape === 'gaunt' ? 1.25 : shape === 'round' || shape === 'oval' ? 0.95 : 1.1;
+        const tall = shape === 'round' || shape === 'oval' ? 1.15 : 0.9;
+        const a = shape === 'heart' ? 0.5 : shape === 'gaunt' ? 0.6 : 0.7;
+        soft(f, side(f), u(0.15) * wide, u(0.05) * tall, a);
+        const f2 = [f[0] + u(0.026), f[1] - u(0.008)];
+        soft(f2, side(f2), u(0.09) * wide, u(0.035) * tall, a * 0.7);
+      }
+      if (on('nose_bridge')) {
+        // T-zone: the bridge and the tip.
+        polyStroke([168, 6, 197, 195, 5], (shape === 'round' ? 0.75 : 0.9) * noseW, shape === 'gaunt' ? 0.6 : 0.75);
+        const tip = U(4);
+        ellipse(tip, up(tip), u(0.016), u(0.014), shape === 'gaunt' ? 0.55 : 0.7);
+      }
+      if (on('under_eye')) {
+        // Triangle under the eye, point down toward the cheek; square / heart: larger, out toward the side of the cheek.
+        const big = shape === 'square' || shape === 'heart';
+        const k = big ? 1.2 : 1, a = shape === 'gaunt' ? 0.55 : 0.7;
+        bothSides(() => {
+          const t = [lerp(U(121), U(133), 0.2), lerp(U(117), U(111), 0.5), U(101)];
+          const m = centroid(t), off = big ? [-0.012 * S, 0] : [0, 0];
+          c.globalAlpha = a; c.beginPath();
+          t.forEach((q, i) => { const x = m[0] + (q[0] - m[0]) * k + off[0], y = m[1] + (q[1] - m[1]) * k + off[1]; if (i) c.lineTo(x, y); else c.moveTo(x, y); });
+          c.closePath(); c.fill(); c.globalAlpha = 1;
+        });
+      }
+      if (on('cheekbone')) {
+        // Wide across the cheekbone (oblong); rounder and softer for a gaunt cheek (volume).
+        bothSides(() => {
+          const q = lerp(U(117), U(123), 0.3);
+          ellipse(q, side(q), u(0.07), u(shape === 'gaunt' ? 0.032 : 0.024), shape === 'gaunt' ? 0.6 : 0.7);
+        });
+      }
+      if (on('philtrum')) {
+        // Above the Cupid's bow, kept clear of the lip line (0 at v 0.347) even after the 18 px feather.
+        const q = lerp(U(0), U(164), 0.65);
+        ellipse(q, up(q), u(0.012), u(0.009), 0.6);
+      }
+      if (on('chin')) {
+        const q = lerp(U(152), U(17), 0.35);
+        if (shape === 'oblong') ellipse(q, side(q), u(0.045), u(0.02), 0.75);
+        else if (shape === 'square') ellipse(q, side(q), u(0.028), u(0.028), 0.7);
+        else ellipse(q, up(q), u(0.035), u(0.025), shape === 'gaunt' ? 0.55 : shape === 'heart' ? 0.8 : 0.7);
+      }
+      c.globalAlpha = 1;
+    }
+    // Face-fit: redraw only the highlighter (R) and shading (G) channels of mask 2 for a style and measured fit.
+    // A style that is absent keeps the default layer; the caller re-uploads rgba2.
+    function repaintHlContour(hlStyle, contourStyle, fit, layout) {
+      const hlT = hlStyle && HL_TEMPLATES[hlStyle], coT = contourStyle && CONTOUR_TEMPLATES[contourStyle];
+      const h = hlT ? layer(() => drawTemplate(hlT, fit), TUNING.hlFeatherPx) : layout ? layer(() => drawHlFace(layout.shape, layout.areas), TUNING.hlFeatherPx) : highlight;
+      // 'auto' (the shading zone, 11-06): jawline ribbon + nose + cheek hollow together, whatever style a look or chat message named.
+      // The mask is the cached one (default, or the personalized one once it is ready): a highlighter change never recomputes it.
+      if (contourStyle === 'auto') {
+        const g = currentAuto();
+        for (let i = 0; i < S * S; i++) {
+          const inside = clamp01((faceFill[i] - 0.5) * 2);
+          rgba2[i * 4] = Math.round(clamp01(h[i] * inside) * 255);
+          rgba2[i * 4 + 1] = g[i];
+        }
+        return;
+      }
+      const jawEdge = !!(coT && coT[0] && coT[0].t === 'ribbon');
+      const k = jawEdge ? jawRibbon(fit) : contourStyle === 'nose' ? noseShade(fit) : coT ? layer(() => drawTemplate(coT, fit), TUNING.contourFeatherPx) : contour;
+      for (let i = 0; i < S * S; i++) {
+        const inside = clamp01((faceFill[i] - 0.5) * 2);
+        rgba2[i * 4] = Math.round(clamp01(h[i] * inside) * 255);
+        rgba2[i * 4 + 1] = Math.round(clamp01(k[i] * (jawEdge ? 1 : inside)) * 255);
+      }
+    }
+    return {
+      size: S, rgba, rgba2, rgba3, lipVerts, skinVerts, repaintHlContour,
+      stepJob, startJob, startDefault: () => { if (!autoDefaultG && !job) startJob('default', autoGen(null)); }, startPersonal,
+      personalReady: () => !!autoPersonalG, setAuto, blendAuto, snapshotPrev,
+      jobInfo: () => ({ running: job ? job.label : '', last: lastJob, defaultReady: !!autoDefaultG }),
+    };
   }
 
   // ── Mesh (positions, normals) ────────────────────────────────────────
@@ -959,6 +2157,30 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     capUv[i * 4] = 0; capUv[i * 4 + 1] = Math.min(1, CAP_W[i] / 0.5);
     capUv[i * 4 + 2] = 1; capUv[i * 4 + 3] = Math.min(1, CAP_W[i] / 0.5);
     if (i < NC - 1) { const a = 2 * i, b = a + 1, c = a + 2, d = a + 3; capIdx.push(a, c, b, b, c, d); }
+  }
+  // Jawline skirt (11-05): LaPa labels show face skin continuing past the mesh outline on the near jaw of a turned head
+  // (median 2–6% of the face width at 132–136, frontal < 2%), a bare strip right beside the darkest shading. The skirt
+  // continues the ribbon outward from the outline only (never inside the mesh, so the paint is never doubled), starting at
+  // the ribbon's own weight at each landmark and fading out; the skin mask alone decides where it lands.
+  const NSK = 7;
+  const JAW_SKIRT = [JAW_RIBBON.ids.slice(0, NSK), [323, 361, 288, 397, 365, 379, 378]];
+  const JAW_SKIRT_W = JAW_RIBBON.weight.slice(0, NSK).map((v, i) => (i === NSK - 1 ? 0 : v));
+  const jawPos = new Float32Array(2 * NSK * 2 * 3);
+  // foundSegWarp: where each vertex was (video coordinates, = the shader's suv) in the frame the skin mask was made from.
+  const segMesh = new Float32Array(N_MESH * 2), segCap = new Float32Array(NC * 2 * 2), segJaw = new Float32Array(2 * NSK * 2 * 2);
+  let segWarpReady = false, segWarpDirty = false;
+  function snapSegPos() {
+    for (let i = 0; i < N_MESH; i++) { segMesh[2 * i] = sx[i]; segMesh[2 * i + 1] = sy[i]; }
+    // cap / jaw positions are clip space of the mirrored display: x = 1 - 2·sx, y = 1 - 2·sy.
+    for (let k = 0; k < NC * 2; k++) { segCap[2 * k] = (1 - capPos[3 * k]) / 2; segCap[2 * k + 1] = (1 - capPos[3 * k + 1]) / 2; }
+    for (let k = 0; k < 2 * NSK * 2; k++) { segJaw[2 * k] = (1 - jawPos[3 * k]) / 2; segJaw[2 * k + 1] = (1 - jawPos[3 * k + 1]) / 2; }
+    segWarpReady = true; segWarpDirty = true;
+  }
+  const jawNrm = new Float32Array(2 * NSK * 2 * 3);
+  const jawUv = new Float32Array(2 * NSK * 2 * 2);
+  const jawIdx = [];
+  for (let side = 0; side < 2; side++) {
+    for (let i = 0; i < NSK - 1; i++) { const a = (side * NSK + i) * 2, b = a + 1, c = a + 2, d = a + 3; jawIdx.push(a, c, b, b, c, d); }
   }
   const meshPos = new Float32Array(N_MESH * 3);
   const meshNrm = new Float32Array(N_MESH * 3);
@@ -1016,6 +2238,8 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
   // between the 20 model points comes from the camera, not from the average face's curve.
   const LIP_RAYS = LIPS_OUTER.length * 3;
   const lipEdge = { up: 1, low: 1, samples: 0, t: new Float32Array(LIP_RAYS).fill(1), conf: new Float32Array(LIP_RAYS) };
+  const lipPullSm = new Float32Array(LIPS_OUTER.length); // smoothed pull (-) / push (+) of each outer vertex, in lip thickness
+  let lipThickSm = 0;
   function rayEnds(r) {
     const j = Math.floor(r / 3), f = (r % 3) / 3, j2 = (j + 1) % LIPS_OUTER.length;
     const o1 = LIPS_OUTER[j], o2 = LIPS_OUTER[j2], n1 = LIPS_INNER[j], n2 = LIPS_INNER[j2];
@@ -1127,7 +2351,8 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         else if (last !== null && ++miss >= 2) break;
       }
       const ok = last !== null;
-      const found = ok ? clamp(last, -0.15, maxT) : 0;
+      // Never a negative inset: that would pull the hole onto the teeth. Miss → the openness floor.
+      const found = ok ? clamp(last, TUNING.innerInset[0], maxT) : TUNING.innerInset[0];
       const k = lipInner.conf[j] > 0 ? 0.5 : 1;
       if (ok) lipInner.t[j] = k === 1 ? found : lipInner.t[j] + k * (found - lipInner.t[j]);
       lipInner.conf[j] += 0.5 * ((ok ? 1 : 0) - lipInner.conf[j]);
@@ -1227,17 +2452,80 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
       return [q[0] + (dx / len) * off + up[0] * peak * mouthW * pk * f, q[1] + (dy / len) * off + up[1] * peak * mouthW * pk * f];
     });
   }
+  // Upper lip: per outer landmark j (2..8, corners and their neighbours excluded) how far the camera edge lies beyond the landmark
+  // line (share of the lip thickness). Needs 2 of the 3 rays around the landmark to see an edge beyond it; their median, smoothed 1-4-1.
+  function lipEdgePush() {
+    const n = LIPS_OUTER.length, raw = new Float32Array(n), out = new Float32Array(n);
+    if (!(TUNING.lipEdgePushUp > 0)) return out;
+    for (let j = 2; j <= 8; j++) {
+      const v = [];
+      for (let r = 3 * j - 1; r <= 3 * j + 1; r++) {
+        const t = lipEdge.t[r];
+        if (lipEdge.conf[r] > 0.5 && t > 1 && t < TUNING.lipEdgePushValid) v.push((t - 1) * clamp((lipEdge.conf[r] - 0.5) / 0.3, 0, 1));
+      }
+      if (v.length >= 2) { v.sort((a, b) => a - b); raw[j] = v[v.length >> 1]; }
+    }
+    for (let j = 2; j <= 8; j++) out[j] = Math.min(TUNING.lipEdgePushUp, (raw[j - 1] + 4 * raw[j] + raw[j + 1]) / 6);
+    return out;
+  }
+  // Outer ring index j: 0 and 10 are the mouth corners, 1..9 the upper lip, 11..19 the lower lip.
+  // lipUpperGrow: one share per upper point j = 1..9, or one number for all of them.
+  const upperGrowTarget = (j) => {
+    if (j < 1 || j > 9) return 0;
+    const g = TUNING.lipUpperGrow;
+    return (Array.isArray(g) ? g[j - 1] : g) || 0;
+  };
+  // Start wide, then settle (11-26, user): a newly found face starts at lipUpperGrowStart so the first frames are never short
+  // of the lip, and each upper point moves to its lipUpperGrow once the camera edge rays around it are confident (the line is
+  // then also fitted by lipEdgePull / push); with no confident edge it still settles, 4 times slower.
+  // Linear, lipUpperGrowSettleS seconds for the whole way. -1 = not started (reset when the face is lost).
+  const lipGrowSm = new Float32Array(LIPS_OUTER.length).fill(-1);
+  let lipGrowAt = 0;
+  function settleUpperGrow() {
+    const now = performance.now();
+    const dt = lipGrowAt ? Math.min(0.1, (now - lipGrowAt) / 1000) : 0;
+    lipGrowAt = now;
+    const start = TUNING.lipUpperGrowStart || 0;
+    for (let j = 1; j <= 9; j++) {
+      const target = upperGrowTarget(j);
+      if (lipGrowSm[j] < 0) lipGrowSm[j] = Math.max(start, target);
+      let c = 0;
+      for (let r = 3 * j - 1; r <= 3 * j + 1; r++) c += lipEdge.conf[r] / 3;
+      // No confident edge (dark room, low lip/skin contrast, the corner rays): settle 4 times slower instead of staying wide.
+      const rate = c >= 0.5 ? 1 : 0.25;
+      const step = rate * (Math.abs(start - target) || 0.05) * dt / Math.max(0.1, TUNING.lipUpperGrowSettleS || 1.5);
+      lipGrowSm[j] += clamp(target - lipGrowSm[j], -step, step);
+    }
+  }
+  const upperGrow = (j) => (j >= 1 && j <= 9 && lipGrowSm[j] >= 0 ? lipGrowSm[j] : upperGrowTarget(j));
+  function growCorners(ring) {
+    const g = TUNING.lipCornerGrow || 0;
+    if (!(g > 0)) return ring;
+    const a = ring[0], b = ring[10], d = [g * (a[0] - b[0]), g * (a[1] - b[1])];
+    // +1 toward corner 0's side, -1 toward corner 10's side; neighbours of a corner move half as far.
+    const w = (i) => (i === 0 || i === 10 ? 1 : i === 1 || i === 9 || i === 11 || i === 19 ? 0.5 : 0) * (i === 0 || i === 1 || i === 19 ? 1 : -1);
+    return ring.map((q, i) => [q[0] + w(i) * d[0], q[1] + w(i) * d[1]]);
+  }
   function drawLipOutline(W, H, shape) {
     let base;
+    settleUpperGrow();
     if (TUNING.lipEdgePull) {
+      const push = lipEdgePush();
       const pull = LIPS_OUTER.map((_, j) => {
         const r = 3 * j, t = lipEdge.t[r];
-        return j % 10 === 0 || lipEdge.conf[r] <= 0.5 || t >= 1 ? 0 : -Math.min(1 - t, TUNING.lipEdgePullMax);
+        let target;
+        if (push[j] > 0) target = push[j];
+        else target = j % 10 === 0 || t >= 1 ? 0 : -Math.min(1 - t, TUNING.lipEdgePullMax) * clamp((lipEdge.conf[r] - 0.35) / 0.3, 0, 1);
+        // Slow, step-capped move toward the target: a vertex no longer jumps when its camera evidence flickers.
+        const k = TUNING.lipEdgePullSmooth, cap = TUNING.lipEdgeStepMax;
+        lipPullSm[j] += clamp(k * (target - lipPullSm[j]), -cap, cap);
+        return lipPullSm[j] + upperGrow(j);
       });
       base = lipRing(LIPS_OUTER, OUTER_FIXED, W, H, LIPS_INNER, pull);
     } else {
-      base = lipRing(LIPS_OUTER, OUTER_FIXED, W, H);
+      base = lipRing(LIPS_OUTER, OUTER_FIXED, W, H, LIPS_INNER, LIPS_OUTER.map((_, j) => upperGrow(j)));
     }
+    base = growCorners(base);
     const outer = overlipRing(base, shape);
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     for (const q of outer) { x0 = Math.min(x0, q[0]); x1 = Math.max(x1, q[0]); y0 = Math.min(y0, q[1]); y1 = Math.max(y1, q[1]); }
@@ -1268,7 +2556,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     const inset = TUNING.innerInset[0] + (TUNING.innerInset[1] - TUNING.innerInset[0]) * s * s * (3 - 2 * s);
     const fixedInset = mouthClosed() ? 0 : inset;
     const inner = lipRing(LIPS_INNER, INNER_FIXED, W, H, LIPS_OUTER, TUNING.lipInnerMeasure && !mouthClosed()
-      ? LIPS_INNER.map((_, j) => (lipInner.conf[j] >= 0.5 ? lipInner.t[j] : fixedInset)) : fixedInset);
+      ? LIPS_INNER.map((_, j) => Math.max(fixedInset, lipInner.conf[j] >= 0.5 ? lipInner.t[j] : fixedInset)) : fixedInset);
     for (let i = 0; i < 20; i++) { innerRingPx[2 * i] = inner[i][0]; innerRingPx[2 * i + 1] = inner[i][1]; }
     if (!mouthClosed()) {
       // Open mouth: the inner curve is a hole (teeth, tongue) in both.
@@ -1314,6 +2602,8 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
   for (const e of EYES) for (let j = 1; j < e.contour.length - 1; j++) EYE_HOLE_TRIANGLES.push(e.contour[0], e.contour[j], e.contour[j + 1]);
   const eyeCanvas = document.createElement('canvas');
   const eyeCtx = eyeCanvas.getContext('2d');
+  const browCanvas = document.createElement('canvas');
+  const browCtx = browCanvas.getContext('2d');
   const eyeRect = [0, 0, 1, 1];
   // Deterministic per-strand jitter: the same lash keeps its length and angle every frame.
   function seeded(i) { const x = Math.sin(i * 12.9898 + 4.1) * 43758.5453; return x - Math.floor(x); }
@@ -1321,6 +2611,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
   // (three just below the lower line toward the lid, three above the upper line on the forehead), the head
   // and tail, and the mean brow height in pixels. Landmarks only; no camera read here.
   const browSkin = new Float32Array(24), browHead = new Float32Array(4), browTail = new Float32Array(4);
+  const browUp = new Float32Array(4); // per brow: UV step of one brow-height toward the forehead (bang continuity)
   function browGuides(W, H) {
     let height = 0;
     const P = (i) => [sx[i] * W, sy[i] * H];
@@ -1341,21 +2632,22 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
       }
       browHead[k * 2] = head[0] / W; browHead[k * 2 + 1] = head[1] / H;
       browTail[k * 2] = tail[0] / W; browTail[k * 2 + 1] = tail[1] / H;
+      browUp[k * 2] = (nU[0] * bH) / W; browUp[k * 2 + 1] = (nU[1] * bH) / H;
       height += bH / 2;
     }
-    return { skin: browSkin, head: browHead, tail: browTail, height };
+    return { skin: browSkin, head: browHead, tail: browTail, up: browUp, height };
   }
   // ── Lid fit: find the lash line in the camera pixels of each eye (offsets from the lid points, eye widths) ──
   const lidCanvas = document.createElement('canvas');
   const lidCtx = lidCanvas.getContext('2d', { willReadFrequently: true });
   let lidLum = new Float32Array(128 * 128);
   function newLidSide() {
-    return { x: new Float32Array(9), dx: new Float32Array(9), conf: new Float32Array(9), ready: false, active: false };
+    return { x: new Float32Array(9), dx: new Float32Array(9), conf: new Float32Array(9), ready: false, active: false, offS: 0, measured: false };
   }
   const lidFit = [{ up: newLidSide(), low: newLidSide(), t: 0 }, { up: newLidSide(), low: newLidSide(), t: 0 }];
   const lidHud = ['-', '-'];
   let lidFitMs = 0;
-  function resetLidFit() { for (const f of lidFit) { f.up.ready = false; f.low.ready = false; f.t = 0; } }
+  function resetLidFit() { for (const f of lidFit) { f.up.ready = false; f.low.ready = false; f.up.measured = false; f.low.measured = false; f.t = 0; } }
   // Luminance (0..255) of the crop around one eye; the crop is read from the video frame once per eye per frame.
   function readEyeCrop(pts, eyeW, W, H) {
     const L = TUNING.lidFit;
@@ -1383,9 +2675,15 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
   // edge inside [lo, hi]. Upper line (rise = true): dark to bright going up, the top of the dark iris / lash band where
   // the lid skin starts (measured on LaPa: at the eye centre the iris is dark right below the lid point). Lower line:
   // bright to dark going down, where the sclera ends. Weak edges get a low confidence. Offsets are blended with the
-  // neighbours and a prior, then One Euro filtered. enabled = false eases back to the prior.
+  // neighbours and a prior, then One Euro filtered. enabled = false keeps the last measured line for holdS (11-07: a
+  // turned head used to drop back to the prior, which floats above a hooded lid), then eases back to the prior.
   function fitLidSide(side, pts, outDir, eyeW, crop, enabled, prior, lo, hi, trust, dt, rise) {
     const L = TUNING.lidFit, n = pts.length, M = L.samples;
+    if (enabled && crop) side.offS = 0;
+    else {
+      side.offS += dt;
+      if (side.ready && side.measured && side.offS < L.holdS) { side.active = false; side.conf.fill(0); return side.x; }
+    }
     const raw = new Float32Array(n), conf = new Float32Array(n), prof = new Float32Array(M);
     if (enabled && crop) {
       for (let i = 1; i < n - 1; i++) {
@@ -1442,6 +2740,9 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     }
     side.ready = true;
     side.active = enabled && !!crop;
+    let confSum = 0;
+    for (let i = 0; i < n; i++) confSum += conf[i];
+    if (side.active && confSum / n > 0.15) side.measured = true;   // a real edge was read (not just the prior)
     return side.x;
   }
   // Moves the 9 upper and 9 lower lid points to the camera's lash line. Returns new arrays; the landmarks stay put.
@@ -1533,11 +2834,20 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     x0 -= pad; x1 += pad; y0 -= pad; y1 += pad;
     const srcW = x1 - x0, srcH = y1 - y0;
     if (srcW < 16 || srcH < 8) return false;
-    const cw = Math.min(TUNING.eyeCanvasPx, Math.ceil(srcW)), ch = Math.max(4, Math.ceil((cw * srcH) / srcW));
+    const eyeScale = (fps === 0 || fps >= TUNING.lookSkinMinFps) ? TUNING.eyeCanvasScale : TUNING.eyeCanvasScaleLow;
+    const cw = Math.min(TUNING.eyeCanvasPx, Math.ceil(srcW * eyeScale)), ch = Math.max(4, Math.ceil((cw * srcH) / srcW));
     if (eyeCanvas.width !== cw || eyeCanvas.height !== ch) { eyeCanvas.width = cw; eyeCanvas.height = ch; }
+    const sideCanvas = !!(browPaint || mascara);   // 11-16: R of the brow canvas carries the lash glint, G the brow
+    if (sideCanvas && (browCanvas.width !== cw || browCanvas.height !== ch)) { browCanvas.width = cw; browCanvas.height = ch; }
     const k = cw / srcW;
     const map = (q) => [(q[0] - x0) * k, (q[1] - y0) * k];
-    const path = (pts) => { eyeCtx.beginPath(); pts.map(map).forEach((q, i) => (i ? eyeCtx.lineTo(q[0], q[1]) : eyeCtx.moveTo(q[0], q[1]))); };
+    const pathOn = (ctx, pts) => { ctx.beginPath(); pts.map(map).forEach((q, i) => (i ? ctx.lineTo(q[0], q[1]) : ctx.moveTo(q[0], q[1]))); };
+    const path = (pts) => pathOn(eyeCtx, pts);
+    if (sideCanvas) {
+      browCtx.globalCompositeOperation = 'source-over'; browCtx.globalAlpha = 1;
+      browCtx.fillStyle = '#000'; browCtx.fillRect(0, 0, cw, ch);
+      browCtx.globalCompositeOperation = 'lighter';
+    }
     const c = eyeCtx;
     c.globalCompositeOperation = 'source-over'; c.globalAlpha = 1;
     c.fillStyle = '#000'; c.fillRect(0, 0, cw, ch);
@@ -1558,7 +2868,9 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
       // The far eye of a turned head is foreshortened; fade both with the eye's facing.
       const fade = clamp((meshNrm[e.center * 3 + 2] - 0.15) / 0.35, 0, 1);
       if (fade <= 0) continue;
-      if (liner) {
+      // 11-16 (user: lashes should sit on the eye): the camera lash-line fit used to run only with a liner, so a
+      // mascara-only look grew its strands from the raw MediaPipe lid points, which can float off the real lash line.
+      if (liner || mascara) {
         const fit = fitLidLine(EYE_LINES.indexOf(e), e, up, low, eyeW, nUp, fade, W, H, nowMs);
         up = fit.up; low = fit.low;
         outer = up[0]; inner = up[up.length - 1];
@@ -1579,7 +2891,8 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
           const t = 1 - j / (nC - 1); // 1 at the outer corner
           const th = Math.max(thickOuter * (innerShare + (1 - innerShare) * Math.pow(t, taper)), floorPx);
           const q = curve[j];
-          bottom.push(q);
+          // 11-16: the lower edge sits a hair inside the fitted line so no skin strip is left between liner and lash roots.
+          bottom.push([q[0] - nUp[0] * eyeW * TUNING.linerRootInset * t, q[1] - nUp[1] * eyeW * TUNING.linerRootInset * t]);
           top.push([q[0] + nUp[0] * th, q[1] + nUp[1] * th]);
         }
         const ang = (g.angle * Math.PI) / 180;
@@ -1588,10 +2901,21 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         const wdir = [axis[0] * Math.cos(ang) + nUp[0] * Math.sin(ang), axis[1] * Math.cos(ang) + nUp[1] * Math.sin(ang)];
         const tip = len > 0.5 ? [outer[0] + wdir[0] * len, outer[1] + wdir[1] * len] : null;
         const ring = bottom.slice().reverse();
-        if (tip) ring.push(tip);
-        for (let j = 0; j < top.length; j++) ring.push(top[j]);
         c.fillStyle = '#f00';
-        path(ring);
+        const lookTaper = profileGain(liner, 'linerTaper', 1);
+        if (tip && lookTaper > 0.001) {
+          path(ring);
+          const q = (base, along, above) => map([base[0] + wdir[0] * along + nUp[0] * above, base[1] + wdir[1] * along + nUp[1] * above]);
+          const a = q(outer, len * 0.36, 0), b = q(tip, -len * 0.18, 0), t = map(tip);
+          c.bezierCurveTo(a[0], a[1], b[0], b[1], t[0], t[1]);
+          const d = q(tip, -len * 0.32, eyeW * 0.012), e2 = q(top[0], len * 0.3, 0), end = map(top[0]);
+          c.bezierCurveTo(d[0], d[1], e2[0], e2[1], end[0], end[1]);
+          for (let j = 1; j < top.length; j++) { const p = map(top[j]); c.lineTo(p[0], p[1]); }
+        } else {
+          if (tip) ring.push(tip);
+          for (let j = 0; j < top.length; j++) ring.push(top[j]);
+          path(ring);
+        }
         c.closePath();
         c.fill();
         // Optional lower liner (linerLower): a band along the lower lid that grows from nothing at the inner
@@ -1623,6 +2947,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
       }
       if (browPaint) {
         // Landmarks stay put. Fill slides a fixed distance toward the lid. No per-frame camera read.
+        // Drawn on a side canvas so G stays mascara and A carries the brow (looks can wear both).
         const lower0 = e.brow.map(P);
         const upper0 = EYES[EYE_LINES.indexOf(e)].brow.slice().reverse().map(P);
         const lowC = centroid(lower0), upC = centroid(upper0);
@@ -1640,15 +2965,21 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         const vx = tail[0] - head[0], vy = tail[1] - head[1];
         const d2 = vx * vx + vy * vy || 1;
         const archT = clamp01(((arch[0] - head[0]) * vx + (arch[1] - head[1]) * vy) / d2);
-        const gB = c.createLinearGradient(h[0], h[1], t[0], t[1]);
+        const gB = browCtx.createLinearGradient(h[0], h[1], t[0], t[1]);
         const gStop = (d) => 'rgb(0,' + Math.round(clamp01(d) * 255) + ',0)';
         gB.addColorStop(0, gStop(EYEBROW_PRESET.headDensity));
         gB.addColorStop(archT, gStop(EYEBROW_PRESET.archDensity));
         gB.addColorStop(1, gStop(EYEBROW_PRESET.tailDensity));
-        c.fillStyle = gB;
-        path(lower.concat(upper));
-        c.closePath();
-        c.fill();
+        browCtx.globalAlpha = fade;
+        browCtx.fillStyle = gB;
+        pathOn(browCtx, lower.concat(upper));
+        browCtx.closePath();
+        browCtx.fill();
+        // 11-16 v2 (render: the upper hairs of the brow kept their black): the hair tint uses the person's own brow ring, not the
+        // shape dropped toward the eye, widened by a fifth of the brow height so the top and head hairs are inside. B channel.
+        browCtx.fillStyle = '#0000ff'; browCtx.strokeStyle = '#0000ff';
+        browCtx.lineJoin = 'round'; browCtx.lineWidth = Math.max(1, EYEBROW_PRESET.ringWiden * browH * k);
+        pathOn(browCtx, lower0.concat(upper0)); browCtx.closePath(); browCtx.fill(); browCtx.stroke();
       }
       const ip = shadow && shadow.geometry && shadow.geometry.innerPoint;
       if (ip) {
@@ -1662,71 +2993,238 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         c.fillStyle = g2;
         c.beginPath(); c.arc(ctr[0], ctr[1], rr, 0, Math.PI * 2); c.fill();
       }
+      const lookPearl = profileGain(shadow, 'underEyePearl', 1);
+      if (lookPearl > 0.001 && ip) {
+        // Narrow feathered band follows the lower lash line; no red secondary shadow or fixed screen ellipse.
+        const curve = openSpline(low.slice().reverse(), 6);
+        c.lineCap = 'round'; c.lineJoin = 'round'; c.strokeStyle = '#00f';
+        for (let pass = 0; pass < 3; pass++) {
+          c.lineWidth = eyeW * k * (0.055 - pass * 0.014);
+          for (let j = 1; j < curve.length; j++) {
+            const t = j / (curve.length - 1);
+            const feather = smooth01(0.08, 0.28, t) * (1 - smooth01(0.7, 0.94, t));
+            c.globalAlpha = fade * lookPearl * feather * (0.13 + pass * 0.09);
+            const p0 = map([curve[j-1][0] - nUp[0]*eyeW*0.045, curve[j-1][1] - nUp[1]*eyeW*0.045]);
+            const p1 = map([curve[j][0] - nUp[0]*eyeW*0.045, curve[j][1] - nUp[1]*eyeW*0.045]);
+            c.beginPath(); c.moveTo(p0[0],p0[1]); c.lineTo(p1[0],p1[1]); c.stroke();
+          }
+        }
+        c.globalAlpha = fade;
+      }
       if (mascara) {
         const mg = Object.assign({ length: 1, thickness: 1 }, mascara.geometry || {});
         const lengthen = (0.75 + 0.5 * clamp01(mascara.intensity)) * clamp(mg.length, 0.5, 2.5);
-        const nLash = clamp(Math.round(TUNING.lashCount * mg.thickness), 12, 72);
+        // 11-09: a look can carry its own lash shape, read from the look video's close-ups (research/lash_ref/looks.json).
+        // Every field is optional; unset keeps the global TUNING default, so older looks draw as before.
+        const nLash = mg.lashCount ? clamp(Math.round(mg.lashCount), 6, 40) : clamp(Math.round(TUNING.lashCount * mg.thickness), 8, 24);
+        const lashSweepK = mg.lashSweep != null ? clamp(mg.lashSweep, 0, 1.2) : TUNING.lashSweep;   // 0 = straight (a comb)
+        const lashClumpK = mg.lashClump != null ? clamp(mg.lashClump, 0, 0.5) : TUNING.lashClump;   // tip pull toward the 3-strand group
+        const lashFanDeg = mg.lashFan != null ? clamp(mg.lashFan, 0, 90) : 62;                        // spread over the lid, degrees (0 = parallel)
+        const lashJitterK = mg.lashJitter != null ? clamp(mg.lashJitter, 0, 1.5) : 1;                 // 0 = evenly spaced, same length
+        const lowerLenK = mg.lowerLen != null ? clamp(mg.lowerLen, 0, 4) : 1;                         // lower lash length multiple
+        const lowerAlphaK = mg.lowerAlpha != null ? clamp(mg.lowerAlpha, 0, 4) : 1;                   // lower lash opacity multiple
+        const lashWidthK = mg.lashWidth != null ? clamp(mg.lashWidth, 0.4, 2) : 1;                   // strand root width multiple
+        const bunchLenK = mg.falseLashLen != null ? clamp(mg.falseLashLen, 0.5, 2) : 1;              // attached bunch length multiple
         c.strokeStyle = '#0f0'; c.lineCap = 'round'; c.lineJoin = 'round';
+        // 11-08 video: the far eye of a turned head kept its liner but lost its lashes (both used one fade over 0.35 of facing).
+        // Lashes stand off the lid, so they stay readable at a steeper angle than the liner: their own, shorter fade span.
+        const lashFade = clamp((meshNrm[e.center * 3 + 2] - 0.15) / TUNING.lashFadeSpan, 0, 1);
+        c.globalAlpha = lashFade;
         // Open eye: lashes rise from the margin and curl up. Closed: they hang down over the lid.
         const gap = dist(lerp(up[3], up[5], 0.5), lerp(low[3], low[5], 0.5)) / eyeW;
-        const openness = clamp((gap - 0.06) / 0.18, 0, 1);
+        // 11-08: the lid gap alone cannot tell a squint from a blink; the blendshape can. The smaller of the two wins.
+        const openness = Math.min(clamp((gap - 0.06) / 0.18, 0, 1), blinkOpenness(EYE_LINES.indexOf(e)));
         const lashUp = [nUp[0] * (2 * openness - 1), nUp[1] * (2 * openness - 1)];
         const lashUpLen = Math.hypot(lashUp[0], lashUp[1]) || 1;
         const lu = Math.abs(2 * openness - 1) < 0.2 ? [-nUp[0], -nUp[1]] : [lashUp[0] / lashUpLen, lashUp[1] / lashUpLen];
-        // A strand: thick root half, thin tip (mascara coats the base), with the tip pulled toward
-        // its clump. Front view foreshortens lashes, so they read short.
-        const strand = (root, dir, curl, L, w, pull) => {
-          const mid = [root[0] + dir[0] * 0.5 * L, root[1] + dir[1] * 0.5 * L];
-          const end = [root[0] + dir[0] * L + curl[0] * 0.35 * L + pull[0], root[1] + dir[1] * L + curl[1] * 0.35 * L + pull[1]];
-          const r = map(root), m = map(mid), e2 = map(end), cc = map(lerp(mid, end, 0.3));
-          c.lineWidth = Math.max(0.8, w * k);
-          c.beginPath(); c.moveTo(r[0], r[1]); c.lineTo(m[0], m[1]); c.stroke();
-          c.lineWidth = Math.max(0.5, 0.45 * w * k);
-          c.beginPath(); c.moveTo(m[0], m[1]); c.quadraticCurveTo(cc[0], cc[1], e2[0], e2[1]); c.stroke();
+        // ── Lash generator v2 (11-16, after several parameter-only rounds failed). Three structural changes, not value tweaks:
+        //  1) two-stage strand: a short, thick, dark ROOT stage that leaves the lid almost head-on (seen from the front a curled
+        //     lash's base is foreshortened into a dense dark line on the lid), then the CURL stage that turns up and out and
+        //     tapers to nothing. Root direction and tip direction differ, so the strand sits on the lid and curls.
+        //  2) volume = micro clusters: 1-3 strands per anchor (look thickness), small root / angle / length differences, tips
+        //     pulled toward the cluster by lashClump. The strand width is not raised.
+        //  3) darkness: the shader gives a strand's core its own coverage (uLashCore), so a lash is no longer capped at ~60 %
+        //     grey by the look's coverage (that cap is why width / length changes never showed on the phone).
+        // Every random value is fixed by the strand index (seeded), nothing is regenerated per frame.
+        const lookCurl = profileGain(mascara, 'lashCurl', 1);
+        const LASH_SEG = 9;
+        const lashSpacePx = (eyeW * k * 0.95) / Math.max(1, nLash - 1);
+        const lashRootPx = Math.max(0.9, eyeW * TUNING.lashWidth * lashWidthK * k, TUNING.lashMinPx * k);
+        const widthShrink = clamp(lashSpacePx / (2.2 * lashRootPx), 0.85, 1);
+        eyeDbg.lashShrink = widthShrink;
+        const unit = (d) => { const n = Math.hypot(d[0], d[1]) || 1; return [d[0] / n, d[1] / n]; };
+        const rot = (d, th) => [d[0] * Math.cos(th) + axis[0] * Math.sin(th), d[1] * Math.cos(th) + axis[1] * Math.sin(th)];
+        // root, root direction, tip direction, length, root width (video px), darkness 0..1, glint 0..1, keep width (no shrink)
+        const lash = (root, rootDir, tipDir, L, w, dark, glint, keepW, rootStage) => {
+          const rs = rootStage == null ? TUNING.lashRootStage : rootStage;
+          const P1 = [root[0] + rootDir[0] * rs * L, root[1] + rootDir[1] * rs * L];
+          const C = [P1[0] + rootDir[0] * 0.3 * L, P1[1] + rootDir[1] * 0.3 * L];
+          const P3 = [P1[0] + tipDir[0] * (1 - rs) * L, P1[1] + tipDir[1] * (1 - rs) * L];
+          const at = (t) => {
+            if (t <= rs) return lerp(root, P1, t / rs);
+            const q = (t - rs) / (1 - rs), a2 = 1 - q;
+            return [a2 * a2 * P1[0] + 2 * a2 * q * C[0] + q * q * P3[0], a2 * a2 * P1[1] + 2 * a2 * q * C[1] + q * q * P3[1]];
+          };
+          const wPx = Math.max(w * k, TUNING.lashMinPx * Math.min(1, w / (eyeW * TUNING.lashWidth)) * k) * (keepW ? 1 : widthShrink);
+          const halfW = (t) => 0.5 * Math.max(0.9, wPx) * (t <= rs ? 1 : Math.pow(Math.max(0, 1 - Math.pow((t - rs) / (1 - rs), 1.6)), 0.8));
+          const pts = [];
+          for (let s2 = 0; s2 <= LASH_SEG; s2++) pts.push(map(at(s2 / LASH_SEG)));
+          for (let s2 = 0; s2 < LASH_SEG; s2++) {
+            const t0 = s2 / LASH_SEG, t1 = (s2 + 1) / LASH_SEG;
+            const a0 = pts[s2], a1 = pts[s2 + 1];
+            const nn = unit([-(a1[1] - a0[1]), a1[0] - a0[0]]);
+            const h0 = halfW(t0), h1 = halfW(t1);
+            const tm = clamp01(((t0 + t1) * 0.5 - TUNING.lashRootHold) / (1 - TUNING.lashRootHold));
+            c.fillStyle = 'rgb(0,' + Math.round(255 * clamp01(dark) * (1 - TUNING.lashTipFade * tm)) + ',0)';
+            c.beginPath();
+            c.moveTo(a0[0] + nn[0] * h0, a0[1] + nn[1] * h0); c.lineTo(a1[0] + nn[0] * h1, a1[1] + nn[1] * h1);
+            c.lineTo(a1[0] - nn[0] * h1, a1[1] - nn[1] * h1); c.lineTo(a0[0] - nn[0] * h0, a0[1] - nn[1] * h0);
+            c.closePath(); c.fill();
+          }
+          // Glint: a thin light line along the upper edge of the curl bend, on the R of the brow canvas (shader adds room light).
+          if (glint > 0 && TUNING.lashGloss > 0) {
+            browCtx.lineCap = 'round'; browCtx.lineWidth = Math.max(0.5, 0.35 * lashRootPx);
+            browCtx.strokeStyle = 'rgb(' + Math.round(255 * clamp01(glint)) + ',0,0)';
+            browCtx.globalAlpha = clamp01(c.globalAlpha);
+            browCtx.beginPath();
+            for (let s3 = 0; s3 <= 5; s3++) {
+              const tg = rs + (0.45 * s3) / 5, a3 = map(at(tg)), b3 = map(at(Math.min(1, tg + 0.05)));
+              let gn = unit([-(b3[1] - a3[1]), b3[0] - a3[0]]);
+              if (gn[0] * nUp[0] + gn[1] * nUp[1] < 0) gn = [-gn[0], -gn[1]];
+              const gx = a3[0] + gn[0] * 0.8, gy = a3[1] + gn[1] * 0.8;
+              if (s3) browCtx.lineTo(gx, gy); else browCtx.moveTo(gx, gy);
+            }
+            browCtx.stroke();
+          }
         };
-        const along = (pts, u) => {
-          const f = u * (pts.length - 1), j = Math.min(pts.length - 2, Math.floor(f));
-          return lerp(pts[j], pts[j + 1], f - j);
+        // Strand roots sit at a fixed share (u) of the lid curve's ARC LENGTH (11-08), on the same curve the liner follows.
+        const arcAt = (pts) => {
+          const curve = openSpline(pts, 6), cum = [0];
+          for (let i = 1; i < curve.length; i++) cum.push(cum[i - 1] + dist(curve[i - 1], curve[i]));
+          const total = cum[cum.length - 1] || 1;
+          return (u) => {
+            const want = clamp(u, 0, 1) * total;
+            let j = 1;
+            while (j < cum.length - 1 && cum[j] < want) j++;
+            const span = cum[j] - cum[j - 1] || 1;
+            return lerp(curve[j - 1], curve[j], clamp((want - cum[j - 1]) / span, 0, 1));
+          };
         };
-        // Upper lashes inner (u = 0) → outer corner (u = 1): uneven spacing, fanning outward,
-        // longest past the middle, tips gathered in clumps of about three.
-        const upIn = up.slice().reverse(), lowIn = low.slice().reverse();
-        const nUpper = nLash;
-        const tips = [];
-        for (let i = 0; i < nUpper; i++) {
-          const u = clamp(0.06 + (0.94 * (i + 0.6 * (seeded(i + 300) - 0.5))) / (nUpper - 1), 0.04, 1);
-          const th = ((u - 0.35) * 50 * Math.PI) / 180 + (seeded(i) - 0.5) * 0.3;
-          const dir = [lu[0] * Math.cos(th) + axis[0] * Math.sin(th), lu[1] * Math.cos(th) + axis[1] * Math.sin(th)];
-          const L = eyeW * TUNING.lashLength * lengthen * (0.5 + 0.5 * Math.sin(Math.PI * Math.min(1, u * 1.15))) * (0.8 + 0.4 * seeded(i + 100));
-          tips.push({ root: along(upIn, u), dir, L });
+        // 2.5D for a turned head (11-08): the eye loses width as it faces away, the lashes' height does not.
+        const facing = clamp(meshNrm[e.center * 3 + 2], 0, 1);
+        const turn = clamp((TUNING.lashTurnFrom - facing) / 0.4, 0, 1);
+        const upStretch = 1 + turn * (1 / clamp(facing, TUNING.lashFacingMin, 1) - 1);
+        const nxy = Math.hypot(meshNrm[e.center * 3], meshNrm[e.center * 3 + 1]) || 1;
+        const leanDir = [(-meshNrm[e.center * 3] / nxy) * TUNING.lashYawLean * turn, (-meshNrm[e.center * 3 + 1] / nxy) * TUNING.lashYawLean * turn];
+        const sweep = (u) => lashSweepK * (0.25 + clamp01(u));
+        const bend = (curl, u, k2) => [curl[0] + axis[0] * sweep(u) * k2, curl[1] + axis[1] * sweep(u) * k2];
+        const lean = (d) => {
+          const ax = d[0] * axis[0] + d[1] * axis[1];
+          const along = [axis[0] * ax, axis[1] * ax], across = [d[0] - along[0], d[1] - along[1]];
+          return [along[0] + across[0] * upStretch + leanDir[0], along[1] + across[1] * upStretch + leanDir[1]];
+        };
+        const arcUp = arcAt(up.slice().reverse()), arcLow = arcAt(low.slice().reverse());
+        // Zones (inner 0..0.25, middle, outer 0.75..1): extra outward curl of the tip, degrees.
+        const zoneCurl = (u) => (u < 0.25 ? TUNING.lashZoneCurl[0] : u < 0.75 ? TUNING.lashZoneCurl[1] : TUNING.lashZoneCurl[2]) * Math.PI / 180;
+        const curlK = 0.5 + 0.5 * lookCurl;
+        // Micro-cluster size from the look density, capped by the total (render 11-16: 22 anchors x 3 = 66 strands fused into a black block).
+        const perAnchor = clamp(Math.round((TUNING.lashTotal * clamp(mg.thickness, 0.4, 1.5)) / nLash), 1, 3);
+        eyeDbg.lashStrands = nLash * perAnchor;
+        for (let i = 0; i < nLash; i++) {
+          const u = clamp(0.06 + (0.94 * (i + 0.6 * lashJitterK * (seeded(i + 300) - 0.5))) / (nLash - 1), 0.04, 1);
+          const th = ((u - 0.4) * lashFanDeg * Math.PI) / 180 + (seeded(i) - 0.5) * 0.22 * lashJitterK;
+          // Root stage: up the lid at half the fan angle (the base of a lash leaves the lid nearly straight).
+          const rootDir = unit(lean(rot(lu, th * 0.5)));
+          // Curl stage: the full fan plus the zone's outward curl and the look's sweep toward the outer corner.
+          const tipDir = unit(lean(bend(rot(lu, th + zoneCurl(u) * curlK), u, 0.6 * curlK)));
+          const prof0 = 0.45 + 0.55 * smooth01(0, 0.7, Math.min(1, u)) + (u > 0.75 ? 0.08 : 0);
+          const prof = 1 - (1 - prof0) * clamp01(lashJitterK);
+          const wisp = seeded(i + 500) > 0.8 ? 1.15 : 1;
+          const L = eyeW * TUNING.lashLength * lengthen * prof * (1 + (0.78 + 0.34 * seeded(i + 100) - 1) * lashJitterK) * (lashJitterK < 0.5 ? 1 : wisp);
+          const r0 = arcUp(u);
+          const root = [r0[0] - nUp[0] * eyeW * TUNING.lashRootInset, r0[1] - nUp[1] * eyeW * TUNING.lashRootInset];
+          const w = eyeW * TUNING.lashWidth * lashWidthK;
+          const ownTip = [root[0] + tipDir[0] * L, root[1] + tipDir[1] * L];
+          for (let m = 0; m < perAnchor; m++) {
+            if (m === 0) { lash(root, rootDir, tipDir, L, w, 0.75 + 0.2 * seeded(i + 700), 0.35 + 0.5 * seeded(i + 800), false); continue; }
+            // Cluster mates: root a little to either side along the lid, a few degrees apart, shorter, tip pulled to the main tip.
+            const sgn = m === 1 ? -1 : 1, off = sgn * eyeW * 0.012 * (0.6 + 0.4 * seeded(i * 7 + m));
+            const rm = [root[0] + axis[0] * off, root[1] + axis[1] * off];
+            const Lm = L * (0.78 + 0.14 * seeded(i * 11 + m));
+            let td = unit(rot(tipDir, sgn * 0.1 * (0.5 + seeded(i * 13 + m))));
+            const tipM = [rm[0] + td[0] * Lm, rm[1] + td[1] * Lm];
+            const pullK = clamp01(lashClumpK * clamp01(mascara.intensity) * 2);
+            td = unit([tipM[0] + (ownTip[0] - tipM[0]) * pullK - rm[0], tipM[1] + (ownTip[1] - tipM[1]) * pullK - rm[1]]);
+            lash(rm, rootDir, td, Lm, w * 0.8, 0.6 + 0.2 * seeded(i * 17 + m), 0, false);
+          }
         }
-        for (let i = 0; i < nUpper; i++) {
-          const g = Math.floor(i / 3) * 3, gEnd = Math.min(nUpper, g + 3);
-          let cx = 0, cy = 0;
-          for (let j = g; j < gEnd; j++) { cx += tips[j].root[0] + tips[j].dir[0] * tips[j].L; cy += tips[j].root[1] + tips[j].dir[1] * tips[j].L; }
-          cx /= gEnd - g; cy /= gEnd - g;
-          const t0 = tips[i], own = [t0.root[0] + t0.dir[0] * t0.L, t0.root[1] + t0.dir[1] * t0.L];
-          const pull = [(cx - own[0]) * 0.5 * clamp01(mascara.intensity), (cy - own[1]) * 0.5 * clamp01(mascara.intensity)];
-          strand(t0.root, t0.dir, lu, t0.L, eyeW * TUNING.lashWidth, pull);
-        }
-        // Lower lashes: few, short, faint, pointing down (only when the eye is open).
-        c.globalAlpha = fade * 0.5 * openness;
-        const nLow = mg.lower === false ? 0 : Math.round(nLash / 3);
+        // Lower lashes (11-16 v2): their own settings (TUNING.lower), apart from the upper ones, and visible on a phone (they were
+        // ~3 px long at ~20 % darkness). Longer and darker toward the outer corner.
+        const LW = TUNING.lower;
+        c.globalAlpha = clamp01(lashFade * Math.min(1, LW.alpha * lowerAlphaK) * openness);
+        const nLow = mg.lower === false ? 0 : mg.lowerCount != null ? clamp(Math.round(mg.lowerCount), 0, 12) : Math.min(8, Math.round(nLash / 3));
         for (let i = 0; i < nLow && openness > 0; i++) {
-          const u = 0.3 + (0.65 * (i + 0.5 * (seeded(i + 400) - 0.5))) / (nLow - 1);
+          const u = 0.3 + (0.65 * (i + 0.5 * (seeded(i + 400) - 0.5))) / Math.max(1, nLow - 1);
           const th = ((u - 0.4) * 40 * Math.PI) / 180;
-          const dir = [-nUp[0] * Math.cos(th) + axis[0] * Math.sin(th), -nUp[1] * Math.cos(th) + axis[1] * Math.sin(th)];
-          const L = eyeW * TUNING.lashLength * TUNING.lowerLash * lengthen * (0.7 + 0.3 * seeded(i + 200));
-          strand(along(lowIn, u), dir, [-nUp[0], -nUp[1]], L, 0.7 * eyeW * TUNING.lashWidth, [0, 0]);
+          const down = [-nUp[0], -nUp[1]];
+          const rootDir = unit(lean(rot(down, th * 0.5)));
+          const tipDir = unit(lean(bend(rot(down, th), u, 0.3)));
+          const L = eyeW * TUNING.lashLength * LW.length * lowerLenK * lengthen * (0.75 + 0.5 * u) * (0.85 + 0.3 * seeded(i + 200));
+          const rl = arcLow(u), insL = eyeW * LW.inset;
+          lash([rl[0] + nUp[0] * insL, rl[1] + nUp[1] * insL], rootDir, tipDir, L, LW.width * eyeW * TUNING.lashWidth * lashWidthK, 0.7 + 0.3 * u, 0, true, LW.rootStage);
+        }
+        c.globalAlpha = lashFade;
+        // The attached bunches below keep their own geometry from the look video; they draw with the same two-stage strand.
+        const strand = (root, dir, curl, L, w) => lash(root, dir, unit([dir[0] + curl[0] * 0.6, dir[1] + curl[1] * 0.6]), L, w, 1, 0, false);
+        // Attached lashes from the look video: bunches of strands, tips gathered by converge (A-shape).
+        if (Array.isArray(mg.falseLash)) {
+          for (const cl of mg.falseLash) {
+            const isLower = cl.edge === 'lower';
+            if (isLower && openness <= 0) continue;
+            c.globalAlpha = isLower ? lashFade * 0.85 * openness : lashFade;
+            const arcEdge = isLower ? arcLow : arcUp;
+            const n = clamp(Math.round(cl.strands), 1, 8);
+            for (let j = 0; j < n; j++) {
+              const t = n > 1 ? j / (n - 1) - 0.5 : 0;
+              const uu = clamp(cl.u + t * cl.spread, 0.04, 1);
+              const thBase = isLower ? ((uu - 0.4) * 40 * Math.PI) / 180 : ((uu - 0.35) * 50 * Math.PI) / 180;
+              const th = thBase + t * (0.25 - 0.55 * clamp01(cl.converge));
+              const base = isLower ? [-nUp[0], -nUp[1]] : lu;
+              const dir = lean([base[0] * Math.cos(th) + axis[0] * Math.sin(th), base[1] * Math.cos(th) + axis[1] * Math.sin(th)]);
+              const L = eyeW * TUNING.falseLashMm * bunchLenK * clamp(cl.mm, 3, 16) * (0.94 + 0.12 * seeded(j + 600 + Math.round(cl.u * 100)));
+              const curl = bend([base[0] * clamp(cl.lift, 0, 1.5), base[1] * clamp(cl.lift, 0, 1.5)], uu, isLower ? 0.5 : 1);
+              const rt = arcEdge(uu), ins = isLower ? -0.7 * eyeW * TUNING.lashRootInset : eyeW * TUNING.lashRootInset;
+              strand([rt[0] - nUp[0] * ins, rt[1] - nUp[1] * ins], dir, curl, L, eyeW * TUNING.lashWidth * TUNING.falseLashWidth * lashWidthK * (isLower ? 0.7 : 1), [0, 0]);
+            }
+          }
         }
         // Lash line: the coated roots darken and thicken the upper lid margin (the most visible
         // mascara change at selfie distance).
-        c.globalAlpha = fade;
-        c.lineWidth = Math.max(1, 0.035 * eyeW * k);
+        c.globalAlpha = lashFade * TUNING.lashLineAlpha;
+        c.strokeStyle = '#0f0';
+        c.lineWidth = Math.max(0.6, TUNING.lashLineWidth * eyeW * k);
         path(up.slice(0, -1)); c.stroke();
+        // 11-16: a soft shade line along the fitted lower lid line, so the lower lashes grow out of a dense edge. It fades
+        // as the eye closes and is paler at the inner third.
+        if (openness > 0 && TUNING.lowerLineAlpha > 0) {
+          const lc = openSpline(low.slice().reverse(), 6);
+          c.lineCap = 'round'; c.lineWidth = Math.max(0.6, 0.010 * eyeW * k);
+          for (let j = 1; j < lc.length; j++) {
+            const tj = j / (lc.length - 1);
+            c.globalAlpha = clamp01(lashFade * TUNING.lowerLineAlpha * openness * (0.4 + 0.6 * smooth01(0, 0.3, tj)));
+            const a0 = map([lc[j - 1][0] + nUp[0] * eyeW * 0.004, lc[j - 1][1] + nUp[1] * eyeW * 0.004]);
+            const a1 = map([lc[j][0] + nUp[0] * eyeW * 0.004, lc[j][1] + nUp[1] * eyeW * 0.004]);
+            c.beginPath(); c.moveTo(a0[0], a0[1]); c.lineTo(a1[0], a1[1]); c.stroke();
+          }
+        }
+        c.globalAlpha = fade;
       }
     }
     c.globalAlpha = 1; c.globalCompositeOperation = 'source-over';
+    // The brow stays on its own canvas (green) and goes up as its own texture (uBrowTex). 11-06 /ar-debug: it used to be
+    // packed into this canvas's alpha with putImageData. A 2D canvas stores premultiplied colour, so every texel outside
+    // the brow (alpha 0) lost its liner (r) and mascara (g) on the phone WebView: no liner or lashes in any look with a
+    // brow, while desktop Chrome kept the colour (the headless repro showed them). This canvas now stays opaque.
     eyeRect[0] = x0 / W; eyeRect[1] = y0 / H; eyeRect[2] = srcW / W; eyeRect[3] = srcH / H;
     return true;
   }
@@ -1803,6 +3301,28 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         capNrm[k] = meshNrm[v * 3]; capNrm[k + 1] = meshNrm[v * 3 + 1]; capNrm[k + 2] = meshNrm[v * 3 + 2];
       }
     }
+    // Jawline skirt: each outline point and one pushed out along the outline's normal (pixels, away from the nose tip).
+    // aUv = (0 at the outline → 1 outside, ribbon weight × this side's turn fade, the same fade the mesh paint gets).
+    const skirt = Math.hypot((sx[234] - sx[454]) * W, (sy[234] - sy[454]) * H) * TUNING.jawSkirt;
+    const yaw = (sz[234] - sz[454]) / Math.max(1e-4, Math.abs(sx[234] - sx[454]));
+    for (let side = 0; side < 2; side++) {
+      const ids = JAW_SKIRT[side], vis = 1 - smooth01(0.08, 0.25, side ? -yaw : yaw);
+      for (let i = 0; i < NSK; i++) {
+        const v = ids[i], p = ids[Math.max(0, i - 1)], q = ids[Math.min(NSK - 1, i + 1)];
+        let nx = (sy[q] - sy[p]) * H, ny = -(sx[q] - sx[p]) * W;
+        const nl = Math.hypot(nx, ny) || 1; nx /= nl; ny /= nl;
+        if (nx * (sx[v] - sx[4]) * W + ny * (sy[v] - sy[4]) * H < 0) { nx = -nx; ny = -ny; }
+        const ox = sx[v] + (nx * skirt) / W, oy = sy[v] + (ny * skirt) / H;
+        for (let r = 0; r < 2; r++) {
+          const k = (side * NSK + i) * 2 + r;
+          jawPos[k * 3] = 1 - 2 * (r ? ox : sx[v]);
+          jawPos[k * 3 + 1] = 1 - 2 * (r ? oy : sy[v]);
+          jawPos[k * 3 + 2] = clamp(sz[v], -0.99, 0.99);
+          jawNrm[k * 3] = meshNrm[v * 3]; jawNrm[k * 3 + 1] = meshNrm[v * 3 + 1]; jawNrm[k * 3 + 2] = meshNrm[v * 3 + 2];
+          jawUv[k * 2] = r; jawUv[k * 2 + 1] = JAW_SKIRT_W[i] * vis;
+        }
+      }
+    }
   }
 
   // ── Scene / light estimation every 0.5 s (AR_SPEC 6-6-1) ─────────────
@@ -1861,14 +3381,16 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     skinColor: [0.42, 0.28, 0.22], colorSamples: 0, colorDelta: 1,
     snapColor: false, refSkinLab: null, blownFrac: 0, fitR2: 0, fitRel: 0,
     sh: [1, 0, 0, 0, 0, 0, 0, 0, 0], shDirectional: 0.5, shCond: 0, shUsed: false, colorEdgeW: 0,
+    trusted: null, trustedLostAt: 0,   // 6-1a: last trusted light colour (TUNING.lightTrustHold)
+    rawRb: 1, rawGm: 1,   // 11-19: unclamped background light estimate (red / blue, green / magenta) for the colour-light guidance
   };
   // What the shader is given. The estimates above change every 0.5 s (and snap on a big light change); applied as they are,
   // every layer covering the face (foundation most of all) stepped brighter or darker. The shown values glide instead.
   const shownLight = { color: [1, 1, 1], exposure: 1, skinMeanLum: TUNING.skinRefLum, dir: [0, 0.3, 0.95], strength: 1, conf: 0, sh: [1, 0, 0, 0, 0, 0, 0, 0, 0], t: 0 };
   function glideLight(now) {
     const w = clamp(light.colorConf, 0, 1);
-    const target = [1 + w * (light.color[0] - 1), 1 + w * (light.color[1] - 1), 1 + w * (light.color[2] - 1)];
-    const exposure = clamp(light.skinMeanLum / TUNING.skinRefLum, TUNING.exposureRange[0], TUNING.exposureRange[1]);
+    const target = TUNING.lightTrustHold && light.trusted ? light.trusted : [1 + w * (light.color[0] - 1), 1 + w * (light.color[1] - 1), 1 + w * (light.color[2] - 1)];
+    const exposure = exposureFor(light.skinMeanLum);
     const dt = shownLight.t ? (now - shownLight.t) / 1000 : Infinity;
     shownLight.t = now;
     const k = dt === Infinity ? 1 : 1 - Math.exp(-Math.max(0, dt) / TUNING.lightDisplaySec);
@@ -1897,6 +3419,43 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     const lab = linToLab([0, 1, 2].map((j) => clamp(light.skinColor[j] / lc[j], 0, 1)));
     post({ type: 'skin_tone', lab: lab.map((v) => Math.round(v * 10) / 10), conf: Math.round(w * 100) / 100 });
   }
+  // Viewport fractions include cover crop and pinch zoom; only the label crosses the bridge.
+  let poseEnabled = false, lastPoseHint = null, pendingPoseHint = null, poseSince = 0;
+  function clearPoseHint() {
+    pendingPoseHint = null; poseSince = 0;
+    if (lastPoseHint !== null) { lastPoseHint = null; post({ type: 'pose_hint', value: null }); }
+  }
+  function pickPoseHint(m, previous) {
+    const p = TUNING.pose;
+    if (m.height < (previous === 'closer' ? p.smallExit : p.small)) return 'closer';
+    if (m.clipped || m.height > (previous === 'farther' ? p.largeExit : p.large)) return 'farther';
+    if (Math.abs(m.yaw) > (previous === 'front' ? p.yawExit : p.yaw) ||
+        Math.abs(m.pitch) > (previous === 'front' ? p.pitchExit : p.pitch)) return 'front';
+    if (Math.abs(m.x) > (previous === 'center' ? p.edgeExit : p.edge) ||
+        Math.abs(m.y) > (previous === 'center' ? p.edgeExit : p.edge)) return 'center';
+    return null;
+  }
+  function postPoseHint(face, W, H, now) {
+    const vw = canvas.clientWidth, vh = canvas.clientHeight;
+    if (!vw || !vh) { clearPoseHint(); return; }
+    const scale = Math.max(vw / W, vh / H) * viewZoom;
+    const x = (i) => 0.5 + (face[i].x - 0.5) * W * scale / vw;
+    const y = (i) => 0.5 + (face[i].y - 0.5) * H * scale / vh;
+    const top = y(10), bottom = y(152), left = x(234), right = x(454);
+    const height = Math.abs(bottom - top);
+    // Ear depth difference approximates tan(yaw); nose position within forehead-to-chin approximates pitch.
+    const yaw = (face[234].z - face[454].z) / Math.max(0.0001, Math.abs(face[234].x - face[454].x));
+    const pitch = (y(1) - top) / Math.max(0.0001, bottom - top) - 0.55;
+    const clipped = top < 0 || bottom > 1 || Math.min(left, right) < 0 || Math.max(left, right) > 1;
+    const hint = pickPoseHint({ height, clipped, yaw, pitch, x: (left + right) / 2 - 0.5, y: (top + bottom) / 2 - 0.5 }, lastPoseHint);
+    if (!hint) { clearPoseHint(); return; }
+    if (hint === lastPoseHint) { pendingPoseHint = null; poseSince = 0; return; }
+    if (lastPoseHint !== null) { lastPoseHint = null; post({ type: 'pose_hint', value: null }); }
+    if (hint !== pendingPoseHint) { pendingPoseHint = hint; poseSince = now; return; }
+    if (now - poseSince >= TUNING.pose.debounceMs) {
+      lastPoseHint = hint; pendingPoseHint = null; post({ type: 'pose_hint', value: hint });
+    }
+  }
   let lastLightHint = undefined;
   function postLightHint() {
     let hint = null;
@@ -1905,6 +3464,334 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     if (hint === lastLightHint) return;
     lastLightHint = hint;
     post({ type: 'light_hint', value: hint });
+  }
+  // ── 11-19 Environment state: measures -> conditions with hysteresis -> one primary message (display rules in the app,
+  // hooks/useArEnvMessage). The shader never reads this state; correction keeps using light.* (analysis and guidance apart).
+  // Levels: degraded (works, accuracy limited) and ask (the user should change something); "auto" stays in the HUD only.
+  // Low light and a low light-estimate confidence are separate conditions ('dark' vs 'estimating' = the old 'low').
+  // Too close cuts the chin / brows off the frame, so it shares the first group with 'position' and wins on severity.
+  const ENV_GROUPS = [['position', 'tooClose'], ['blown', 'backlight', 'dark'], ['motion'], ['turn', 'tooFar'], ['unevenLight'],
+    ['warmLight', 'colorCast'], ['lightChanged'], ['estimating']];
+  const ENV_LEVEL = { position: 'ask', blown: 'ask', backlight: 'ask', dark: 'ask', motion: 'ask', turn: 'ask', tooClose: 'ask',
+    tooFar: 'ask', unevenLight: 'degraded', warmLight: 'degraded', colorCast: 'degraded', lightChanged: 'degraded', estimating: 'degraded' };
+  const envState = { on: {}, since: {}, sev: {}, evals: 0, sentKey: '', camHoldUntil: 0 };
+  let camSnapPending = false;
+  // A camera setting the page changed (step 3-a): see TUNING.env.camSettleMs.
+  // True while a camera setting change is settling (the hold plus its tail): light colour re-read every camResampleMs.
+  function camSettling(now) {
+    return now < envState.camHoldUntil + TUNING.env.camResampleTailMs;
+  }
+  function envCameraChanged(now) {
+    envState.camHoldUntil = now + TUNING.env.camSettleMs;
+    envRef.face = 0; envRef.ratio = 0; envRef.n = 0;
+    light.snapColor = true;
+    camSnapPending = true;
+  }
+  const envBg = { bits: null, w: 0, h: 0, at: -1 };   // last segmenter background (class 0) at the 128 px stats size
+  const envRef = { face: 0, ratio: 0, n: 0 };   // this session's settled face brightness and bg/face ratio
+  // 5-d: this session's settled skin brightness (light.skinMeanLum scale) the makeup exposure is measured against.
+  const expRef = { skin: 0, n: 0, lostAt: 0, rb: 0 };   // rb = 6-2a: bare-skin red / blue of the camera at the same settled moments
+  function exposureFor(skin) {
+    const base = (v) => clamp(v / TUNING.skinRefLum, TUNING.exposureRange[0], TUNING.exposureRange[1]);
+    if (expRef.n < 1 || !(skin < expRef.skin)) return base(skin);
+    return base(expRef.skin) * Math.max(TUNING.env.expRef.floor, skin / expRef.skin);
+  }
+  // Highlighter / lip pearl follows the same drop (1 = no reference or not darker than it).
+  function pearlExposure(skin) {
+    if (expRef.n < 1 || !(skin < expRef.skin)) return 1;
+    return Math.min(1, Math.max(TUNING.env.expRef.floor, skin / expRef.skin));
+  }
+  const envToneHist = new Float32Array(64);
+  const envM = { tone: { black: 0, mid: 0, white: 0, hl: 0, shadow: 0, key: 0, dr: 0, gamma: 0 }, outIds: [], prevExp: 0, prevColor: [1, 1, 1], faceLum: NaN, bgLum: NaN, frameLum: NaN, lr: 1, eyeFrac: 0, eyePx: 0, out: 0, yaw: 0, pitch: 0, rb: 1, gm: 1 };
+  const ENV_KEY_PTS = [33, 133, 263, 362, 70, 300, 61, 291, 0, 17, 152, 10];
+  // One condition: holds its enter test enterMs to switch on, its exit test exitMs to switch off (hysteresis + dwell).
+  function envStep(id, enter, exit, sev, now, enterMs) {
+    const E = TUNING.env;
+    const on = !!envState.on[id];
+    envState.sev[id] = sev;
+    if (on ? !exit : !enter) { envState.since[id] = -1; return on; }
+    if (!(envState.since[id] >= 0)) envState.since[id] = now;
+    if (now - envState.since[id] >= (on ? E.exitMs : (enterMs || E.enterMs))) { envState.on[id] = !on; envState.since[id] = -1; }
+    return !!envState.on[id];
+  }
+  // The background mask the last segmenter call left, scaled to the stats frame (so the backlight ratio follows every
+  // 0.5 s scene sample instead of the 1 s light-colour segmentation; no extra segmenter calls).
+  function envKeepBackground(cat, mw, mh) {
+    const sw = stats.width, sh = stats.height;
+    if (!sw || !sh) return;
+    if (!envBg.bits || envBg.bits.length !== sw * sh) envBg.bits = new Uint8Array(sw * sh);
+    for (let y = 0; y < sh; y++) {
+      const my = Math.floor((y * mh) / sh) * mw;
+      for (let x = 0; x < sw; x++) envBg.bits[y * sw + x] = cat[my + Math.floor((x * mw) / sw)] === 0 ? 1 : 0;
+    }
+    envBg.w = sw; envBg.h = sh; envBg.at = performance.now();
+  }
+  // Scene measures from the 128 px stats frame sampleScene already read (no extra getImageData).
+  function envMeasureScene(data, sw, sh, skinLum, skinIn, lumAt) {
+    let fs = 0, fn = 0, bs = 0, bn = 0, ls = 0, es = 0, hl = 0, shd = 0;
+    const bgOk = envBg.bits && envBg.w === sw && envBg.h === sh && performance.now() - envBg.at < 6000;
+    // 11-19 tone values (research/env_eval lapa_env_eval.tone_of): 64-bin histogram of gamma-encoded luma Y' (0..255).
+    const hist = envToneHist; hist.fill(0);
+    for (let i = 0, p = 0; i < sw * sh; i += 2, p = i * 4) {
+      const Y = lumOf(toLin(data[p] / 255), toLin(data[p + 1] / 255), toLin(data[p + 2] / 255));
+      fs += Y; fn++;
+      if (bgOk && envBg.bits[i]) { bs += Y; bn++; }
+      const yp = 0.2126 * data[p] + 0.7152 * data[p + 1] + 0.0722 * data[p + 2];
+      hist[Math.min(63, yp >> 2)]++;
+      ls += Math.log(Y + 1e-4); es += yp;
+      if (yp > 235) hl++; else if (yp < 16) shd++;
+    }
+    envM.frameLum = fn ? fs / fn : NaN;
+    if (fn) {
+      const pct = (q) => { let c = 0; for (let b = 0; b < 64; b++) { c += hist[b]; if (c >= q * fn) return (b + 0.5) * 4; } return 254; };
+      const t = envM.tone;
+      t.black = pct(0.02); t.mid = pct(0.5); t.white = pct(0.98);
+      t.hl = hl / fn; t.shadow = shd / fn;
+      t.key = Math.exp(ls / fn);
+      t.dr = Math.log2(Math.max(toLin(t.white / 255), 1e-4) / Math.max(toLin(t.black / 255), 1e-3));
+      const me = Math.min(Math.max(es / fn / 255, 1e-6), 0.999);
+      t.gamma = Math.log(Math.max(fs / fn, 1e-6)) / Math.log(me);
+    }
+    envM.bgLum = bn > 0.05 * fn ? bs / bn : NaN;
+    envM.faceLum = skinLum || NaN;
+    // Left / right skin brightness split at the nose tip (landmark 1).
+    const l = [], r = [];
+    for (const i of skinIn) (sx[i] < sx[1] ? l : r).push(lumAt(sx[i], sy[i]));
+    const lm = l.length > 20 ? trimmedMean(l) : null, rm = r.length > 20 ? trimmedMean(r) : null;
+    envM.lr = lm && rm ? lm / rm : 1;
+  }
+  function envEvaluate(now, W, H) {
+    const E = TUNING.env;
+    // Geometry: head turn from the depth difference of the face edges (as the jaw skirt does), pitch from forehead / chin.
+    envM.yaw = Math.atan((sz[234] - sz[454]) / Math.max(1e-4, Math.abs(sx[234] - sx[454]))) * 180 / Math.PI;
+    envM.pitch = Math.atan((sz[10] - sz[152]) / Math.max(1e-4, Math.abs(sy[10] - sy[152]) * H / W)) * 180 / Math.PI + E.pitchOffset;
+    envM.eyePx = Math.min(Math.hypot((sx[33] - sx[133]) * W, (sy[33] - sy[133]) * H), Math.hypot((sx[263] - sx[362]) * W, (sy[263] - sy[362]) * H));
+    envM.eyeFrac = Math.hypot((sx[33] - sx[263]) * W, (sy[33] - sy[263]) * H) / Math.max(1, Math.min(W, H));
+    let out = 0;
+    envM.outIds = [];
+    for (const i of ENV_KEY_PTS) if (sx[i] < 0.01 || sx[i] > 0.99 || sy[i] < 0.01 || sy[i] > 0.99) { out++; envM.outIds.push(i); }
+    envM.out = out;
+    envM.rb = light.rawRb;
+    envM.gm = light.rawGm;
+    const bl = envM.bgLum / Math.max(1e-4, envM.faceLum);
+    // This session's settled reference (only while nothing is wrong): backlight is judged against it, not a fixed ratio.
+    // A sample far from the reference (a light change under way) does not move it, or a slow turn to a window would be
+    // absorbed before the dwell time passes.
+    const nearRef = !envRef.n || (envM.faceLum > 0.75 * envRef.face && bl < 1.3 * envRef.ratio);
+    // Away from it with nothing wrong (a new room), the reference follows slowly (about 15 s) instead.
+    if (envState.evals >= E.readyEvals && !envPrimary() && !envState.on.backlight && Number.isFinite(bl) && envM.faceLum > 0) {
+      const kr = !envRef.n ? 1 : nearRef ? 0.15 : 0.03;
+      envRef.face += kr * (envM.faceLum - envRef.face);
+      envRef.ratio += kr * (bl - envRef.ratio);
+      envRef.n++;
+    }
+    // 5-d reference (TUNING.env.expRef): not while blown out, the light estimate moves, a camera change settles or the scene is dark.
+    const XR = E.expRef, notDark = envM.frameLum > E.dark.frameLum[1] && (light.grain * Math.sqrt(Math.max(1e-4, light.skinMeanLum)) < E.dark.grainN[1] || light.grain < E.dark.grain[1]);   // the dark exit test
+    if (expRef.lostAt) {
+      if (now - expRef.lostAt > XR.keepMs) { expRef.skin = 0; expRef.n = 0; expRef.rb = 0; }
+      expRef.lostAt = 0;
+    }
+    if (light.trustedLostAt) {
+      if (now - light.trustedLostAt > TUNING.lightTrustKeepMs) light.trusted = null;
+      light.trustedLostAt = 0;
+    }
+    if (envState.evals >= E.readyEvals && !envState.on.blown && !envState.on.lightChanged && now >= envState.camHoldUntil && notDark && light.samples > 0 && light.skinMeanLum > 0) {
+      const k = !expRef.n ? 1 : light.skinMeanLum >= XR.nearFrac * expRef.skin ? XR.follow[0] : XR.follow[1];
+      expRef.skin += k * (light.skinMeanLum - expRef.skin);
+      expRef.n++;
+      // 6-2a: the skin's red / blue reference (HUD only, no condition reads it): not while a colour light is flagged, follows only
+      // small moves (a real colour change must not be absorbed).
+      const rbNow = light.skinColor[0] / Math.max(1e-4, light.skinColor[2]);
+      if (!envState.on.warmLight && !envState.on.colorCast && (!expRef.rb || (rbNow > 0.9 * expRef.rb && rbNow < 1.1 * expRef.rb))) expRef.rb += (expRef.rb ? 0.15 : 1) * (rbNow - expRef.rb);
+    }
+    const lr = Math.max(envM.lr, 1 / Math.max(1e-3, envM.lr));
+    const turn = Math.max(Math.abs(envM.yaw) / E.turnDeg[0], Math.abs(envM.pitch) / E.pitchDeg[0]);
+    const B = E.backlight;
+    const relOk = envRef.n >= B.refEvals && envM.bgLum > B.bgLum;
+    const backRel = relOk && envM.faceLum < B.faceDrop[0] * envRef.face && bl > B.ratioRise[0] * envRef.ratio;
+    const backAbs = envM.faceLum < B.absFace && bl > B.absRatio && envM.bgLum > B.bgLum;
+    const backOff = !(relOk && envM.faceLum < B.faceDrop[1] * envRef.face && bl > B.ratioRise[1] * envRef.ratio) && !backAbs;
+    const bgOkCol = light.bgFraction >= E.bgMin;
+    const gmMid = envM.gm > E.gmRange[0] && envM.gm < E.gmRange[1];
+    const camHold = now < envState.camHoldUntil;
+    envStep('position', out > 0, out === 0, out / ENV_KEY_PTS.length, now);
+    envStep('tooClose', envM.eyeFrac > E.tooClose[0], envM.eyeFrac < E.tooClose[1], envM.eyeFrac / E.tooClose[0], now);
+    envStep('tooFar', envM.eyePx < E.tooFar[0], envM.eyePx > E.tooFar[1], E.tooFar[0] / Math.max(1, envM.eyePx), now);
+    envStep('turn', turn > 1, Math.abs(envM.yaw) < E.turnDeg[1] && Math.abs(envM.pitch) < E.pitchDeg[1], turn, now);
+    // Speed only: the blur measure's resting value depends on the camera (a still, upscaled face read 2.28 in the headless
+    // run), so it would hold the motion message on a still face; it keeps softening the edges as before.
+    // Not before the start-up check: the speed starts at 1 when tracking begins.
+    envStep('motion', envState.evals >= E.readyEvals && faceSpeed > E.motion.speed[0], faceSpeed < E.motion.speed[1], faceSpeed / E.motion.speed[0], now);
+    envStep('blown', light.blownFrac > E.blown[0], light.blownFrac < E.blown[1], light.blownFrac / E.blown[0], now);
+    envStep('backlight', backRel || backAbs, backOff, envRef.face / Math.max(1e-4, envM.faceLum), now);
+    const grainN = light.grain * Math.sqrt(Math.max(1e-4, light.skinMeanLum));
+    envStep('dark', envM.frameLum < E.dark.frameLum[0] || (grainN > E.dark.grainN[0] && light.grain > E.dark.grain[0]),
+      envM.frameLum > E.dark.frameLum[1] && (grainN < E.dark.grainN[1] || light.grain < E.dark.grain[1]),
+      Math.max(E.dark.frameLum[0] / Math.max(1e-4, envM.frameLum), grainN / E.dark.grainN[0]), now);
+    const frontal = Math.abs(envM.yaw) < E.unevenMaxYaw;
+    envStep('unevenLight', frontal && lr > E.uneven[0], !frontal || lr < E.uneven[1], lr / E.uneven[0], now, E.unevenEnterMs);
+    envStep('warmLight', !camHold && bgOkCol && gmMid && envM.rb > E.warm[0], !(bgOkCol && gmMid && envM.rb > E.warm[1]), envM.rb / E.warm[0], now);
+    envStep('colorCast', !camHold && bgOkCol && gmMid && envM.rb < E.cool[0], !(bgOkCol && gmMid && envM.rb < E.cool[1]), E.cool[0] / Math.max(1e-3, envM.rb), now);
+    const tgtExp = exposureFor(light.skinMeanLum);
+    // Re-adjusting = the light estimate itself still moving between two evaluations (exposure target or light colour);
+    // the shown values glide only while makeup is drawn, so they are not the measure.
+    let colGap = 0;
+    for (let j = 0; j < 3; j++) colGap = Math.max(colGap, Math.abs(light.color[j] - envM.prevColor[j]));
+    const moving = envM.prevExp > 0 && (Math.abs(tgtExp / envM.prevExp - 1) > E.lightChanged.exposure || colGap > E.lightChanged.color);
+    envM.prevExp = tgtExp; envM.prevColor = light.color.slice();
+    envStep('lightChanged', moving && !camHold, !moving, 1, now);
+    envStep('estimating', light.colorSamples >= 1 && light.colorConf < E.estimating[0], light.colorConf > E.estimating[1], 1 - light.colorConf, now);
+    envState.evals++;
+    envPublish();
+  }
+  function envPrimary() {
+    for (const g of ENV_GROUPS) {
+      let best = null;
+      for (const id of g) if (envState.on[id] && (!best || envState.sev[id] > envState.sev[best])) best = id;
+      if (best) return best;
+    }
+    return null;
+  }
+  // Sends only a changed, settled state; the first one after readyEvals samples is the start-up check ('ready').
+  function envPublish() {
+    if (envState.evals < TUNING.env.readyEvals) return;
+    const items = ENV_GROUPS.flat().filter((id) => envState.on[id]);
+    const primary = envPrimary();
+    const key = (primary || '-') + '|' + items.join(',');
+    if (key === envState.sentKey) return;
+    envState.sentKey = key;
+    post({ type: 'env', primary, level: primary ? ENV_LEVEL[primary] : 'ok', items, ready: true });
+  }
+  function envReset() {
+    const had = envState.sentKey;
+    envState.on = {}; envState.since = {}; envState.sev = {}; envState.evals = 0; envState.sentKey = '';
+    envRef.face = 0; envRef.ratio = 0; envRef.n = 0;
+    if (light.trusted) light.trustedLostAt = performance.now();
+    if (expRef.n) expRef.lostAt = performance.now();   // kept for TUNING.env.expRef.keepMs, cleared at the next evaluation after that
+    if (had) post({ type: 'env', primary: null, level: 'ok', items: [], ready: false });
+  }
+  // ── Face-fit measurement (11-04): this person's ratios from the landmarks, frontal frames only, then frozen ──
+  // Errors of the side jobs around the render (measure / repaint / shade) are counted and shown in the HUD; they never abort the frame.
+  let guardErrors = 0, guardLast = '', renderErrors = 0, renderErrLast = '';
+  // HUD 'eye' line (11-06 /ar-debug: look mascara and lashes not seen on the phone): which eye paint reached this page and
+  // whether the eye canvas was drawn this frame. 'build' tells a stale Expo Go bundle apart from a renderer fault.
+  const EYE_HUD_BUILD = '1125-lip-3ce-murmuring';
+  const eyeDbg = { liner: '-', mascara: '-', lashes: 0, on: false, cw: 0, ch: 0 };
+  // Blink (11-08): MediaPipe blendshape eyeBlinkRight/Left (0 open .. 1 closed) per EYE_LINES entry (0 = subject's right
+  // eye, landmarks 33/133; 1 = left). NaN until the model returns blendshapes; drawing then falls back to the lid gap.
+  // A light EMA only: a blink lasts ~100-150 ms, so a stronger filter would show the lash after the eye closed.
+  const blink = [NaN, NaN];
+  let detectMs = 0, shapesOn = true;   // createLandmarker starts with the blendshapes on
+  function readBlink(result, t) {
+    const cats = result && result.faceBlendshapes && result.faceBlendshapes[0] && result.faceBlendshapes[0].categories;
+    if (!cats) { blink[0] = NaN; blink[1] = NaN; return; }
+    let r = NaN, l = NaN;
+    for (let i = 0; i < cats.length; i++) {
+      const n = cats[i].categoryName;
+      if (n === 'eyeBlinkRight') r = cats[i].score;
+      else if (n === 'eyeBlinkLeft') l = cats[i].score;
+    }
+    const a = TUNING.blinkSmooth;
+    blink[0] = Number.isNaN(blink[0]) || Number.isNaN(r) ? r : blink[0] + (r - blink[0]) * a;
+    blink[1] = Number.isNaN(blink[1]) || Number.isNaN(l) ? l : blink[1] + (l - blink[1]) * a;
+  }
+  // 1 = fully open lashes, 0 = lids closed. A relaxed open eye reads ~0.1-0.3, a squint ~0.5, closed 0.8+.
+  function blinkOpenness(idx) {
+    const b = blink[idx];
+    return Number.isNaN(b) ? 1 : clamp((TUNING.blinkClosed - b) / (TUNING.blinkClosed - TUNING.blinkOpen), 0, 1);
+  }
+  // Does this browser's 2D canvas keep a colour written with alpha 0? 'lost' = the old brow packing wiped liner/mascara.
+  const alphaZeroColor = (() => {
+    try {
+      const t = document.createElement('canvas'); t.width = t.height = 1;
+      const tc = t.getContext('2d');
+      tc.putImageData(new ImageData(new Uint8ClampedArray([0, 200, 0, 0]), 1, 1), 0, 0);
+      return tc.getImageData(0, 0, 1, 1).data[1] > 100 ? 'kept' : 'lost';
+    } catch (e) { return 'n/a'; }
+  })();
+  function guard(label, fn) {
+    try { return fn(); } catch (e) {
+      guardErrors++; guardLast = label + ': ' + (e && e.message);
+      if (guardErrors <= 3) console.error('AR ' + guardLast);
+      return undefined;
+    }
+  }
+  let faceFitAcc = null, faceFitState = null, faceFitSeenAt = 0, faceFitKey = 'default';
+  let hlLayoutHud = 'off';   // HUD: the face type and regions the highlighter mask was last drawn with
+  let faceFitMs = 0, faceFitUsed = '';   // HUD: how long the last measurement took and how many frames it used
+  // default (nothing measured yet) / analyzing / personalized / fallback (no result in time: the default shading stays, retrying)
+  let faceFitStatus = 'default';
+  function setFaceFitStatus(st) {
+    if (!TUNING.shadePersonalize || st === faceFitStatus) return;
+    faceFitStatus = st;
+    post({ type: 'face_fit_status', state: st });
+  }
+  function d3(a, b) { return Math.hypot(sx[a] - sx[b], sy[a] - sy[b], sz[a] - sz[b]); }
+  // Only adds numbers: it never draws and never blocks the render (the shading is already on the screen when this runs).
+  // W / H are the frame size in pixels, passed in by the render call: 11-06 they were read as globals, the ReferenceError aborted
+  // every frame and the catch around the render swallowed it, so no shading was drawn at all.
+  function faceFitStep(now, W, H) {
+    if (faceFitState && now - faceFitSeenAt > 2500) { faceFitState = null; faceFitAcc = null; setFaceFitStatus('default'); } // someone else may be in front
+    faceFitSeenAt = now;
+    if (faceFitState) return;
+    // A face that left mid-measurement starts over (else its old start time would trip the deadline at once).
+    if (faceFitAcc && now - faceFitAcc.lastAt > 1000) faceFitAcc = null;
+    // No result in time: keep the default shading, say so, and start a fresh window (a frontal glance later still personalizes).
+    if (faceFitAcc && now - faceFitAcc.startAt > TUNING.faceFitGiveUpMs) { faceFitAcc = null; setFaceFitStatus('fallback'); }
+    if (!faceFitAcc) faceFitAcc = { n: 0, startAt: now, lastAt: now, rejected: 0, loose: false, x: new Float64Array(468), y: new Float64Array(468), z: new Float64Array(468) };
+    if (faceFitStatus === 'default') setFaceFitStatus('analyzing');
+    const acc = faceFitAcc;
+    acc.lastAt = now;
+    const late = now - acc.startAt >= TUNING.faceFitDeadlineMs;
+    acc.loose = late && acc.n < TUNING.faceFitMinFrames;
+    // Pixel-scaled distances, like the offline fit (research/face_shape/features.py pose_ok): yaw by nose-to-ear, and head roll.
+    const pd = (a, b) => Math.hypot((sx[a] - sx[b]) * W, (sy[a] - sy[b]) * H, (sz[a] - sz[b]) * W);
+    const side = pd(1, 234) / Math.max(1e-6, pd(1, 454));
+    const yawGate = acc.loose ? TUNING.faceFitYawLoose : TUNING.faceFitYaw;
+    const roll = Math.abs(Math.atan2((sy[454] - sy[234]) * H, Math.abs((sx[454] - sx[234]) * W))) * 180 / Math.PI;
+    const width = pd(234, 454);
+    const frontal = side >= yawGate[0] && side <= yawGate[1] && roll <= (acc.loose ? TUNING.faceFitRollLooseDeg : TUNING.faceFitRollDeg) &&
+      width > 1e-4 && pd(172, 397) > 1e-4;
+    if (frontal) {
+      // Landmarks centred on their mean and divided by the face width (pixels), so a head that drifts or moves closer between
+      // frames does not smear the average. The features are ratios and angles, so this changes nothing else.
+      let cx = 0, cy = 0, cz = 0;
+      for (let i = 0; i < 468; i++) { cx += sx[i] * W; cy += sy[i] * H; cz += sz[i] * W; }
+      cx /= 468; cy /= 468; cz /= 468;
+      for (let i = 0; i < 468; i++) {
+        acc.x[i] += (sx[i] * W - cx) / width; acc.y[i] += (sy[i] * H - cy) / width; acc.z[i] += (sz[i] * W - cz) / width;
+      }
+      acc.n++;
+    } else acc.rejected++;
+    if (!(acc.n >= TUNING.faceFitFrames || (late && acc.n >= TUNING.faceFitMinFrames))) return;
+    const ax = new Float64Array(468), ay = new Float64Array(468), az = new Float64Array(468);
+    for (let i = 0; i < 468; i++) { ax[i] = acc.x[i] / acc.n; ay[i] = acc.y[i] / acc.n; az[i] = acc.z[i] / acc.n; }
+    const mean = faceShapeFeatures(ax, ay, az, 1, 1);
+    faceFitMs = now - acc.startAt;
+    faceFitUsed = acc.n + (acc.loose ? ' loose' : '');
+    const ratios = { cheekWide: mean.cheekWide, faceLong: mean.faceLong };
+    const out = faceFitFrom(ratios);
+    const rounded = { cheekWide: Math.round(ratios.cheekWide * 100) / 100, faceLong: Math.round(ratios.faceLong * 100) / 100 };
+    if (!TUNING.shadePersonalize) {
+      // The shading stays the default one (no status, no shapeP for it). The face shape is still read for the highlighter
+      // layout (11-11): the name goes to the app for its chips, the probability stays here (HUD).
+      const hp = shapeProbs(TUNING.faceShapeModel, mean);
+      let ht = 0;
+      for (let k = 1; k < hp.length; k++) if (hp[k] > hp[ht]) ht = k;
+      const hShape = TUNING.faceShapeModel.classes[ht];
+      faceFitState = { ratios, fit: out.fit, rec: out.rec, shape: hShape, conf: hp[ht], probs: null };
+      post({ type: 'face_fit', ratios: rounded, rec: out.rec, shape: hShape });
+      return;
+    }
+    const probs = shapeProbs(TUNING.faceShapeModel, mean);
+    let top = 0;
+    for (let k = 1; k < probs.length; k++) if (probs[k] > probs[top]) top = k;
+    const shape = TUNING.faceShapeModel.classes[top], conf = probs[top];
+    out.fit.shapeP = probs;
+    faceFitState = { ratios, fit: out.fit, rec: out.rec, shape, conf, probs };
+    setFaceFitStatus('personalized');
+    // Keys only: the probability stays on the device (HUD).
+    post({ type: 'face_fit', ratios: rounded, rec: out.rec, shape });
   }
   let masks = null;
   let lastLightAt = 0;
@@ -1916,7 +3803,9 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
   let foundSkinW = 0;
   let foundSkinH = 0;
   let foundSkinBin = null;
+  let foundSkinCat = null;
   let foundSkinPrev = null;
+  let foundHairPrev = null;   // 11-17: head-hair class (1) per mask pixel, G channel of the skin texture (brow avoids fringe hair)
   let foundSkinRgba = null;
   const foundSkinStat = { cat: 0, prob: -1 }; // HUD: face-skin share of the frame (category / probability mask, -1 = not used)
 
@@ -2167,12 +4056,14 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     return { dir: dir.map((v) => v / len), r2: top.r2, peak: top.a + top.b };
   }
   function ensureFoundSkinBuffers(w, h) {
-    if (foundSkinW === w && foundSkinH === h && foundSkinBin) return;
+    if (foundSkinW === w && foundSkinH === h && foundSkinBin && foundSkinCat) return;
     foundSkinW = w;
     foundSkinH = h;
     const n = w * h;
     foundSkinBin = new Uint8Array(n);
+    foundSkinCat = new Uint8Array(n);
     foundSkinPrev = new Float32Array(n);
+    foundHairPrev = new Float32Array(n);
     foundSkinRgba = new Uint8Array(n * 4);
     foundSkinReady = false;
   }
@@ -2183,12 +4074,34 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
   const OCC_EYE_PTS = EYES[0].contour.concat(EYES[1].contour);
   const OCC_CHEEK_PTS = [50, 280, 116, 345, 205, 425, 123, 352, 147, 376, 187, 411];
   let foundOcc = 0;
+  // Jaw outline points per side (UV x < 0.5 first), for the jawline shading floor.
+  const JAW_COVER_PTS = [[132, 58, 172, 136, 150, 149, 176, 148], [361, 288, 397, 365, 379, 378, 400, 377]];
+  const jawOcc = [0, 0];
   const occGate = { lip: 1, eye: 1, cheek: 1 };
+  let faceSpeed = 1, sceneChange = 99, prevStats = null, lastSceneAt = -1e9;   // sceneChange starts high: no "still" until two samples exist
+  // Gap before the next skin mask call. Fast (foundSegEveryMs) at a good frame rate or before the first mask; at a low one a
+  // still face in a still scene waits foundSegStillMs, anything else foundSegEveryLowFpsMs.
+  function skinSegGap() {
+    // 11-17: a mask wanted only for the brow fringe guard refreshes slower (fringe hair moves slowly; saves the frame rate).
+    const browOnly = makeup.brow && !makeup.foundation && !makeup.contour && !(TUNING.makeupOcclusion && occMakeupOn());
+    if (browOnly && foundSkinReady) return Math.max(TUNING.browSegEveryMs, fps >= TUNING.segmentMinFps ? 0 : TUNING.foundSegEveryLowFpsMs);
+    // 11-17 v6 (user: 13~17 fps with the eyeshadow alone; headless: the occlusion segmenter was most of the frame): with
+    // eye zones only, the hand / hair occlusion mask refreshes at most every eyeSegEveryMs (a hand over the eye shows a
+    // little later), never faster than the low-fps rule below.
+    const eyeOnly = !makeup.lip && !makeup.lipCare && !makeup.blush && !makeup.highlighter && !makeup.contour && !makeup.foundation;
+    if (eyeOnly && foundSkinReady) {
+      const still = faceSpeed < TUNING.faceStillSpeed && sceneChange < TUNING.sceneStillDiff;
+      return Math.max(TUNING.eyeSegEveryMs, fps >= TUNING.segmentMinFps ? 0 : still ? TUNING.foundSegStillMs : TUNING.foundSegEveryLowFpsMs);
+    }
+    if (fps >= TUNING.segmentMinFps || !foundSkinReady) return TUNING.foundSegEveryMs;
+    return faceSpeed < TUNING.faceStillSpeed && sceneChange < TUNING.sceneStillDiff ? TUNING.foundSegStillMs : TUNING.foundSegEveryLowFpsMs;
+  }
+  let segCount = 0, segPerSec = 0;   // HUD: segmentation calls in the last second
   let foundSegMs = 0;   // moving mean of one segmentation call, ms (HUD)
   // Selfie multiclass: 0 bg, 1 hair, 2 body, 3 face skin, 4 clothes, 5 accessory.
-  function applyFoundSkinMask(mask, conf) {
+  function applyFoundSkinMask(mask, conf, categoryPixels) {
     if (!mask || !renderer) return;
-    const mw = mask.width, mh = mask.height, cat = mask.getAsUint8Array();
+    const mw = mask.width, mh = mask.height, cat = categoryPixels || mask.getAsUint8Array();
     ensureFoundSkinBuffers(mw, mh);
     const n = mw * mh;
     let prob = null;
@@ -2199,6 +4112,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     for (let i = 0; i < n; i++) { if (cat[i] === 3) catSkin++; if (prob && prob[i] > 0.5) probSkin++; }
     if (prob && probSkin < 0.5 * catSkin) prob = null;
     foundSkinStat.cat = catSkin / n; foundSkinStat.prob = prob ? probSkin / n : -1;
+    foundSkinCat.set(cat);
     if (prob) {
       // Soft skin share: smoothstep over the face-skin probability, then also zero where hair (1) clearly wins.
       const lo = TUNING.foundSkinProb[0], hi = TUNING.foundSkinProb[1];
@@ -2216,6 +4130,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
       if (foundSkinBin[py * mw + px] > 127) hit++;
     }
     foundOcc = smooth01(TUNING.foundOccCover[0], TUNING.foundOccCover[1], hit / FOUND_COVER_PTS.length);
+    updateJawOcc(mw, mh);
     const first = !foundSkinReady;
     for (let i = 0; i < n; i++) {
       const next = foundSkinBin[i];
@@ -2223,20 +4138,39 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
       const mixed = foundSkinPrev[i] * keep + next * (1 - keep);
       foundSkinPrev[i] = mixed;
       const v = mixed < 0 ? 0 : mixed > 255 ? 255 : mixed;
+      const hk = first ? 0 : TUNING.foundSegMix;
+      foundHairPrev[i] = foundHairPrev[i] * hk + (cat[i] === 1 ? 255 : 0) * (1 - hk);
       foundSkinRgba[i * 4] = v;
-      foundSkinRgba[i * 4 + 1] = v;
+      foundSkinRgba[i * 4 + 1] = foundHairPrev[i];
       foundSkinRgba[i * 4 + 2] = v;
       foundSkinRgba[i * 4 + 3] = 255;
     }
     foundSkinReady = true;
+    if (hasFace) snapSegPos(); else segWarpReady = false;
     updateOccGates(mw, mh, cat);
     renderer.uploadFoundSkin(foundSkinRgba, mw, mh);
   }
+  // Jawline floor per side (uJawFloor): the fresh mask must call every jaw point (pulled 15% toward the cheek, off the
+  // mask's soft rim) face skin before the floor turns on; hair or a hand over that jaw turns it off at the next mask.
+  function updateJawOcc(mw, mh) {
+    for (let side = 0; side < 2; side++) {
+      const cheek = side ? 280 : 50;
+      let hit = 0;
+      for (const i of JAW_COVER_PTS[side]) {
+        const qx = sx[i] + (sx[cheek] - sx[i]) * 0.15, qy = sy[i] + (sy[cheek] - sy[i]) * 0.15;
+        const px = clamp(Math.floor(qx * mw), 0, mw - 1), py = clamp(Math.floor(qy * mh), 0, mh - 1);
+        if (foundSkinBin[py * mw + px] > 127) hit++;
+      }
+      jawOcc[side] = smooth01(0.8, 1.0, hit / JAW_COVER_PTS[side].length);
+    }
+  }
   function occMakeupOn() {
-    return !!(makeup.lip || makeup.blush || makeup.eyeshadow || makeup.eyeliner || makeup.mascara || makeup.highlighter || makeup.contour);
+    return !!(makeup.lip || makeup.lipCare || makeup.blush || makeup.eyeshadow || makeup.eyeliner || makeup.mascara || makeup.highlighter || makeup.contour);
   }
   function wantSkinMask() {
-    return !!(makeup.foundation || (TUNING.makeupOcclusion && occMakeupOn()));
+    const jawline = !!makeup.contour;
+    // 11-17: the brow uses the hair class to leave fringe hair that falls over it uncoloured.
+    return !!(makeup.foundation || jawline || makeup.brow || (TUNING.makeupOcclusion && occMakeupOn()));
   }
   function occPointOk(cat, allowAccessory) {
     return cat === 3 || (allowAccessory && cat === 5);
@@ -2294,6 +4228,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     if (!segmenter || segmentBusy || (!forLight && !forSkin)) return;
     const lightSnap = forLight ? statsCtx.getImageData(0, 0, stats.width, stats.height) : null;
     segmentBusy = true;
+    segCount++;
     if (forLight) lastSegmentAt = now;
     if (forSkin) lastFoundSegAt = now;
     const segT0 = performance.now();
@@ -2302,9 +4237,15 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         segmentBusy = false;
         const mask = result.categoryMask;
         if (!mask) return;
-        if (forSkin && wantSkinMask()) applyFoundSkinMask(mask, result.confidenceMasks);
+        let categoryPixels;
+        try {
+          const pixels = mask.getAsUint8Array();
+          categoryPixels = pixels;
+          envKeepBackground(pixels, mask.width, mask.height);
+        } catch (e) { /* backlight ratio is best-effort */ }
+        if (forSkin && wantSkinMask()) applyFoundSkinMask(mask, result.confidenceMasks, categoryPixels);
         if (!forLight || !lightSnap) return;
-        const mw = mask.width, mh = mask.height, cat = mask.getAsUint8Array();
+        const mw = mask.width, mh = mask.height, cat = categoryPixels || mask.getAsUint8Array();
         const sw = lightSnap.width, sh = lightSnap.height;
         const sums = bgColorSums(cat, mw, mh, lightSnap.data, sw, sh);
         const r = sums.r, g = sums.g, bl = sums.bl, n = sums.n;
@@ -2323,11 +4264,16 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
             chroma = Math.max(est[0], est[1], est[2]) / Math.max(1e-6, Math.min(est[0], est[1], est[2]));
             light.colorEdgeW = w;
           }
+          // As measured (the env condition's 1.5 s hold is the smoothing).
+          light.rawRb = est[0] / Math.max(1e-4, est[2]);
+          light.rawGm = est[1] / Math.max(1e-4, 0.5 * (est[0] + est[2]));
           const c = [clamp(est[0], lo, hi), clamp(est[1], lo, hi), clamp(est[2], lo, hi)];
           const cy = lumOf(c[0], c[1], c[2]);
           const snap = light.snapColor;
           const kc = light.colorSamples++ === 0 || snap ? 1 : wbLocked ? TUNING.lightSmoothing : TUNING.lightSmoothingAuto;
           if (snap) light.snapColor = false;
+          // Step 3-a: after a camera setting change the shown light jumps to this sample too (no 0.6 s glide from the old one).
+          if (snap && camSnapPending) { camSnapPending = false; shownLight.t = 0; }
           let delta = 0;
           for (let j = 0; j < 3; j++) {
             const d = c[j] / cy - light.color[j];
@@ -2337,6 +4283,8 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
           light.colorDelta = delta;
           const ok = light.bgFraction >= TUNING.bgMinFraction && chroma <= TUNING.bgMaxChroma ? 1 : 0;
           light.colorConf += kc * (ok - light.colorConf);
+          if (snap) light.trusted = null;   // the skin colour jumped: the light changed, the old trusted colour is stale
+          if (ok && light.colorConf > 0.5) light.trusted = light.color.slice();
         }
         postLightHint();
       });
@@ -2344,6 +4292,11 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
       const segMs = performance.now() - segT0;
       foundSegMs = foundSegMs ? foundSegMs + 0.2 * (segMs - foundSegMs) : segMs;
     } catch (e) { segmentBusy = false; }
+  }
+  function lightSegDue(now) {
+    const segEvery = wbLocked ? TUNING.segmentEveryMs : TUNING.segmentEveryMsAuto;
+    return light.snapColor || (camSettling(now) && now - lastSegmentAt >= TUNING.env.camResampleMs) ||
+      (now - lastSegmentAt > segEvery && (lastSegmentAt < 0 || fps >= TUNING.segmentMinFps));
   }
   function sampleScene(now, W, H) {
     const t0 = performance.now();
@@ -2360,6 +4313,13 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     // Same redness measure as the shader: (r - g) / (r + g + b) in linear RGB.
     const redAt = (nx, ny) => { const c = linAt(nx, ny); return (c[0] - c[1]) / (c[0] + c[1] + c[2] + 1e-4); };
     // First sample is taken as-is so the defaults never show (e.g. over-bright lip highlights at start).
+    // How much the whole (128 px) frame changed since the last sample: a hand or hair entering shows here for free.
+    if (prevStats && prevStats.length === data.length) {
+      let sum = 0, cnt = 0;
+      for (let q = 0; q < data.length; q += 16) { sum += Math.abs(data[q + 1] - prevStats[q + 1]); cnt++; }
+      sceneChange = sum / Math.max(1, cnt);
+    } else prevStats = new Uint8ClampedArray(data.length);
+    prevStats.set(data);
     const k = light.samples++ === 0 ? 1 : TUNING.lightSmoothing;
 
     // Lip body samples: lerp outer→inner lip line, skip mouth corners (indices 0 and 10).
@@ -2408,6 +4368,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     if (lipRed !== null) light.lipRed += k * (lipRed - light.lipRed);
     if (skinRed !== null) light.skinRed += k * (skinRed - light.skinRed);
     if (skinLum) light.skinMeanLum += k * (skinLum - light.skinMeanLum);
+    try { envMeasureScene(data, sw, sh, skinLum, skinIn, lumAt); } catch (e) { /* environment measures are best-effort */ }
     // Bare-skin color: the reference below paint that crosses the lip line onto the skin (overlip).
     const skinCols = skinIn.map((i) => linAt(sx[i], sy[i]));
     const skinColor = [0, 1, 2].map((j) => trimmedMean(skinCols.map((c) => c[j])));
@@ -2503,9 +4464,8 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     }
 
     // Color: Gray World over background pixels (segmenter class 0), blown-out and dark pixels excluded.
-    const segEvery = wbLocked ? TUNING.segmentEveryMs : TUNING.segmentEveryMsAuto;
-    const lightDue = light.snapColor || (now - lastSegmentAt > segEvery && (lastSegmentAt < 0 || fps >= TUNING.segmentMinFps));
-    const skinDue = wantSkinMask() && now - lastFoundSegAt > (fps >= TUNING.segmentMinFps || !foundSkinReady ? TUNING.foundSegEveryMs : TUNING.foundSegEveryLowFpsMs);
+    const lightDue = lightSegDue(now);
+    const skinDue = wantSkinMask() && now - lastFoundSegAt > skinSegGap();
     runSegmenter(now, lightDue, skinDue);
     postLightHint();
     lightMs = performance.now() - t0;
@@ -2533,18 +4493,18 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
   ].join(NL);
 
   const MESH_VERT = [
-    'attribute vec3 aPos; attribute vec2 aUv; attribute vec3 aNormal; attribute vec3 aLidM;',
-    'varying vec2 vUv; varying vec3 vNormal; varying vec3 vLidM;',
-    'void main() { vUv = aUv; vNormal = aNormal; vLidM = aLidM; gl_Position = vec4(aPos, 1.0); }',
+    'attribute vec3 aPos; attribute vec2 aUv; attribute vec3 aNormal; attribute vec3 aLidM; attribute vec2 aSeg;',
+    'varying vec2 vUv; varying vec3 vNormal; varying vec3 vLidM; varying vec2 vSeg;',
+    'void main() { vUv = aUv; vNormal = aNormal; vLidM = aLidM; vSeg = aSeg; gl_Position = vec4(aPos, 1.0); }',
   ].join(NL);
   const MESH_FRAG = [
     PRECISION,
-    'varying vec2 vUv; varying vec3 vNormal; varying vec3 vLidM;',
-    'uniform sampler2D uVideo; uniform sampler2D uMask; uniform vec2 uViewport;',
+    'varying vec2 vUv; varying vec3 vNormal; varying vec3 vLidM; varying vec2 vSeg;',
+    'uniform sampler2D uVideo; uniform sampler2D uMask; uniform vec2 uViewport; uniform float uSegWarp;',
     'uniform vec3 uLightColor; uniform vec3 uLightDir; uniform float uLightStrength; uniform float uLightConf; uniform float uExposure;',
     'uniform float uLightSH[9]; uniform float uLightModel;',
     'uniform float uLipMeanLum; uniform float uSkinMeanLum;',
-    'uniform vec3 uLipAlbedo; uniform float uLipCov; uniform float uLipRough; uniform float uLipSpec; uniform float uLipFlake; uniform float uLipOn;',
+    'uniform vec3 uLipAlbedo; uniform float uLipCov; uniform float uLipGlossCov; uniform float uLipSheenK; uniform float uLipRough; uniform float uLipSpec; uniform float uLipFlake; uniform float uLipOn;',
     'uniform vec3 uBlushAlbedo; uniform float uBlushCov;',
     // Blush from the face points (soft peach coral look): two rotated ellipses in the face's UV space, each
     // clipped to below the eye. Off (0) → the default baked blush mask.
@@ -2554,13 +4514,27 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     'uniform float uLidSparkle; uniform float uLidGlitter; uniform float uLidGrainRad; uniform float uLidMinGrainPx; uniform float uLidOpen; uniform float uLidGlitterPower; uniform float uLidGlitterGain; uniform float uLidGlitterBase;',
     'uniform float uLidShimmerBase; uniform float uLidSheen;',
     'uniform vec3 uShadow2Albedo; uniform float uShadow2Cov; uniform vec3 uInnerAlbedo; uniform float uInnerCov;',
+    'uniform float uShadowZoned; uniform float uShadowLift; uniform float uShadowMetal; uniform float uShadowInnerSheer; uniform vec4 uShadowEye0; uniform vec4 uShadowEye1; uniform vec2 uShadowUp;',
+    'uniform vec4 uPearlA; uniform vec4 uPearlB; uniform vec4 uPearlC; uniform vec4 uPearlD; uniform vec4 uLidAxis;',
+    'uniform vec4 uVoroA; uniform vec4 uVoroB; uniform vec4 uVoroC; uniform float uVoroEdge; uniform vec4 uVoroD;',
     'uniform sampler2D uMask3; uniform vec4 uHlAreas; uniform float uHlLegacy; uniform vec3 uSkinColor;',
     'uniform vec4 uLipCenter; uniform float uCenterHalf; uniform float uCenterHl;',
-    'uniform sampler2D uMask2; uniform vec3 uHlAlbedo; uniform float uHlCov; uniform float uHlFlake; uniform vec3 uContourAlbedo; uniform float uContourCov;',
-    'uniform vec3 uFoundAlbedo; uniform float uFoundCov; uniform float uFoundOpaque; uniform float uFoundShadeMax; uniform vec2 uFoundHair; uniform vec2 uFoundTone; uniform sampler2D uFoundSkin; uniform float uFoundSkinOn; uniform float uFoundFloor; uniform vec2 uFoundLowerV; uniform float uOccOn; uniform vec3 uOccGate; uniform vec3 uBrowAlbedo; uniform float uBrowCov; uniform float uBrowPowder; uniform float uBrowLift; uniform float uBrowSoft;',
-    'uniform vec2 uBrowSkin[12]; uniform vec2 uBrowHead[2]; uniform vec2 uBrowTail[2];',
-    'uniform vec3 uFaceRough; uniform float uFaceSheen; uniform float uEyeHole; uniform float uCap; uniform float uCapFade; uniform float uPowderTint;',
-    'uniform sampler2D uEye; uniform vec4 uEyeRect; uniform vec3 uLinerAlbedo; uniform float uLinerCov; uniform float uLinerAA; uniform float uLinerSoft; uniform vec3 uMascaraAlbedo; uniform float uMascaraCov; uniform float uEyeSoft;',
+    'uniform float uHlNat; uniform vec3 uHlLift; uniform vec3 uHlGloss; uniform vec2 uHlHead; uniform vec2 uHlRel; uniform vec2 uHlSkin; uniform float uHlSkinOn; uniform float uHlGlintScale; uniform float uHlGlintDensity;',
+    'uniform sampler2D uMask2; uniform vec3 uHlAlbedo; uniform float uHlCov; uniform float uHlFlake; uniform vec3 uContourAlbedo; uniform float uContourCov; uniform vec2 uVolume; uniform float uVolLight;',
+    // Default -> personalized shading: the previous mask (unit 8) mixed in for contourFadeMs. Absent on a device with < 9 texture units.
+    '#ifdef XFADE',
+    'uniform sampler2D uMask2Prev; uniform float uContourMix;',
+    '#endif',
+    'uniform vec3 uFoundAlbedo; uniform float uFoundCov; uniform float uFoundOpaque; uniform float uFoundShadeMax; uniform vec2 uFoundHair; uniform vec2 uFoundTone; uniform sampler2D uFoundSkin; uniform float uFoundSkinOn; uniform float uFoundFloor; uniform vec2 uFoundLowerV; uniform float uOccOn; uniform vec3 uOccGate; uniform vec3 uBrowAlbedo; uniform float uBrowCov; uniform float uBrowPowder; uniform float uBrowLift; uniform float uBrowSoft; uniform vec2 uBrowBang;',
+    'uniform vec2 uBrowSkin[12]; uniform vec2 uBrowHead[2]; uniform vec2 uBrowTail[2]; uniform vec2 uBrowUp[2];',
+    // Video look finish (0 = off, the product render is unchanged): soft-light blush, skin grade and spot evening, highlighter glow.
+    'uniform float uBlushSoft; uniform vec3 uSkinTint; uniform float uSkinTone; uniform float uSkinClean; uniform float uHlGlow;',
+    'uniform float uSkinWide;',
+    'uniform vec2 uLookLip; uniform vec4 uLookLipLower;',
+    // Video look (0 = off): skin tone evening by frequency separation, colour-blend blush and lip, local-contrast glow mask.
+    'uniform float uSkinEven; uniform float uBlushColor; uniform float uLookLipColor; uniform float uLookToneMap;',
+    'uniform vec3 uFaceRough; uniform float uFaceSheen; uniform float uEyeHole; uniform float uCap; uniform float uCapFade; uniform float uPowderTint; uniform vec2 uJawFloor; uniform float uContourDebug; uniform float uJawCap; uniform float uJawCullOn; uniform float uJawYaw;',
+    'uniform sampler2D uEye; uniform sampler2D uBrowTex; uniform vec4 uEyeRect; uniform vec3 uLinerAlbedo; uniform float uLinerCov; uniform float uLinerAA; uniform float uLinerSoft; uniform vec3 uMascaraAlbedo; uniform float uMascaraCov; uniform float uEyeSoft; uniform float uLashBand; uniform float uLinerShade; uniform float uLashGloss; uniform float uBrowHairDepth; uniform float uBrowShift; uniform float uLashCore; uniform float uBrowHpx; uniform float uBrowSkinFloor; uniform float uBrowHairEdge; uniform float uBrowHeadSoft; uniform float uBrowTailFade; uniform float uBrowZoneSoft; uniform float uBrowFringeOn;',
     'uniform float uSpecMax; uniform float uFlakeDensity; uniform float uFlakeScale;',
     'uniform vec2 uTexel; uniform float uLipRed; uniform float uSkinRed; uniform float uRefine;',
     'uniform float uLipDetailGain; uniform float uLipGlint; uniform float uGlintThreshold;',
@@ -2568,10 +4542,14 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     'uniform float uSpecFill; uniform vec3 uLipColor; uniform float uPaperWhite; uniform float uRatioMax;',
     'uniform float uLipSpecMax; uniform vec2 uHlKeep;',
     'uniform float uLumGainMax; uniform float uCreaseCover;',
+    'uniform vec3 uMatteSpec; uniform vec2 uDepthMatch; uniform vec2 uSeamPx; uniform float uLipOpacity; uniform float uLipOverlay;',
+    'float lstar(float y) { return y > 0.008856 ? 116.0 * pow(y, 1.0 / 3.0) - 16.0 : 903.3 * y; }',
+    'float ystar(float l) { return l > 8.0 ? pow((l + 16.0) / 116.0, 3.0) : l / 903.3; }',
     'uniform float uLipTranslucent; uniform float uMaskBias; uniform float uLipSheen;',
-    'uniform sampler2D uOutline; uniform vec4 uOutlineRect; uniform float uOutlineSoft;',
-    'uniform sampler2D uForm; uniform vec2 uFormStep; uniform float uFormTilt; uniform float uLowPx; uniform float uLipVolume; uniform float uFormOn; uniform vec2 uGlossMax; uniform vec2 uLightSize; uniform float uWideGloss; uniform vec3 uMouthN; uniform float uGlossGain; uniform float uFrontGloss; uniform float uGlossFlat; uniform vec4 uGlossShape; uniform vec3 uGlossTone;',
+    'uniform sampler2D uOutline; uniform vec4 uOutlineRect; uniform float uOutlineSoft; uniform vec3 uLipFeather;',
+    'uniform sampler2D uForm; uniform vec2 uFormStep; uniform float uFormTilt; uniform float uLowPx; uniform float uLipVolume; uniform float uFormOn; uniform vec2 uGlossMax; uniform vec2 uLightSize; uniform float uWideGloss; uniform vec3 uMouthN; uniform float uGlossGain; uniform float uFrontGloss; uniform float uGlossFlat; uniform vec4 uGlossShape; uniform vec3 uGlossTone; uniform vec4 uEnvGloss; uniform float uGlossRough; uniform float uGlossKnee; uniform float uSharpW;',
     'uniform float uHlLocal; uniform vec2 uHlSat; uniform float uHlBlown; uniform float uOpaqueShadeGamma; uniform float uLipFill;',
+    'uniform float uGlossScale; uniform float uRimTilt;',
     'uniform float uLipDetail; uniform vec2 uDetailNoise; uniform float uHlSparkle; uniform float uWideDetail; uniform float uGlossAniso; uniform float uGlossCavity;',
     'uniform vec2 uInner[20]; uniform float uTeethReach; uniform vec2 uTeethRed; uniform vec2 uTeethBright; uniform vec2 uTeethFirm; uniform float uTeethOn; uniform float uMouthOpen;',
     'uniform float uTeethGuard; uniform vec2 uTeethSat; uniform float uTeethDark;',
@@ -2598,10 +4576,46 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     '  vec2 p = (s - uOutlineRect.xy) / uOutlineRect.zw;',
     '  return (p.x < 0.0 || p.y < 0.0 || p.x > 1.0 || p.y > 1.0) ? 0.0 : texture2D(uOutline, p).b;',
     '}',
-    // Screen-space eye canvas (video coordinates): r = eyeliner, g = mascara or brow (AR mascara is off), b = inner-corner pearl.
-    'vec3 eyeAt(vec2 s) {',
+    // Outer-edge kernel (TUNING.lipEdgeInset): 9 taps at the radius (centre 4, sides 2, diagonals 1) blended with 4 taps at half of it
+    // (weight uLipFeather.z), then remapped smoothstep(uLipFeather.x, uLipFeather.y) so the soft ramp lies mostly inside the lip line.
+    'float edgeRemap(float a) { return uLipFeather.x > 0.0 ? smoothstep(uLipFeather.x, uLipFeather.y, a) : a; }',
+    // 11-15: 16 taps in two rings that are turned 22.5 degrees against each other (no gap along a diagonal edge, which the 13 taps left
+    // as lumps at a wide radius): centre 4, 8 taps at half the radius weight 2.5 x uLipFeather.z, 8 taps at the radius weight 1.
+    // uLipFeather.z = 0 drops the half ring. The same kernel serves the paint edge and the overlip test (baseSel).
+    'float outSel(vec2 s, bool baseSel) { return baseSel ? baseOutlineAt(s) : outlineAt(s); }',
+    'float edgeKernel(vec2 s, vec2 so, bool baseSel) {',
+    '  vec2 sd = so * 0.7071;',
+    '  float a = 4.0 * outSel(s, baseSel) + outSel(s + vec2(so.x, 0.0), baseSel) + outSel(s - vec2(so.x, 0.0), baseSel) + outSel(s + vec2(0.0, so.y), baseSel) + outSel(s - vec2(0.0, so.y), baseSel)',
+    '    + outSel(s + sd, baseSel) + outSel(s - sd, baseSel) + outSel(s + vec2(sd.x, -sd.y), baseSel) + outSel(s + vec2(-sd.x, sd.y), baseSel);',
+    '  float w = 12.0;',
+    '  if (uLipFeather.z > 0.0) {',
+    '    vec2 h = so * 0.5; vec2 hp = h * vec2(0.9239, 0.3827); vec2 hq = h * vec2(0.3827, 0.9239);',
+    '    float ring = outSel(s + hp, baseSel) + outSel(s - hp, baseSel) + outSel(s + vec2(hp.x, -hp.y), baseSel) + outSel(s + vec2(-hp.x, hp.y), baseSel)',
+    '      + outSel(s + hq, baseSel) + outSel(s - hq, baseSel) + outSel(s + vec2(hq.x, -hq.y), baseSel) + outSel(s + vec2(-hq.x, hq.y), baseSel);',
+    '    float wh = 2.5 * uLipFeather.z;',
+    '    a += wh * ring; w += 8.0 * wh;',
+    '  }',
+    '  return edgeRemap(a / w);',
+    '}',
+    'float edgeSoft(vec2 s, vec2 so) { return edgeKernel(s, so, false); }',
+    'float edgeSoftBase(vec2 s, vec2 so) { return edgeKernel(s, so, true); }',
+    // Screen-space eye canvas (video coordinates): r = eyeliner, g = mascara, b = inner-corner pearl, a = brow.
+    'vec4 eyeAt(vec2 s) {',
     '  vec2 p = (s - uEyeRect.xy) / uEyeRect.zw;',
-    '  return (p.x < 0.0 || p.y < 0.0 || p.x > 1.0 || p.y > 1.0) ? vec3(0.0) : texture2D(uEye, p).rgb;',
+    '  return (p.x < 0.0 || p.y < 0.0 || p.x > 1.0 || p.y > 1.0) ? vec4(0.0) : texture2D(uEye, p);',
+    '}',
+    // Brow paint: its own canvas (green), same rectangle as the eye canvas.
+    'float lashGlintAt(vec2 s) {',
+    '  vec2 p = (s - uEyeRect.xy) / uEyeRect.zw;',
+    '  return (p.x < 0.0 || p.y < 0.0 || p.x > 1.0 || p.y > 1.0) ? 0.0 : texture2D(uBrowTex, p).r;',
+    '}',
+    'float browZoneAt(vec2 s) {',
+    '  vec2 p = (s - uEyeRect.xy) / uEyeRect.zw;',
+    '  return (p.x < 0.0 || p.y < 0.0 || p.x > 1.0 || p.y > 1.0) ? 0.0 : texture2D(uBrowTex, p).b;',
+    '}',
+    'float browAt(vec2 s) {',
+    '  vec2 p = (s - uEyeRect.xy) / uEyeRect.zw;',
+    '  return (p.x < 0.0 || p.y < 0.0 || p.x > 1.0 || p.y > 1.0) ? 0.0 : texture2D(uBrowTex, p).g;',
     '}',
     'float formAt(vec2 s) {',
     '  vec2 p = (s - uOutlineRect.xy) / uOutlineRect.zw;',
@@ -2704,6 +4718,143 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     '  vec3 h = normalize(normalize(vec3(0.0, 0.35, 1.0)) + v);',
     '  return grain * pow(max(dot(lidFacet(uv, n, 1.2), h), 0.0), uLidGlitterPower);',
     '}',
+    // Cell-unit vector -> unit-area screen-shaped vector (vLidM metric), so lid grains are round on screen.
+    'vec2 lidScreenVec(vec2 f, vec3 M) {',
+    '  float a = sqrt(max(M.x, 1e-4));',
+    '  return vec2(a * f.x + M.y / a * f.y, sqrt(max(M.z - M.y * M.y / max(M.x, 1e-4), 1e-4)) * f.y);',
+    '}',
+    // 11-17 v6: two hash values from one sin (Voronoi feature-point jitter, the cheaper hash for the 9-cell search).
+    'vec2 hash22(vec2 p) { return fract(sin(vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)))) * 43758.5453); }',
+    // Each eye's corner axis on screen (JS, per frame), so a facet tilt is built in the lid's own tangent frame and turns
+    // with the face (11-17 v4: the tilt used to be added on the screen x / y, a pattern fixed to the screen).
+    'vec2 lidAxisAt(vec2 uv) {',
+    '  bool first = abs(uv.x - 0.5 * (uShadowEye0.x + uShadowEye0.z)) < abs(uv.x - 0.5 * (uShadowEye1.x + uShadowEye1.z));',
+    '  return first ? uLidAxis.xy : uLidAxis.zw;',
+    '}',
+    // One Voronoi octave on the lid at grid frequency freq: feature points jitter in their cells (fixed by the cell hash),
+    // each with a random additive weight (uVoroC.z, random sizes). Distances use the screen metric (vLidM), so cells are
+    // not stretched by the atlas. Returns (F1, F2, vector from the pixel to the winning point); cw = winning cell,
+    // px = cell size in pixels.
+    'vec4 voroOctave(vec2 uv, float freq, float seed, out vec2 cw, out float px) {',
+    '  vec2 g = uv * freq;',
+    '  vec2 ci = floor(g); vec2 f = g - ci;',
+    '  float kk = freq / uShadowFlakeScale;',
+    '  vec3 Mc = vLidM / (kk * kk);',
+    '  float area = sqrt(max(Mc.x * Mc.z - Mc.y * Mc.y, 1e-6));',
+    '  px = max(sqrt(area), 1e-3);',
+    '  vec3 M = Mc / area;',
+    '  float d1 = 1e3; float d2 = 1e3; vec2 v1 = vec2(0.0); cw = vec2(0.0);',
+    '  for (int j = -1; j <= 1; j++) {',
+    '    for (int i = -1; i <= 1; i++) {',
+    '      vec2 o = vec2(float(i), float(j)); vec2 cc = ci + o + seed;',
+    '      vec2 jt = hash22(cc);',
+    '      vec2 q = lidScreenVec(o + 0.05 + 0.9 * jt - f, M);',
+    '      float d = length(q) - uVoroC.z * fract(jt.x * 7.13 + jt.y * 3.71);',
+    '      if (d < d1) { d2 = d1; d1 = d; cw = cc; v1 = q; } else if (d < d2) { d2 = d; }',
+    '    }',
+    '  }',
+    '  return vec4(d1, d2, v1);',
+    '}',
+    // 11-17 v6 product pearl (shimmer / metallic / glitter; uVoroA..C from SHADOW_VORO and the app sliders). Octave 0 at
+    // the finish's grain scale, then up to two finer octaves (x2 each) as detail allows, weighted rough^n. A grain is a
+    // round dot at its cell point (fill 0) or the whole cell up to a gap (fill 1). Its flat facet tilts in the lid's
+    // tangent frame and is domed, so one side catches more light; the flash narrows as the roughness drops. An octave
+    // whose cells get under ~2 px fades out (no shimmering noise). xyz = flash light, w = grain body.
+    'vec4 lidVoroPearl(vec2 uv, vec3 nm, vec3 T, vec3 B, vec3 h) {',
+    '  vec4 acc = vec4(0.0);',
+    '  float rough = uVoroA.z;',
+    '  float sharp = uVoroB.z * mix(1.0, 0.25, rough);',
+    '  float base = uShadowFlakeScale * uVoroA.x;',
+    '  for (int o = 0; o < 3; o++) {',
+    '    float fo = float(o);',
+    '    float w = o == 0 ? 1.0 : pow(mix(0.5, 1.0, rough), fo) * clamp(uVoroA.y - fo + 1.0, 0.0, 1.0);',
+    '    if (w < 0.01) break;',
+    '    vec2 cw; float px;',
+    '    vec4 vo = voroOctave(uv, base * pow(2.0, fo), 31.0 * fo, cw, px);',
+    '    w *= smoothstep(1.3, 2.6, px);',
+    '    if (hash(cw + 0.7) >= uVoroA.w || w < 0.01) continue;',
+    '    float aa = uVoroEdge / px;',
+    '    float rD = uVoroC.w * mix(0.6, 1.3, hash(cw + 2.9));',
+    '    float br = mix(0.45, 1.0, hash(cw + 4.1));',
+    '    vec2 tl = hash22(cw + 1.3) - 0.5;',
+    '    vec3 fc = normalize(nm + (tl.x * T + tl.y * B) * 1.3);',
+    // Iridescent sparkle: a thin-film colour per flake (its own thickness) whose phase moves with the viewing angle.
+    '    float cv = max(dot(fc, vec3(0.0, 0.0, 1.0)), 0.2);',
+    '    vec3 film = 0.55 + 0.45 * cos(6.2832 * (1.5 * hash(cw + 5.7) + 0.9 / cv + vec3(0.0, 0.33, 0.67)));',
+    '    vec3 hue = mix(vec3(1.0), film, uVoroB.w);',
+    // Glint sparkle (CG star): a flake facing the half vector throws a thin 4-ray star along the screen axes (like a
+    // camera star filter), inside its cell, only while it flashes hard.
+    '    if (o == 0 && uVoroD.y > 0.001) {',
+    '      float fl = pow(max(dot(fc, h), 0.0), sharp);',
+    '      float sw = max(0.05, 1.0 / px);',
+    '      vec2 q = vo.zw;',
+    '      float st = exp(-abs(q.y) / sw) * exp(-abs(q.x) * 3.0) + exp(-abs(q.x) / sw) * exp(-abs(q.y) * 3.0);',
+    '      acc.rgb += hue * (uVoroD.y * 0.6 * st * smoothstep(0.5, 0.95, fl) * br * w);',
+    '    }',
+    '    float cov = w * mix(1.0 - smoothstep(rD - aa, rD + aa, length(vo.zw)), smoothstep(uVoroB.y - aa, uVoroB.y + aa, 0.5 * (vo.y - vo.x)), uVoroB.x);',
+    '    if (cov < 0.001) continue;',
+    '    vec2 loc = -vo.zw / max(mix(rD, 0.45, uVoroB.x), 0.05);',
+    '    vec3 fd = normalize(fc + 0.45 * (loc.x * T + loc.y * B));',
+    '    float ndh = max(dot(fd, h), 0.0);',
+    // A rough grain spreads its flash wider, so it is dimmer per pixel (the light it returns stays about the same).
+    '    float flash = (pow(ndh, sharp * mix(0.6, 1.4, br)) + 0.3 * pow(ndh, 6.0)) * mix(1.0, 0.6, rough);',
+    '    float body = clamp(ndh / max(dot(fc, h), 0.05), 0.6, 1.4);',
+    '    acc += vec4(hue * (cov * br * flash), cov * br * body);',
+    '  }',
+    '  return acc;',
+    '}',
+    // 11-17 v7 Micro shimmer: the fine dust under glitter (reference: dense tiny glints between the flakes). One dot per
+    // cell at 2.6x the grain frequency, capped at 4x the base (v8: the finer glitter keeps a visible dust; others as v7), own cell only (no neighbour search), soft wide glint, faded under ~1 px.
+    'vec4 lidMicroDust(vec2 uv, vec3 nm, vec3 T, vec3 B, vec3 h) {',
+    '  float kk = min(uVoroA.x * 2.6, 4.0);',
+    '  vec2 g = uv * uShadowFlakeScale * kk;',
+    '  vec2 ci = floor(g); vec2 jt = hash22(ci + 211.0);',
+    '  vec3 Mc = vLidM / (kk * kk);',
+    '  float area = sqrt(max(Mc.x * Mc.z - Mc.y * Mc.y, 1e-6));',
+    '  float px = max(sqrt(area), 1e-3);',
+    '  vec2 q = lidScreenVec(g - ci - (0.15 + 0.7 * jt), Mc / area);',
+    '  float aa = 0.7 / px;',
+    '  float cov = (1.0 - smoothstep(0.22 - aa, 0.22 + aa, length(q))) * smoothstep(1.0, 2.0, px) * step(hash(ci + 3.1), 0.7);',
+    '  if (cov < 0.001) return vec4(0.0);',
+    '  float ndh = max(dot(normalize(nm + ((jt.x - 0.5) * T + (jt.y - 0.5) * B) * 1.1), h), 0.0);',
+    '  return vec4(vec3(cov * (pow(ndh, 14.0) + 0.25 * pow(ndh, 4.0))), 0.5 * cov);',
+    '}',
+    // 11-17 v7 sequin flakes (product names like spangle / parts / chunky): sparse flat hexagons at 0.45x the grain
+    // frequency, turned at random, a sharp flash and a strong thin-film colour.
+    'vec4 lidHexFlake(vec2 uv, vec3 nm, vec3 T, vec3 B, vec3 h) {',
+    '  vec2 cw; float px;',
+    '  vec4 vo = voroOctave(uv, uShadowFlakeScale * uVoroA.x * 0.45, 77.0, cw, px);',
+    '  if (hash(cw + 0.7) >= 0.25) return vec4(0.0);',
+    '  float an = 6.2832 * hash(cw + 6.3);',
+    '  vec2 r = mat2(cos(an), sin(an), -sin(an), cos(an)) * vo.zw;',
+    '  vec2 a = abs(r);',
+    '  float d = max(a.x * 0.866 + a.y * 0.5, a.y);',
+    '  float rad = 0.36 * mix(0.8, 1.2, hash(cw + 2.9));',
+    '  float aa = 0.6 / px;',
+    '  float cov = (1.0 - smoothstep(rad - aa, rad + aa, d)) * smoothstep(1.5, 3.0, px);',
+    '  if (cov < 0.001) return vec4(0.0);',
+    '  vec2 tl = hash22(cw + 1.3) - 0.5;',
+    '  vec3 fc = normalize(nm + (tl.x * T + tl.y * B) * 1.4);',
+    '  float ndh = max(dot(fc, h), 0.0);',
+    '  vec3 film = 0.55 + 0.45 * cos(6.2832 * (1.5 * hash(cw + 5.7) + 0.9 / max(fc.z, 0.2) + vec3(0.0, 0.33, 0.67)));',
+    '  vec3 hue = mix(vec3(1.0), film, max(uVoroB.w, 0.5));',
+    '  return vec4(hue * cov * (pow(ndh, 80.0) * 1.1 + 0.3 * pow(ndh, 6.0)), cov * 0.9);',
+    '}',
+    // W3C overlay (the base decides): a 0.5 grey blend leaves the base as it is.
+    'vec3 overlayB(vec3 b, vec3 s) {',
+    '  return mix(2.0 * b * s, vec3(1.0) - 2.0 * (vec3(1.0) - b) * (vec3(1.0) - s), step(vec3(0.5), b));',
+    '}',
+    // Lid relief from the camera itself (no wrinkle detection): brightness read as height. xy = screen gradient of the
+    // brightness ratio (r px), z = brightness against a wider ring (3r): > 1 on the lit fold, < 1 inside a crease.
+    'vec3 lidRelief(vec2 s, float camL) {',
+    '  vec2 tx = vec2(uTexel.x * uPearlC.y, 0.0); vec2 ty = vec2(0.0, uTexel.y * uPearlC.y);',
+    '  float lr = lum(toLin(texture2D(uVideo, s - tx).rgb)); float ll = lum(toLin(texture2D(uVideo, s + tx).rgb));',
+    '  float lu = lum(toLin(texture2D(uVideo, s - ty).rgb)); float ld = lum(toLin(texture2D(uVideo, s + ty).rgb));',
+    '  vec2 w = 3.0 * (tx + ty);',
+    '  float wide = 0.5 * (lum(toLin(texture2D(uVideo, s + w).rgb)) + lum(toLin(texture2D(uVideo, s - w).rgb)));',
+    '  float mean = max(0.25 * (lr + ll + lu + ld), 1e-3);',
+    '  return vec3(0.5 * (lr - ll) / mean, 0.5 * (lu - ld) / mean, camL / max(0.5 * (wide + mean), 1e-3));',
+    '}',
     'float shadowSheen(vec3 n, vec3 l, vec3 v, float rough) {',
     '  if (rough > 0.97) return 0.0;',
     '  float r = max(rough, 0.05);',
@@ -2736,6 +4887,78 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     '  vec3 tint = cam * sqrt(clamp(albedo / uPaperWhite, 0.0, 1.0));',
     '  return mix(layer(cam, albedo, uSkinMeanLum, 1.6), tint, uPowderTint);',
     '}',
+    // 11-17 product shadow: one pass of pigment over c. Darker than the lid: a multiply film (skin texture stays).
+    // Lighter than the lid (pastel, champagne): part of it becomes powder, so the lid can actually get lighter.
+    'vec3 shadowPack(vec3 c, vec3 cam, vec3 alb) {',
+    '  vec3 pw = powder(cam, alb);',
+    '  float lift = uShadowLift * clamp(3.0 * (lum(pw) - lum(cam)) / max(lum(cam), 1e-3), 0.0, 1.0);',
+    '  return mix(c * clamp(alb / max(uPaperWhite, 1e-3), 0.0, 1.0), pw, lift);',
+    '}',
+    // Position along the eye from the inner corner (0) to the outer corner (1); the atlas corners are constants.
+    // y: distance above the corner-to-corner line in eye widths (positive = lid side, uShadowUp gives the sign per eye).
+    'vec2 shadowSpan(vec2 uv) {',
+    '  bool first = abs(uv.x - 0.5 * (uShadowEye0.x + uShadowEye0.z)) < abs(uv.x - 0.5 * (uShadowEye1.x + uShadowEye1.z));',
+    '  vec4 e = first ? uShadowEye0 : uShadowEye1;',
+    '  vec2 d = e.zw - e.xy; vec2 q = uv - e.xy; float dd = max(dot(d, d), 1e-8);',
+    '  return vec2(dot(q, d) / dd, (first ? uShadowUp.x : uShadowUp.y) * (d.x * q.y - d.y * q.x) / dd);',
+    '}',
+    // W3C soft light on sRGB-encoded values: the base keeps its light and shade, the blend colour tints it.
+    'vec3 softLight(vec3 b, vec3 s) {',
+    '  vec3 d = mix(sqrt(b), ((16.0 * b - 12.0) * b + 4.0) * b, step(b, vec3(0.25)));',
+    '  return mix(b + (2.0 * s - 1.0) * (d - b), b - (1.0 - 2.0 * s) * b * (1.0 - b), step(s, vec3(0.5)));',
+    '}',
+    // Video look only: pull the skin toward its 8-sample ring mean, fully on small darker spots (blemishes, freckles),
+    // partly elsewhere; hair and lashes (much darker than the ring) are left alone.
+    'vec3 skinClean(vec3 c, vec2 p) {',
+    '  vec3 s = vec3(0.0);',
+    '  for (int i = 0; i < 8; i++) {',
+    '    float a = float(i) * 0.785398;',
+    '    s += toLin(texture2D(uVideo, p + vec2(cos(a), sin(a)) * uTexel * (mod(float(i), 2.0) < 0.5 ? 5.0 : 10.0)).rgb);',
+    '  }',
+    '  vec3 m = s / 8.0;',
+    '  float r = lum(c) / max(lum(m), 1e-4);',
+    '  float spot = (1.0 - smoothstep(0.85, 0.98, r)) * smoothstep(0.5, 0.7, r);',
+    '  return mix(c, m, mix(0.35, 1.0, spot) * smoothstep(0.45, 0.6, r));',
+    '}',
+    // Wide blemishes only: reject non-skin neighbours, retain fine detail elsewhere. 8 extra reads only in the look branch.
+    'vec3 skinCleanWide(vec3 c, vec2 p) {',
+    '  vec3 s = vec3(0.0); float weight = 0.0;',
+    '  vec3 skin = uSkinColor / max(lum(uSkinColor), 1e-4);',
+    '  for (int i = 0; i < 8; i++) {',
+    '    float a = float(i) * 0.785398 + 0.392699;',
+    '    float radius = (mod(float(i), 2.0) < 0.5 ? 14.0 : 24.0) * uViewport.y / 720.0;',
+    '    vec3 q = toLin(texture2D(uVideo, p + vec2(cos(a), sin(a)) * uTexel * radius).rgb);',
+    '    float w = (1.0 - smoothstep(0.18, 0.48, length(q / max(lum(q), 1e-4) - skin))) * smoothstep(0.35, 0.65, lum(q) / max(uSkinMeanLum, 1e-4));',
+    '    s += q * w; weight += w;',
+    '  }',
+    '  vec3 m = weight > 0.1 ? s / weight : c;',
+    '  float r = lum(c) / max(lum(m), 1e-4);',
+    '  float redSpot = max(0.0, c.r / max(c.g, 1e-4) - m.r / max(m.g, 1e-4));',
+    '  float spot = max(1.0 - smoothstep(0.84, 0.99, r), smoothstep(0.05, 0.24, redSpot));',
+    '  return mix(c, m, 0.75 * spot * smoothstep(0.35, 0.6, r));',
+    '}',
+    // Video look only: low-pass skin (wide ring, non-skin neighbours rejected). Frequency separation: the caller moves this
+    // low band toward an even tone and adds the pixel's own fine detail (pores, hair, creases) back unchanged.
+    'vec3 skinLowPass(vec3 c, vec2 p) {',
+    '  vec3 s = c; float weight = 1.0;',
+    '  vec3 skin = uSkinColor / max(lum(uSkinColor), 1e-4);',
+    '  for (int i = 0; i < 8; i++) {',
+    '    float a = float(i) * 0.785398 + 0.392699;',
+    '    float radius = (mod(float(i), 2.0) < 0.5 ? 12.0 : 22.0) * uViewport.y / 720.0;',
+    '    vec3 q = toLin(texture2D(uVideo, p + vec2(cos(a), sin(a)) * uTexel * radius).rgb);',
+    '    float w = (1.0 - smoothstep(0.15, 0.4, length(q / max(lum(q), 1e-4) - skin))) * smoothstep(0.4, 0.7, lum(q) / max(uSkinMeanLum, 1e-4));',
+    '    s += q * w; weight += w;',
+    '  }',
+    '  return s / weight;',
+    '}',
+    // Video look only: a raised, lit point (brighter than its 4 neighbours and than the face mean) gets the glow; pores,
+    // creases and shaded skin do not. The local-contrast specular mask the lip gloss already uses (uGlossCavity).
+    'float glowMask(vec2 p, float l) {',
+    '  float r = 6.0 * uViewport.y / 720.0;',
+    '  float m = 0.25 * (lum(toLin(texture2D(uVideo, p + vec2(r, 0.0) * uTexel).rgb)) + lum(toLin(texture2D(uVideo, p - vec2(r, 0.0) * uTexel).rgb))',
+    '    + lum(toLin(texture2D(uVideo, p + vec2(0.0, r) * uTexel).rgb)) + lum(toLin(texture2D(uVideo, p - vec2(0.0, r) * uTexel).rgb)));',
+    '  return smoothstep(0.97, 1.06, l / max(m, 1e-4)) * smoothstep(0.8, 1.1, l / max(uSkinMeanLum, 1e-4));',
+    '}',
     'vec3 hardLight(vec3 base, vec3 blend) {',
     '  vec3 lo = 2.0 * base * blend;',
     '  vec3 hi = vec3(1.0) - 2.0 * (vec3(1.0) - base) * (vec3(1.0) - blend);',
@@ -2761,16 +4984,56 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     '  float blushA = blushM * uBlushCov; float shadowA = m.b * uShadowCov;',
     '  float lipZone = m.a * uLipOn;',
     '  vec2 suv = vec2(1.0 - gl_FragCoord.x / uViewport.x, 1.0 - gl_FragCoord.y / uViewport.y);',
+    // Skin mask read where this face point was when the mask was made (foundSegWarp), so it moves with the face.
+    '  vec2 fuv = mix(suv, vSeg, uSegWarp);',
     '  vec4 m2 = texture2D(uMask2, vUv, uMaskBias);',
     '  vec4 m3 = texture2D(uMask3, vUv, uMaskBias);',
     '  float hlMask = uHlLegacy > 0.5 ? m2.r : clamp(dot(m3, uHlAreas), 0.0, 1.0);',
-    '  float hlA = hlMask * uHlCov; float contourA = m2.g * uContourCov; float darkA = m2.b * uShadow2Cov;',
+    '  float cg = m2.g;',
+    '#ifdef XFADE',
+    '  if (uContourMix < 0.999) cg = mix(texture2D(uMask2Prev, vUv, uMaskBias).g, m2.g, uContourMix);',
+    '#endif',
+    '  float hlA = hlMask * uHlCov; float contourA = cg * uContourCov; float darkA = m2.b * uShadow2Cov;',
+    // 11-17 layered product shadow: inner corner sheer, outer V and crease packed (the same colour twice, or the
+    // second colour). The lid mask m.b runs 1 at the lash line to ~0.45 at the crease. Video looks keep their masks.
+    '  if (uShadowZoned > 0.5 && (shadowA > 0.002 || darkA > 0.002)) {',
+    '    vec2 sp = shadowSpan(vUv); float sT = sp.x;',
+    '    shadowA *= mix(uShadowInnerSheer, 1.0, smoothstep(-0.05, 0.45, sT));',
+    // Soft top: the packed pass fades out well inside the wash edge, so the crease never becomes a drawn line.
+    // The crease band is placed by height above the eye (sp.y, eye widths), not by the wash value, whose top edge is steep.
+    '    float lidIn = smoothstep(0.0, 0.55, m.b);',
+    '    float cy = (sp.y - 0.12) / 0.1;',
+    '    float creaseW = exp(-cy * cy) * smoothstep(0.15, 0.65, sT);',
+    '    float outerV = smoothstep(0.45, 1.05, sT) * (1.0 - smoothstep(1.05, 1.3, sT)) * (1.0 - smoothstep(0.12, 0.3, sp.y));',
+    // Under the eye (below the corner line) the packed pass stays a thin trace, or the outer corner reads as a bruise.
+    '    float upW = smoothstep(-0.03, 0.08, sp.y);',
+    '    float depthW = lidIn * mix(0.3, 1.0, upW) * max(outerV, 0.7 * creaseW);',
+    // Of the look mask only the lower-lash stroke is kept (its outer-corner disc spills onto the temple).
+    '    darkA = max(0.5 * m2.b * (1.0 - upW), depthW) * uShadow2Cov;',
+    '  }',
+    // Forehead only (atlas v above the brows): bangs and hair are not skin, the highlight stays off them. Read where this face
+    // point was when the mask was made (fuv), like the other mask reads. Cheeks and nose keep their own occlusion gate below.
+    '  if (uHlNat > 0.5 && uHlSkinOn > 0.5) {',
+    '    float hlForehead = smoothstep(0.745, 0.775, vUv.y);',
+    '    hlA *= mix(1.0, smoothstep(uHlSkin.x, uHlSkin.y, texture2D(uFoundSkin, fuv).r), hlForehead);',
+    '  }',
+    // Turned head: the far jaw's UV stretches onto the near cheek. Drop that side. Nose shading stays (uJawCullOn is 0).
+    '  if (uJawCullOn > 0.5) {',
+    // Jaw part of the atlas = all but the nose box (|u - 0.5| < 0.14, v > 0.34): the nose shading wraps the nostril wing down to
+    // v 0.41, and the jaw ribbon never comes within |u - 0.5| < 0.3 above v 0.3. The turn cull and the floor must not touch the nose.
+    '    float jawZone = 1.0 - smoothstep(0.28, 0.34, vUv.y) * (1.0 - smoothstep(0.14, 0.18, abs(vUv.x - 0.5)));',
+    '    float hideL = smoothstep(0.08, 0.25, uJawYaw) * (1.0 - smoothstep(0.42, 0.52, vUv.x));',
+    '    float hideR = smoothstep(0.08, 0.25, -uJawYaw) * smoothstep(0.48, 0.58, vUv.x);',
+    '    contourA *= 1.0 - max(hideL, hideR) * jawZone;',
+    // Skin mask cuts hair / neck / background; uJawFloor keeps a lagging mask edge from emptying an uncovered jaw side.
+    '    if (uFoundSkinOn > 0.5) contourA *= mix(1.0, max(texture2D(uFoundSkin, fuv).r, vUv.x < 0.5 ? uJawFloor.x : uJawFloor.y), jawZone);',
+    '  }',
     '  float foundA = m2.a * uFoundCov;',
-    // Softened by the camera's own blur like the lip outline: crisp 1 px lashes on a soft phone image
-    // read as pasted on.
+    // Softened by the camera's own blur like the lip outline. Now used only by the inner-corner pearl (b); the lashes (g) and
+    // the liner (r) are read sharp below (11-06, user: no blur on the lashes).
     // 3×3 binomial at the measured blur width (5 taps at half of it still left lashes crisp on a
     // σ 2.5 px blurred frame); only read where the eye canvas is on.
-    '  vec3 eyeC = vec3(0.0);',
+    '  vec4 eyeC = vec4(0.0);',
     '  if (uEyeRect.x > -1.0) {',
     '    vec2 eo = uTexel * uEyeSoft;',
     '    eyeC = 4.0 * eyeAt(suv)',
@@ -2785,7 +5048,8 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     '  if (uEyeRect.x > -1.0) {',
     '    vec2 ao = uTexel * uLinerAA;',
     '    linerR = (4.0 * eyeAt(suv).r + eyeAt(suv + vec2(ao.x, 0.0)).r + eyeAt(suv - vec2(ao.x, 0.0)).r + eyeAt(suv + vec2(0.0, ao.y)).r + eyeAt(suv - vec2(0.0, ao.y)).r) / 8.0;',
-    '    linerR = smoothstep(0.05, 0.45, linerR);',
+    // 11-16: the wider read (uLinerAA grows with TUNING.linerEdgeSoft) softens both edges; the lower threshold keeps the core opaque.
+    '    linerR = smoothstep(0.03, 0.5, linerR);',
     '  }',
     // Smudge (geometry.linerSoftness): blend toward a wide read of the same drawn path. 0 leaves the line as is.
     '  if (uEyeRect.x > -1.0 && uLinerSoft > 0.001) {',
@@ -2796,18 +5060,49 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     // The wide read alone would just fade a thin line; boost it so the spread pigment stays dark near the line.
     '    linerR = max(linerR, mix(linerR, min(wide * (1.0 + 2.5 * uLinerSoft), 1.0), uLinerSoft));',
     '  }',
-    '  float linerA = linerR * uLinerCov; float mascaraA = eyeC.g * uMascaraCov; float innerA = eyeC.b * uInnerCov;',
-    '  float browG = eyeC.g;',
+    // Mascara and attached lashes (11-06, user: no camera blur, sharp): the camera-matched read above cut a 1 px strand
+    // to a quarter of its darkness (headless: mascara on vs off darkened no pixel by 40/255). Same read as the liner:
+    // half-texel anti-aliasing against stair steps only (no widening), then a texel the strand covers past about half is opaque.
+    '  float lashG = 0.0;',
+    '  if (uEyeRect.x > -1.0) {',
+    '    vec2 lo = uTexel * 0.5;',
+    '    lashG = (4.0 * eyeAt(suv).g + eyeAt(suv + vec2(lo.x, 0.0)).g + eyeAt(suv - vec2(lo.x, 0.0)).g + eyeAt(suv + vec2(0.0, lo.y)).g + eyeAt(suv - vec2(0.0, lo.y)).g) / 8.0;',
+    '    lashG = min(1.0, lashG * 1.5);',   // 11-07: no opaque snap (it made every strand a blunt black line)
+    // 11-16: soft shadow band where the strands are dense (their roots): the lashes grow out of a dense line, not off bare skin.
+    '    lashG = max(lashG, smoothstep(0.10, 0.34, eyeC.g) * uLashBand);',
+    // 11-16: strand tips (pale part) take the camera's blur like a real lash tip; roots and bodies stay sharp.
+    '    lashG = max(lashG, min(1.0, eyeC.g * 2.2) * (1.0 - smoothstep(0.35, 0.65, lashG)) * 0.6);',
+    '  }',
+    '  float linerA = linerR * uLinerCov; float mascaraA = lashG * mix(uMascaraCov, max(uMascaraCov, uLashCore), smoothstep(0.55, 0.9, lashG)); float innerA = eyeC.b * uInnerCov;',
+    '  float browG = uEyeRect.x > -1.0 ? browAt(suv) : 0.0;',
     '  if (uBrowCov > 0.0 && uEyeRect.x > -1.0) {',
     '    vec2 bo = uTexel * uBrowSoft;',
-    '    browG = (4.0 * eyeC.g + 2.0 * (eyeAt(suv + vec2(bo.x, 0.0)).g + eyeAt(suv - vec2(bo.x, 0.0)).g + eyeAt(suv + vec2(0.0, bo.y)).g + eyeAt(suv - vec2(0.0, bo.y)).g)',
-    '      + eyeAt(suv + bo).g + eyeAt(suv - bo).g + eyeAt(suv + vec2(bo.x, -bo.y)).g + eyeAt(suv + vec2(-bo.x, bo.y)).g) / 16.0;',
+    '    browG = (4.0 * browAt(suv) + 2.0 * (browAt(suv + vec2(bo.x, 0.0)) + browAt(suv - vec2(bo.x, 0.0)) + browAt(suv + vec2(0.0, bo.y)) + browAt(suv - vec2(0.0, bo.y)))',
+    '      + browAt(suv + bo) + browAt(suv - bo) + browAt(suv + vec2(bo.x, -bo.y)) + browAt(suv + vec2(-bo.x, bo.y))) / 16.0;',
     '  }',
     '  float browA = browG * uBrowCov * mix(0.9, 1.0, clamp(normalize(vNormal).z, 0.0, 1.0));',
+    'float browZone = 0.0;',
+    'if (uBrowCov > 0.0 && uEyeRect.x > -1.0) {',
+    // 11-17 v3: the zone only says where hairs may take colour (the hair test draws the real edge), so it fades over a third of
+    // the brow height: no polygon outline on the skin, and stray hairs just outside the landmark ring still get some colour.
+    '    vec2 zo = uTexel * max(2.0, uBrowZoneSoft * uBrowHpx);',
+    '    browZone = (4.0 * browZoneAt(suv) + 2.0 * (browZoneAt(suv + vec2(zo.x, 0.0)) + browZoneAt(suv - vec2(zo.x, 0.0)) + browZoneAt(suv + vec2(0.0, zo.y)) + browZoneAt(suv - vec2(0.0, zo.y)))',
+    '      + browZoneAt(suv + zo) + browZoneAt(suv - zo) + browZoneAt(suv + vec2(zo.x, -zo.y)) + browZoneAt(suv + vec2(-zo.x, zo.y))) / 16.0;',
+    '}',
+    'if (uEyeHole > 0.5) browZone = 0.0;',
     // Eye-opening triangles carry only lashes (no shadow feather or lip band on the eyeball).
-    '  if (uCap > 0.5) { m = vec4(0.0); blushA = 0.0; shadowA = 0.0; lipZone = 0.0; hlA = 0.0; contourA = 0.0; linerA = 0.0; mascaraA = 0.0; darkA = 0.0; innerA = 0.0; browA = 0.0; foundA = vUv.y * (1.0 - smoothstep(uCapFade, 1.0, vUv.x)) * uFoundCov; }',
+    '  if (uCap > 0.5) {',
+    '    m = vec4(0.0); blushA = 0.0; shadowA = 0.0; lipZone = 0.0; hlA = 0.0; contourA = 0.0; linerA = 0.0; mascaraA = 0.0; darkA = 0.0; innerA = 0.0; browA = 0.0;',
+    '    foundA = vUv.y * (1.0 - smoothstep(uCapFade, 1.0, vUv.x)) * uFoundCov;',
+    '  }',
+    // Jawline skirt (outside the mesh): ribbon weight at the outline (vUv.y), fading outward (vUv.x); face skin only, no floor.
+    '  if (uJawCap > 0.5) {',
+    '    m = vec4(0.0); blushA = 0.0; shadowA = 0.0; lipZone = 0.0; hlA = 0.0; linerA = 0.0; mascaraA = 0.0; darkA = 0.0; innerA = 0.0; browA = 0.0; foundA = 0.0;',
+    '    contourA = vUv.y * (1.0 - smoothstep(0.35, 1.0, vUv.x)) * uContourCov;',
+    '    contourA *= uFoundSkinOn > 0.5 ? texture2D(uFoundSkin, fuv).r : 0.0;',
+    '  }',
     '  if (uEyeHole > 0.5) { blushA = 0.0; shadowA = 0.0; lipZone = 0.0; hlA = 0.0; contourA = 0.0; linerA = 0.0; darkA = 0.0; innerA = 0.0; foundA = 0.0; browA = 0.0; }',
-    '  if (lipZone + blushA + shadowA + hlA + contourA + linerA + mascaraA + darkA + innerA + foundA + browA < 0.002) discard;',
+    '  if (lipZone + blushA + shadowA + hlA + contourA + linerA + mascaraA + darkA + innerA + foundA + browA + browZone * uBrowCov < 0.002) discard;',
     '  vec3 cam = toLin(texture2D(uVideo, suv).rgb);',
     '  vec3 n = normalize(vNormal); vec3 v = vec3(0.0, 0.0, 1.0); vec3 l = normalize(uLightDir);',
     '  float lipM = 0.0; float lipEdgeW = 0.0; float redN = 0.0; vec3 lipFormN = n; vec3 lipBaseN = n; vec3 lipDetailN = n; vec3 camN = cam;',
@@ -2860,14 +5155,24 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     '        float redT = max(redness(cam), uMouthOpen * zone.x > 0.5 ? rA : redN);',
     '        float raw = (1.0 - smoothstep(uTeethRed.x * uLipRed, uTeethRed.y * uLipRed, redT)) * smoothstep(uTeethBright.x, uTeethBright.y, lN / meanL0);',
     '        teethW = smoothstep(uTeethFirm.x, uTeethFirm.y, raw) * zone.y;',
+    '        if (uMouthOpen * zone.x > 0.5) {',
+    '          float hiC = max(cam.r, max(cam.g, cam.b));',
+    '          float satC = (hiC - min(cam.r, min(cam.g, cam.b))) / max(hiC, 1e-4);',
+    '          float holePale = 1.0 - smoothstep(uTeethSat.x, uTeethSat.y, satC);',
+    '          float holeNotRed = 1.0 - smoothstep(uTeethRed.x * uLipRed, uTeethRed.y * uLipRed, redness(cam));',
+    '          teethW = max(teethW, holePale * holeNotRed);',
+    '        }',
     '      }',
     '    }',
     // Outer edge and open-mouth hole from the screen-space outline, softened as much as the camera
     // image is blurred; the UV mask only adds the inner and corner fades. No per-pixel redness test:
     // at close range it grew lumps along the line (10-25). Reflections are inside the outline, so lip.
     '    vec2 so = uTexel * uOutlineSoft;',
-    '    float inside = (2.0 * outlineAt(suv) + outlineAt(suv + vec2(so.x, 0.0)) + outlineAt(suv - vec2(so.x, 0.0))',
-    '      + outlineAt(suv + vec2(0.0, so.y)) + outlineAt(suv - vec2(0.0, so.y))) / 6.0;',
+    '    float o0 = outlineAt(suv);',
+    // 9 taps (11-13: the 5-tap cross turned a wider radius into a 3-step ramp): centre 4, sides 2, diagonals 1 (at 0.707 of the radius), /16.
+    '    float soft = edgeSoft(suv, so);',
+    // Open mouth: do not let the soft average smear paint into the hole (teeth / inner mouth).
+    '    float inside = mix(soft, o0, uMouthOpen * (1.0 - smoothstep(0.18, 0.55, o0)));',
     '    lipM = m.r * inside * (1.0 - teethW);',
     // Open mouth, along the inner line only (outline G): teeth (redness under the lip/skin midpoint, pale, not a small
     // peak like a lip reflection) and the dark mouth come out of the paint.
@@ -2884,8 +5189,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     // Overlip: the part of the paint outside the landmark outline lies on skin, not lip. Its share
     // (0 on the lip, 1 on the band) picks the bare-skin reference below, and highlights seen there are
     // skin shine, not lip shine.
-    '    float insideBase = (2.0 * baseOutlineAt(suv) + baseOutlineAt(suv + vec2(so.x, 0.0)) + baseOutlineAt(suv - vec2(so.x, 0.0))',
-    '      + baseOutlineAt(suv + vec2(0.0, so.y)) + baseOutlineAt(suv - vec2(0.0, so.y))) / 6.0;',
+    '    float insideBase = edgeSoftBase(suv, so);',
     '    skinRefW = clamp((inside - insideBase) / max(inside, 1e-3), 0.0, 1.0);',
     '    hlCap *= 1.0 - skinRefW; hlPeak *= 1.0 - skinRefW; hlWide *= 1.0 - skinRefW; hlSpark *= 1.0 - skinRefW;',
     // Lip form: the blurred form field says how deep inside each lip (1 deep inside, ~0.5 on its line)
@@ -2916,21 +5220,26 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     // Hand / cup / hair-on-eyes: clip color makeup to face-skin pixels only while that region looks covered.
     // Gate 1 leaves the amount unchanged (no occlusion). Foundation keeps its own bangs / lower-face path.
     '  if (uOccOn > 0.5) {',
-    '    float occSkin = texture2D(uFoundSkin, suv).r;',
+    '    float occSkin = texture2D(uFoundSkin, fuv).r;',
     '    lipM *= mix(occSkin, 1.0, uOccGate.x);',
-    '    blushA *= mix(occSkin, 1.0, uOccGate.z); hlA *= mix(occSkin, 1.0, uOccGate.z); contourA *= mix(occSkin, 1.0, uOccGate.z);',
+    '    blushA *= mix(occSkin, 1.0, uOccGate.z); hlA *= mix(occSkin, 1.0, uOccGate.z);',
+    '    contourA *= mix(occSkin, 1.0, uOccGate.z);',
     '    shadowA *= mix(occSkin, 1.0, uOccGate.y); linerA *= mix(occSkin, 1.0, uOccGate.y); mascaraA *= mix(occSkin, 1.0, uOccGate.y);',
     '    darkA *= mix(occSkin, 1.0, uOccGate.y); innerA *= mix(occSkin, 1.0, uOccGate.y);',
     '  }',
-    '  if (lipM + blushA + shadowA + hlA + contourA + linerA + mascaraA + darkA + innerA + foundA + browA < 0.002) discard;',
+    '  if (lipM + blushA + shadowA + hlA + contourA + linerA + mascaraA + darkA + innerA + foundA + browA + browZone * uBrowCov < 0.002) discard;',
     '  vec3 col = cam;',
     // Face → eyes → lips, each a product layer over the camera (a mixed product color shaded by the
     // camera brightness), so intensity 0 leaves the pixel as it was.
     // Foundation: opaque share = the product color shaded by the camera (the skin's color variation is covered); translucent
     // share = the skin filtered by the pigment (its own color shows through). Coverage moves between the two.
+    // Look skin: the foundation mask cuts the whole landmark brow, so the bare skin of a brow tail kept its old tone next to the
+    // graded skin (a yellow-grey patch, 11-17 pair render). The brow ring (browZone) gets the foundation back off the hairs.
+    '  if (uSkinTone + uSkinClean + uSkinWide + uSkinEven > 0.001 && browZone > 0.002)',
+    '    foundA = max(foundA, uFoundCov * min(1.0, 3.0 * browZone) * (1.0 - smoothstep(0.06, 0.25, 1.0 - lum(cam) / max(uSkinMeanLum, 1e-3))));',
     '  if (foundA > 0.002) {',
     // Landmark oval includes bangs. Prefer selfie-multiclass face skin (class 3); brightness gate is fallback only.
-    '    float skinM = uFoundSkinOn > 0.5 ? texture2D(uFoundSkin, suv).r : smoothstep(uFoundHair.x, uFoundHair.y, lum(cam) / max(uSkinMeanLum, 1e-3));',
+    '    float skinM = uFoundSkinOn > 0.5 ? texture2D(uFoundSkin, fuv).r : smoothstep(uFoundHair.x, uFoundHair.y, lum(cam) / max(uSkinMeanLum, 1e-3));',
     // Lower face: the mask is a screen-space texture a few frames old, so on a moving head its edge lags the face. Below the eyes the
     // paint keeps a floor (uFoundFloor, 0 while a hand or hair covers the lower face, and 0 without a mask) and follows the landmark
     // outline instead. The forehead cap and the upper face keep the mask.
@@ -2943,25 +5252,108 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     // Only the second kind is cut, or the bright nose and cheeks turn into blotches.
     '    float fdSat = length(cam / max(lum(cam), 1e-4) - 1.0) / max(length(uSkinColor / max(lum(uSkinColor), 1e-4) - 1.0), 1e-3);',
     '    foundA *= 1.0 - smoothstep(uFoundTone.x, uFoundTone.y, fdC * smoothstep(0.9, 1.1, fdSat));',
+    '    float skinW = clamp(foundA / max(uFoundCov, 1e-3), 0.0, 1.0);',
+    // Later layers (blush, contour) read the evened skin too; the lip keeps its own camera detail.
+    '    if (uSkinClean > 0.001) { cam = mix(cam, skinClean(cam, suv), skinW * uSkinClean * (1.0 - smoothstep(0.0, 0.3, lipZone))); col = cam; }',
+    // Only the brow hairs are kept out of the evening: the bare skin inside the brow shape (a tail drawn past the real brow)
+    // otherwise kept its old tone and showed as a yellow-grey patch next to the evened skin (11-17 pair render).
+    '    float browHair = browA * smoothstep(0.06, 0.25, 1.0 - lum(cam) / max(uSkinMeanLum, 1e-3));',
+    '    if (uSkinWide > 0.001) {',
+    '      float feature = max(lipZone, max(browHair, max(linerA, max(mascaraA, shadowA))));',
+    '      cam = mix(cam, skinCleanWide(cam, suv), skinW * uSkinWide * (1.0 - smoothstep(0.0, 0.15, feature))); col = cam;',
+    '    }',
+    // Frequency separation: only the low band moves (redness and blotches toward the face's mean hue, dark patches a little
+    // lighter); cam - low, the fine texture, is added back, so pores, hair and creases stay.
+    '    if (uSkinEven > 0.001) {',
+    '      float featureE = max(lipZone, max(browHair, max(linerA, max(mascaraA, shadowA))));',
+    '      vec3 low = skinLowPass(cam, suv);',
+    '      float lowL = lum(low);',
+    '      vec3 even = uSkinColor / max(lum(uSkinColor), 1e-4) * (lowL + 0.25 * max(uSkinMeanLum - lowL, 0.0));',
+    // A white or grey low band is not skin (hair clips, window light inside the mask); specular points blur out of it.
+    '      float lowSat = length(low / max(lowL, 1e-4) - 1.0) / max(length(uSkinColor / max(lum(uSkinColor), 1e-4) - 1.0), 1e-3);',
+    '      cam = max(cam + (mix(low, even, uSkinEven) - low) * skinW * smoothstep(0.3, 0.6, lowSat) * (1.0 - smoothstep(0.0, 0.15, featureE)), vec3(0.0)); col = cam;',
+    '    }',
     '    vec3 pigment = layer(cam, uFoundAlbedo, uSkinMeanLum, uFoundShadeMax);',
     '    vec3 film = cam * sqrt(clamp(uFoundAlbedo / uPaperWhite, 0.0, 1.0));',
     '    col = mix(col, mix(film, pigment, uFoundOpaque), foundA);',
+    // Skin grade: the tint's hue always, its lift only on skin darker than the tint, and the foundation may not brighten a
+    // pale face past a small step (a bright photo times the product colour turned the face into a white mask).
+    '    if (uSkinTone > 0.001) {',
+    '      float lift = clamp((lum(toLin(uSkinTint)) - uSkinMeanLum - 0.1) * 5.0, 0.0, 1.0);',
+    '      col *= mix(1.0, min(1.0, lum(cam) * (1.08 + 0.6 * lift) / max(lum(col), 1e-4)), skinW);',
+    // Keep half of the wearer's own skin colour: another person's look foundation evens the tone, it does not repaint it.
+    '      col = mix(col, cam / max(lum(cam), 1e-4) * lum(col), 0.5 * skinW);',
+    '      vec3 graded = toLin(softLight(toSrgb(col), uSkinTint));',
+    '      graded *= mix(lum(col), lum(graded), lift) / max(lum(graded), 1e-4);',
+    '      col = mix(col, graded, skinW * uSkinTone);',
+    '    }',
     '  }',
+    // Volume: 0 where the surface turns away, 1 where it faces the camera (blended toward the light by trust in it).
+    '  float volFace = mix(clamp(n.z, 0.0, 1.0), clamp(dot(n, l), 0.0, 1.0), uLightConf * uVolLight);',
+    '  contourA *= clamp(1.0 + uVolume.x * (0.7 - volFace), 0.6, 1.5);',
+    '  hlA *= clamp(1.0 + uVolume.y * (volFace - 0.7), 0.7, 1.4);',
     '  if (contourA > 0.002) col = mix(col, powder(cam, uContourAlbedo), contourA);',
-    '  if (blushA > 0.002) col = mix(col, powder(cam, uBlushAlbedo), blushA) + uBlushAlbedo * uLightColor * powderSheen(n, l, v, uFaceRough.x) * blushA;',
+    '  if (uContourDebug > 0.5) col = mix(col, uJawCap > 0.5 ? vec3(0.0, 1.0, 1.0) : vec3(1.0, 0.0, 1.0), clamp(contourA * 1.25, 0.0, 1.0));',
+    '  if (blushA > 0.002) {',
+    // Colour blend (the blush hue at this pixel's own brightness): visible colour without covering the skin texture.
+    // Half the blush chroma over the skin's own (a full linear-chroma swap turned the cheeks neon), with a soft start at the rim.
+    '    if (uBlushColor > 0.001) {',
+    '      float wc = blushA * uBlushColor; wc = wc * wc / (wc + 0.15);',
+    '      vec3 hueB = mix(col / max(lum(col), 1e-4), uBlushAlbedo / max(lum(uBlushAlbedo), 1e-4), 0.5) * lum(col);',
+    '      col = mix(col, hueB, clamp(wc, 0.0, 1.0));',
+    '    }',
+    '    if (uBlushSoft > 0.001) col = mix(col, toLin(softLight(toSrgb(col), toSrgb(uBlushAlbedo))), 1.0 - exp(-blushA * uBlushSoft));',
+    '    else col = mix(col, powder(cam, uBlushAlbedo), blushA);',
+    '    col += uBlushAlbedo * uLightColor * powderSheen(n, l, v, uFaceRough.x) * blushA;',
+    '  }',
     // Highlighter: a little of its light color, then its own sheen and shimmer where the face meets the light.
-    '  if (hlA > 0.002) {',
+    '  if (hlA > 0.002 && uHlNat > 0.5) {',
+    // Natural: light on the skin, not paint on top of it. The lift multiplies the pixel (its colour and fine texture stay), is
+    // smaller where the skin is already bright relative to the face (bright room, a real highlight, no blown-out patch), and the
+    // sheen / glints are the pixel's own colour, slightly desaturated: never a white add.
+    '    float skinRel = lum(col) / max(uSkinMeanLum, 1e-3);',
+    '    float room = (1.0 - smoothstep(uHlHead.x, uHlHead.y, pow(max(lum(col), 1e-4), 0.4545))) * (1.0 - 0.6 * smoothstep(uHlRel.x, uHlRel.y, skinRel));',
+    '    float lobe = powderSheen(n, l, v, uFaceRough.z);',
+    '    vec3 hue = clamp(uHlAlbedo / max(lum(uHlAlbedo), 1e-3), 0.0, 2.0);',
+    '    col *= 1.0 + hlA * room * uHlLift.x * mix(vec3(1.0), hue, uHlLift.y);',
+    '    vec3 soft = mix(col, vec3(lum(col)), 0.35);',
+    '    col += soft * lobe * hlA * room * uHlGloss.x;',
+    '    vec2 gc = floor(vUv * uHlGlintScale);',
+    '    float gh = hash(gc);',
+    '    if (uHlFlake > 0.0 && gh >= uHlGlintDensity) {',
+    '      vec2 gf = fract(vUv * uHlGlintScale) - vec2(0.3 + 0.4 * hash(gc + 2.7), 0.3 + 0.4 * hash(gc + 5.3));',
+    '      float gr = 1.0 - smoothstep(0.1, 0.5, length(gf));',
+    '      vec3 fn = normalize(n + (vec3(hash(gc + 1.3), hash(gc + 7.1), hash(gc + 3.7)) - 0.5) * 0.9);',
+    '      float gs = pow(max(dot(fn, normalize(l + v)), 0.0), 20.0);',
+    '      col += soft * uHlGloss.y * uHlFlake * gr * gs * hlA * room;',
+    '    }',
+    // Video-look glow remains independent of the natural product highlighter. At zero the product path is unchanged.
+    '    if (uHlGlow > 0.001) {',
+    '      float gm = glowMask(suv, lN);',
+    '      col = mix(col, vec3(1.0) - (vec3(1.0) - col) * (vec3(1.0) - uHlAlbedo), clamp(hlA * uHlGlow * mix(0.3, 1.0, gm), 0.0, 1.0));',
+    '      col += uLightColor * (0.35 * gm * gm) * hlA * uHlGlow;',
+    '    }',
+    '  } else if (hlA > 0.002) {',
     '    col = mix(col, layer(cam, uHlAlbedo, uSkinMeanLum, 1.6), 0.35 * hlA);',
+    '    if (uHlGlow > 0.001) {',
+    '      float gm = glowMask(suv, lN);',
+    '      col = mix(col, vec3(1.0) - (vec3(1.0) - col) * (vec3(1.0) - uHlAlbedo), clamp(hlA * uHlGlow * mix(0.3, 1.0, gm), 0.0, 1.0));',
+    '      col += uLightColor * (0.35 * gm * gm) * hlA * uHlGlow;',
+    '    }',
     '    col += mix(uHlAlbedo, vec3(1.0), 0.3) * uLightColor * powderSheen(n, l, v, uFaceRough.z) * hlA + vec3(uHlFlake * flake(vUv, n, l, v) * uLightStrength) * hlA;',
     '  }',
     '  if (shadowA > 0.002) {',
     '    vec3 tint = clamp(uShadowAlbedo / max(uPaperWhite, 1e-3), 0.0, 1.0);',
     '    float hasPearl = step(0.001, uShadowFlakeDensity);',
-    '    float isGloss = (1.0 - hasPearl) * (1.0 - step(0.97, uFaceRough.y));',
-    '    col = mix(col, col * tint, shadowA);',
-    '    col += mix(uShadowAlbedo, vec3(1.0), 0.85) * uLightColor * shadowSheen(n, l, v, uFaceRough.y) * uShadowSpec * isGloss * 2.2 * shadowA;',
+    '    float isGloss = max((1.0 - hasPearl) * (1.0 - step(0.97, uFaceRough.y)), uShadowMetal);',
+    '    col = mix(col, uShadowZoned > 0.5 ? shadowPack(col, cam, uShadowAlbedo) : col * tint, shadowA);',
+    // Video looks: the sheen and pearl below, as before. Product shadows get theirs after both colour passes (11-17 v2).
+    '    if (uShadowZoned < 0.5) {',
+    // Metallic: the sheen and the pearl take the shade's own hue (bronze, rose gold), not a near-white.
+    '    vec3 metalTint = mix(uShadowAlbedo / max(max(uShadowAlbedo.r, max(uShadowAlbedo.g, uShadowAlbedo.b)), 0.05), vec3(1.0), 0.25);',
+    '    col += mix(mix(uShadowAlbedo, vec3(1.0), 0.85), metalTint, uShadowMetal) * uLightColor * shadowSheen(n, l, v, uFaceRough.y) * uShadowSpec * isGloss * 2.2 * shadowA;',
     '    float pearlW = lidPearlFade(m.b);',
-    '    vec3 pearl = mix(uShadowAlbedo, vec3(0.93, 0.96, 1.0), 0.62);',
+    '    vec3 pearl = mix(mix(uShadowAlbedo, vec3(0.93, 0.96, 1.0), 0.62), metalTint, uShadowMetal);',
     '    if (uLidSparkle > 0.5) {',
     '      float grain = lidGrain2(vUv) * uLidOpen;',
     '      vec3 lS = normalize(mix(vec3(0.0, 0.25, 1.0), l, uLightConf));',
@@ -2981,20 +5373,104 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     '    float lidMid = smoothstep(0.3, 0.55, m.b) * (1.0 - smoothstep(0.7, 0.95, m.b));',
     '    float lidLobe = lobeN(max(dot(n, normalize(mix(vec3(0.0, 0.25, 1.0), l, uLightConf) + v)), 0.0), 0.5);',
     '    col *= 1.0 + uPearl * lidMid * lidLobe * shadowA;',
+    // Metallic: a wide foil highlight in the middle of the lid that slides with the head, in the shade's own hue.
+    '    }',
     '  }',
     // Second shadow color over the first, at the outer corner and the lower lash line.
-    '  if (darkA > 0.002) col = mix(col, powder(cam, uShadow2Albedo), darkA);',
+    // Product shadow (11-17): one more pass of pigment over what is there, so the two colours mix like layered powder.
+    '  if (darkA > 0.002) col = mix(col, uShadowZoned > 0.5 ? shadowPack(col, cam, uShadow2Albedo) : powder(cam, uShadow2Albedo), darkA);',
+    // 11-17 v3 product lid finish, after both colour passes. 1) Overlay of the camera relief over the colour: the colour
+    // keeps the lid's own light and shade, folds and skin grain (crease hold deepens the darker side). 2) A micro normal
+    // from that relief (brightness read as height: an approximation, no wrinkle detection). 3) One material per finish
+    // (uPearlD.w): matte none; satin a wide soft sheen; shimmer micro + fine round grains; metallic a continuous foil
+    // sheen on crinkle noise; glitter three sizes of flat flakes in mixed silhouettes, each its own mirror; glossy a sharp
+    // white wet coat. Grains lift the colour under them (so they take its shade); only flashes add light. Every light
+    // term follows the camera shade (no white highlight in a crease or in a dark room) and the room light colour.
+    '  float lidPaint = max(shadowA, darkA);',
+    '  if (uShadowZoned > 0.5 && lidPaint > 0.002) {',
+    '    float camL = lum(cam);',
+    '    vec3 rel = lidRelief(suv, camL);',
+    '    float rz = rel.z - 1.0;',
+    '    float detail = 0.5 + 0.5 * clamp(rz * (rz < 0.0 ? 1.0 + uPearlD.z : 1.0), -0.6, 0.6);',
+    '    col = mix(col, toLin(overlayB(toSrgb(col), vec3(detail))), uPearlC.z * lidPaint);',
+    '    vec3 nm = normalize(n + uPearlC.x * vec3(-rel.x, -rel.y, 0.0));',
+    '    float shadeW = smoothstep(0.25, 0.9, camL / max(uSkinMeanLum, 1e-3));',
+    '    float ridge = mix(1.0, smoothstep(0.9, 1.06, rel.z), min(uPearlC.x, 1.0) * 0.7);',
+    // 11-17 v7: the outer V (darkA) counts as painted lid too, so the pearl reaches the outer corner.
+    '    float edgeW = smoothstep(0.0, uPearlC.w, max(m.b, darkA / max(uShadow2Cov, 1e-3)));',
+    // The finish shows wherever the product is (pres), not in proportion to the pigment opacity (a sheer shimmer still shines).
+    '    float lit = shadeW * ridge * edgeW * smoothstep(0.02, 0.3, lidPaint);',
+    '    float mode = uPearlD.w;',
+    '    float isMetal = step(2.5, mode) * step(mode, 3.5); float isGlitter = step(3.5, mode) * step(mode, 4.5); float isGlossy = step(4.5, mode);',
+    '    vec3 tintN = uShadowAlbedo / max(max(uShadowAlbedo.r, max(uShadowAlbedo.g, uShadowAlbedo.b)), 0.05);',
+    '    vec3 lS = normalize(mix(vec3(0.0, 0.25, 1.0), l, uLightConf));',
+    '    vec3 hS = normalize(lS + v);',
+    '    vec3 room = uLightColor * uExposure;',
+    // Broad sheen: tinted for powders, a clear white coat with a little Fresnel for glossy.
+    '    float sheen = lobeN(max(dot(nm, hS), 0.0), uPearlB.z);',
+    '    float fres = mix(1.0, 0.35 + 0.65 * pow(1.0 - max(dot(nm, v), 0.0), 3.0) + 0.4, isGlossy);',
+    '    col += mix(mix(tintN, vec3(1.0), 0.6), vec3(1.0), isGlossy) * room * (mix(0.45, 1.8, isGlossy) * uPearlB.y * sheen * fres * lit);',
+    '    float lidMid = smoothstep(0.3, 0.55, m.b) * (1.0 - smoothstep(0.7, 0.95, m.b));',
+    '    col *= 1.0 + uPearl * lidMid * lobeN(max(dot(nm, hS), 0.0), 0.5) * shadowA * ridge;',
+    '    if (isMetal > 0.5) {',
+    '      vec3 nf = nm;',
+    '      float ndh = max(dot(nf, hS), 0.0);',
+    '      col = mix(col, col * 0.85, 0.3 * lidPaint * edgeW);',
+    '      col += tintN * mix(vec3(1.0), tintN, 0.4) * room * ((0.5 * lobeN(ndh, uPearlB.w) + 0.4 * lobeN(ndh, min(2.2 * uPearlB.w, 1.0))) * uPearlB.y * lit);',
+    '    }',
+    // Wet coat: the colour under it reads a little deeper and richer, and a clear white highlight sits where the lid
+    // already catches the light in the camera (the lit side of each fold), like a gloss film over the skin's own shine.
+    '    if (isGlossy > 0.5) {',
+    '      col = mix(col, col * col / max(lum(col), 1e-3), 0.12 * lidPaint);',
+    '      float wet = smoothstep(1.0, 1.1, rel.z) * smoothstep(0.6, 1.0, camL / max(uSkinMeanLum, 1e-3));',
+    '      col += room * (0.28 * uPearlB.y * wet * wet * edgeW * smoothstep(0.02, 0.3, lidPaint));',
+    '    }',
+    '    if (uLidSparkle > 0.5 && uVoroA.w > 0.001) {',
+    // Flashes keep a light just above the camera, so they follow the head, not the 0.5 s light estimate.
+    '      vec3 hF = normalize(normalize(mix(vec3(0.0, 0.35, 1.0), l, 0.5 * uLightConf)) + v);',
+    // 11-17 v7: no uLidOpen here (the pearl stays on a closed lid; the grains are on the lid UV, so they follow it).
+    // Along the eye: a little lighter at the inner corner, fading past the outer corner; denser at the lid centre.
+    '      vec2 spP = shadowSpan(vUv);',
+    '      float latW = mix(0.75, 1.0, smoothstep(-0.05, 0.3, spP.x)) * (1.0 + 0.35 * smoothstep(0.7, 1.0, spP.x)) * (1.0 - smoothstep(1.2, 1.35, spP.x));',
+    '      float cxP = (spP.x - 0.5) / 0.28; float cyP = (spP.y - 0.13) / 0.12;',
+    '      float centerW = exp(-cxP * cxP - cyP * cyP);',
+    '      float pw = mix(0.55, 1.0, lidPearlFade(m.b)) * shadeW * edgeW * uShadowFlake * latW * (1.0 + 0.8 * centerW * uVoroD.w);',
+    '      vec2 axP = lidAxisAt(vUv);',
+    '      vec3 Tp = normalize(vec3(axP, 0.0) - nm * dot(vec3(axP, 0.0), nm)); vec3 Bp = cross(nm, Tp);',
+    '      vec4 pr = lidVoroPearl(vUv, nm, Tp, Bp, hF);',
+    '      if (uVoroD.x > 0.001) pr += uVoroD.x * lidMicroDust(vUv, nm, Tp, Bp, hF);',
+    '      if (uVoroD.z > 0.5) pr += lidHexFlake(vUv, nm, Tp, Bp, hF) * smoothstep(-0.02, 0.06, spP.y);',
+    // Grains in a pearl colour (the shade lifted toward white; metallic keeps its hue), lifting the colour under them.
+    // 11-19 v9: glitter flakes (fill 1) carry the product colour (15% toward white), shimmer keeps its pearl (45%).
+    '      vec3 pearlTint = mix(mix(tintN, vec3(1.0), mix(0.45, 0.15, uVoroB.x)), tintN, isMetal);',
+    '      float bodyP = pr.w * pw * mix(0.6, 1.0, ridge);',
+    '      col = mix(col, col * mix(vec3(1.0), 1.2 * pearlTint, 0.5), clamp(0.5 * bodyP, 0.0, 1.0));',
+    '      col *= 1.0 + uVoroC.x * bodyP;',
+    '      col += pearlTint * room * (uVoroC.y * pr.rgb * ridge * pw);',
+    // Lid-centre reflection: a broad lobe on the micro normal over the middle of the lid, so the bright spot slides as
+    // the head turns (the reference's glowing centre).
+    '      col += pearlTint * room * (uVoroD.w * 0.45 * centerW * lobeN(max(dot(nm, hS), 0.0), 0.45) * lit * latW);',
+    '    }',
+    '  }',
     // Inner-corner pearl: a light pearl over the shadow, with its own soft sheen.
     '  if (innerA > 0.002) col = mix(col, powder(cam, uInnerAlbedo), innerA) + uInnerAlbedo * uLightColor * powderSheen(n, l, v, 0.3) * innerA;',
     // Liner: one flat opaque ink over everything under it (eyeshadow included). Product color under the room
     // light only: no camera shading, sheen, highlight or texture. Mascara stays a camera-shaded pigment.
-    '  if (linerA > 0.002) col = mix(col, uLinerAlbedo * uLightColor * uExposure, linerA);',
+    // 11-16: the ink follows a share (uLinerShade) of the camera shading, so a liner in the lid's shade is a little darker.
+    // Video look toneMap: pull ink brightness toward this pixel vs face-mean (cheap local tone match; 0 = off).
+    '  if (linerA > 0.002) {',
+    '    vec3 ink = uLinerAlbedo * uLightColor * uExposure * mix(1.0, clamp(lum(cam) / max(uSkinMeanLum, 1e-3), 0.7, 1.1), uLinerShade);',
+    '    if (uLookToneMap > 0.001) ink *= mix(1.0, clamp(lum(cam) / max(uSkinMeanLum, 1e-3), 0.55, 1.35), uLookToneMap);',
+    '    col = mix(col, ink, linerA);',
+    '  }',
     // Brow, as a real product leaves it (no generated strands, no flat cover): 1) pencil/powder, a
     // translucent film over skin and hair inside the feathered brow shape, never brighter than the camera;
     // 2) brow mascara, only on hairs (darker than the bare skin just outside the brow): the camera
     // brightness keeps each hair, the chromaticity moves to the product's, and a dark hair lifts a little
     // toward a lighter shade. Hex unchanged (1-1).
-    '  if (browA > 0.002) {',
+    // 11-17: bangs that cross the brow mask are dark too, so they used to take the brow tint and float on the hair.
+    // Face-skin (when the segmenter is on) or a dense dark neighbourhood (bang sheet) cuts that paint; sparse brow hairs stay.
+    '  if (browA > 0.002 || browZone * uBrowCov > 0.002) {',
     '    float camL = lum(cam);',
     '    vec2 bpx = suv / uTexel;',
     '    float selB = step(distance(bpx, 0.5 * (uBrowHead[1] + uBrowTail[1]) / uTexel), distance(bpx, 0.5 * (uBrowHead[0] + uBrowTail[0]) / uTexel));',
@@ -3006,18 +5482,91 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     '    sAbove += lum(toLin(texture2D(uVideo, mix(uBrowSkin[4], uBrowSkin[10], selB)).rgb));',
     '    sAbove += lum(toLin(texture2D(uVideo, mix(uBrowSkin[5], uBrowSkin[11], selB)).rgb));',
     '    float skinRef = max(max(sBelow, sAbove) / 3.0, 1e-3);',
-    '    float hairW = smoothstep(0.10, 0.45, 1.0 - camL / skinRef)',
-    '      * (1.0 - smoothstep(0.85, 1.0, camL / max(uSkinMeanLum, 1e-3)));',
-    '    col = mix(col, powder(cam, uBrowAlbedo), browA * uBrowPowder);',
-    '    vec3 chromaP = uBrowAlbedo / max(dot(uBrowAlbedo, vec3(1.0)), 1e-4);',
-    '    vec3 chromaC = cam / max(dot(cam, vec3(1.0)), 1e-4);',
-    '    vec3 tinted = col * clamp(chromaP / max(chromaC, vec3(1e-4)), 0.0, 1.5);',
-    '    float tL = max(lum(tinted), 1e-4);',
-    '    float pL = lum(uBrowAlbedo * uLightColor * uExposure) * clamp(skinRef / max(uSkinMeanLum, 1e-3), 0.3, 1.2);',
-    '    tinted *= mix(tL, max(tL, pL), uBrowLift) / tL;',
-    '    col = mix(col, tinted, browA * hairW);',
+    // 11-17 v3 (render on the bare face: the whole brow shape filled, = the sticker). The old hair test compared each pixel with
+    // the forehead skin; the skin inside a brow is 10-20% darker than the forehead, so the skin between hairs counted as hair.
+    // Now a hair is a pixel darker than the LOCAL skin (black top-hat, as hair-removal filters do): the brightest of 8 taps half
+    // a brow height away is the skin there, the darkest is the brow's darkest hair. The hair weight is normalised by that darkest
+    // hair, so a sparse grey brow and a dense black one both reach full colour on their hairs, and bare skin gets none.
+    '    vec2 hr = uTexel * max(3.0, 0.5 * uBrowHpx);',
+    '    float lmax = camL; float lmin = camL; float hl;',
+    '    hl = lum(toLin(texture2D(uVideo, suv + vec2(hr.x, 0.0)).rgb)); lmax = max(lmax, hl); lmin = min(lmin, hl);',
+    '    hl = lum(toLin(texture2D(uVideo, suv - vec2(hr.x, 0.0)).rgb)); lmax = max(lmax, hl); lmin = min(lmin, hl);',
+    '    hl = lum(toLin(texture2D(uVideo, suv + vec2(0.0, hr.y)).rgb)); lmax = max(lmax, hl); lmin = min(lmin, hl);',
+    '    hl = lum(toLin(texture2D(uVideo, suv - vec2(0.0, hr.y)).rgb)); lmax = max(lmax, hl); lmin = min(lmin, hl);',
+    '    hl = lum(toLin(texture2D(uVideo, suv + 0.7 * hr).rgb)); lmax = max(lmax, hl); lmin = min(lmin, hl);',
+    '    hl = lum(toLin(texture2D(uVideo, suv - 0.7 * hr).rgb)); lmax = max(lmax, hl); lmin = min(lmin, hl);',
+    '    hl = lum(toLin(texture2D(uVideo, suv + 0.7 * vec2(hr.x, -hr.y)).rgb)); lmax = max(lmax, hl); lmin = min(lmin, hl);',
+    '    hl = lum(toLin(texture2D(uVideo, suv + 0.7 * vec2(-hr.x, hr.y)).rgb)); lmax = max(lmax, hl); lmin = min(lmin, hl);',
+    // Dense brows: all taps can be hair, so the local skin never drops below most of the bare skin outside the brow.
+    '    float localSkin = max(min(lmax, 1.3 * skinRef), uBrowSkinFloor * skinRef);',
+    '    float hairD = clamp(1.0 - camL / localSkin, 0.0, 1.0);',
+    '    float darkest = clamp(1.0 - lmin / localSkin, 0.0, 1.0);',
+    '    float hairW = smoothstep(uBrowHairEdge, uBrowHairEdge + max(0.15, darkest), hairD)',
+    '      * (1.0 - smoothstep(0.9, 1.05, camL / max(uSkinMeanLum, 1e-3)));',
+    // Along the brow (0 head, 1 tail): the head comes in softly, the tail thins out; each region keeps its own fade.
+    '    vec2 hP = mix(uBrowHead[0], uBrowHead[1], selB) / uTexel; vec2 tP = mix(uBrowTail[0], uBrowTail[1], selB) / uTexel;',
+    '    float bu = dot(bpx - hP, tP - hP) / max(dot(tP - hP, tP - hP), 1.0);',
+    '    float region = mix(uBrowHeadSoft, 1.0, smoothstep(-0.08, 0.25, bu)) * (1.0 - uBrowTailFade * smoothstep(0.8, 1.1, bu));',
+    // 11-17 fringe guard. The selfie segmenter calls the brows face skin and the fringe locks over them hair (render of the
+    // user's bare face). A pixel loses the brow colour only if it is hair AND hair also lies one brow height above it (a lock
+    // that comes down from the forehead), so a dense brow that the mask might call hair keeps its colour (skin above it).
+    '    if (uBrowFringeOn > 0.0) {',
+    '      vec2 bAx = normalize(tP - hP + vec2(1e-3, 0.0));',
+    '      vec2 bUp = vec2(bAx.y, -bAx.x); if (bUp.y > 0.0) bUp = -bUp;',
+    '      vec2 st = bUp * uBrowHpx * uTexel; vec2 sd = bAx * 0.5 * uBrowHpx * uTexel;',
+    '      float hHere = max(texture2D(uFoundSkin, fuv).g, max(texture2D(uFoundSkin, fuv + 0.4 * sd).g, texture2D(uFoundSkin, fuv - 0.4 * sd).g));',
+    '      float hUp = max(texture2D(uFoundSkin, fuv + st).g, max(texture2D(uFoundSkin, fuv + st + sd).g, texture2D(uFoundSkin, fuv + st - sd).g));',
+    '      region *= 1.0 - uBrowFringeOn * smoothstep(0.25, 0.6, hHere) * smoothstep(0.25, 0.6, hUp);',
+    '    }',
+    // Hair-aware tint mean: 8 camera taps around, only those darker than the bare skin (also used to spot a bang sheet).
+    '    float hs = 0.0; float hn = 0.0;',
+    '    vec2 bangHr = uTexel * max(2.0, 0.6 * uBrowSoft);',
+    '    hl = lum(toLin(texture2D(uVideo, suv + vec2(bangHr.x, 0.0)).rgb)); hs += hl * step(hl, 0.8 * skinRef); hn += step(hl, 0.8 * skinRef);',
+    '    hl = lum(toLin(texture2D(uVideo, suv - vec2(bangHr.x, 0.0)).rgb)); hs += hl * step(hl, 0.8 * skinRef); hn += step(hl, 0.8 * skinRef);',
+    '    hl = lum(toLin(texture2D(uVideo, suv + vec2(0.0, bangHr.y)).rgb)); hs += hl * step(hl, 0.8 * skinRef); hn += step(hl, 0.8 * skinRef);',
+    '    hl = lum(toLin(texture2D(uVideo, suv - vec2(0.0, bangHr.y)).rgb)); hs += hl * step(hl, 0.8 * skinRef); hn += step(hl, 0.8 * skinRef);',
+    '    hl = lum(toLin(texture2D(uVideo, suv + bangHr).rgb)); hs += hl * step(hl, 0.8 * skinRef); hn += step(hl, 0.8 * skinRef);',
+    '    hl = lum(toLin(texture2D(uVideo, suv - bangHr).rgb)); hs += hl * step(hl, 0.8 * skinRef); hn += step(hl, 0.8 * skinRef);',
+    '    hl = lum(toLin(texture2D(uVideo, suv + vec2(bangHr.x, -bangHr.y)).rgb)); hs += hl * step(hl, 0.8 * skinRef); hn += step(hl, 0.8 * skinRef);',
+    '    hl = lum(toLin(texture2D(uVideo, suv + vec2(-bangHr.x, bangHr.y)).rgb)); hs += hl * step(hl, 0.8 * skinRef); hn += step(hl, 0.8 * skinRef);',
+    // Bang sheet (many dark neighbours) or a thin strand that continues up into the forehead hair.
+    '    vec2 bangStep = mix(uBrowUp[0], uBrowUp[1], selB);',
+    '    float bangCont = 0.0;',
+    '    bangCont += step(lum(toLin(texture2D(uVideo, suv + bangStep * 0.35).rgb)), 0.85 * skinRef);',
+    '    bangCont += step(lum(toLin(texture2D(uVideo, suv + bangStep * 0.7).rgb)), 0.85 * skinRef);',
+    '    bangCont += step(lum(toLin(texture2D(uVideo, suv + bangStep * 1.15).rgb)), 0.85 * skinRef);',
+    '    bangCont += step(lum(toLin(texture2D(uVideo, suv + bangStep * 1.7).rgb)), 0.85 * skinRef);',
+    '    float strandCut = smoothstep(1.0, 2.8, bangCont) * hairW;',
+    '    float denseCut = 0.95 * smoothstep(0.5, 0.9, hn / 8.0);',
+    '    float skinG = uFoundSkinOn > 0.5 ? smoothstep(uBrowBang.x, uBrowBang.y, texture2D(uFoundSkin, fuv).r) : 1.0;',
+    '    float underHair = skinG * (1.0 - max(denseCut, 0.9 * strandCut));',
+    '    region *= underHair;',
+    // The pencil film fills only the gaps of the drawn shape, mostly on hairs; bare skin keeps a faint trace (no flat shape).
+    '    col = mix(col, powder(cam, uBrowAlbedo), browA * uBrowPowder * region * mix(0.3, 1.0, hairW));',
+    // Hair tint: product chroma; each hair keeps its light relative to the brow's mean hair (grain), around the product's own
+    // brightness, so a black hair turns light brown and a grey one deeper. Coverage on hairs is full early (no grey leftovers).
+    '    float hairMeanL = mix(lmin, localSkin, 0.4);',
+    '    float grain = clamp(camL / max(hairMeanL, 1e-4), 0.55, 1.6);',
+    '    float prodL = lum(uBrowAlbedo * uLightColor * uExposure) * clamp(localSkin / max(uSkinMeanLum, 1e-3), 0.3, 1.2) * uBrowHairDepth;',
+    '    float newL = mix(camL, prodL * grain, uBrowShift);',
+    '    vec3 hairCol = uBrowAlbedo * uLightColor / max(lum(uBrowAlbedo * uLightColor), 1e-4) * newL;',
+    '    col = mix(col, hairCol, smoothstep(0.0, 0.75, uBrowCov) * hairW * browZone * region);',
     '  }',
-    '  if (mascaraA > 0.002) col = mix(col, layer(cam, uMascaraAlbedo, uSkinMeanLum, 1.0), mascaraA);',
+    '  if (mascaraA > 0.002) {',
+    '    vec3 lashCol = layer(cam, uMascaraAlbedo, uSkinMeanLum, 1.0);',
+    '    if (uLookToneMap > 0.001) lashCol *= mix(1.0, clamp(lum(cam) / max(uSkinMeanLum, 1e-3), 0.55, 1.35), uLookToneMap);',
+    '    col = mix(col, lashCol, mascaraA);',
+    '  }',
+    // 11-16 glint: the room light along the curl of each strand (R of the brow canvas); follows the light, so a dark room dims it.
+    '  if (mascaraA > 0.002 && uLashGloss > 0.0) col += uLightColor * uExposure * uLightStrength * lashGlintAt(suv) * uLashGloss * mascaraA;',
+    // 11-16: the person's own lashes. Near the drawn lash line only, a pixel darker than the bare skin takes the mascara
+    // (the same layer as the strands), so the real hairs carry the product and the drawn strands only add length and curl.
+    '  if (uLashBand > 0.0 && uEyeRect.x > -1.0) {',
+    '    float ownL = lum(cam);',
+    '    float ownHair = smoothstep(0.10, 0.45, 1.0 - ownL / max(uSkinMeanLum, 1e-3)) * smoothstep(0.03, 0.2, eyeC.g);',
+    '    vec3 ownOv = toLin(hardLight(toSrgb(layer(cam, uMascaraAlbedo, uSkinMeanLum, 1.0)), toSrgb(col))) * 0.85;',
+    '    col = mix(col, ownOv, ownHair * uMascaraCov * 0.7);',
+    '  }',
     '  if (lipM > 0.002) {',
     '    float core = smoothstep(0.5, 0.95, lipM);',
     '    float meanL = mix(max(uLipMeanLum, 1e-3), max(uSkinMeanLum, 1e-3), skinRefW);',
@@ -3041,13 +5590,16 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     '    float smoothT = 1.0 - uLipRough;',
     '    float uneven = 1.0 + uCreaseCover * (max(creaseW, 0.0) * (1.0 - smoothT) - max(-creaseW, 0.0) * smoothT);',
     '    float cov = clamp(lipM * uLipCov * uneven, 0.0, 1.0);',
-    // Coverage first moves the bare lip toward the product color; only the see-through share of the
-    // film then tints it like the dye on white paper, by the dye's hue only (its brightness is already in
-    // the mix above). Filtering by the full dye color darkened twice: a sheer nude made a red lip darker
-    // (L* 43 vs 47, 10-25) and a sheer coral made a pale red lip darker than both (L* 50 → 41, 10-26).
+    '    if (uLookLip.x > 0.001) cov *= mix(1.0 - uLookLip.x, 1.0, mouthZone(suv * uViewport).y);',
+    // The shine has its own cover: a lip oil / balm tints only 10..20% but its gloss covers the whole lip. Every other finish
+    // sends the same value for both, so nothing else changes.
+    '    float glossCov = clamp(lipM * uLipGlossCov * uneven, 0.0, 1.0);',
+    // Coverage moves the bare lip toward the product color. A translucent film tints only the remaining
+    // uncovered bare-lip contribution: filtering the already-covered pigment a second time pushed its
+    // chroma beyond the chosen color. Hue-only filtering avoids applying the dye brightness twice.
     '    vec3 paint = mix(rPx, uLipAlbedo, cov);',
     '    vec3 filt = clamp(uLipAlbedo / uPaperWhite, 0.0, 1.0);',
-    '    vec3 mixCol = paint * mix(vec3(1.0), filt / max(lum(filt), 1e-3), cov * uLipTranslucent);',
+    '    vec3 mixCol = paint + rPx * (filt / max(lum(filt), 1e-3) - vec3(1.0)) * (cov * uLipTranslucent * (1.0 - cov));',
     // Light and shade come only from the camera and the light-driven lip form; no lightness or chroma
     // fixed by UV position (that drew the upper lip dark and the lower centre light whatever the light).
     '    vec3 ratio = clamp(mixCol / rPx, 0.0, uRatioMax);',
@@ -3113,19 +5665,68 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     // middle of the lips (landmarks 0 and 17), inside the lip body.
     '    float cd = dot(suv * uViewport - uLipCenter.xy, uLipCenter.zw) / max(uCenterHalf, 1.0);',
     '    layered *= 1.0 + uCenterHl * exp(-cd * cd) * smoothstep(0.6, 0.95, lipDepth) * cov * (1.0 - skinRefW);',
+    // Contrast match (TUNING.lipSeamMatch): a pixel darker than its reference keeps the bare lip's depth below it in L*; only
+    // the extra depth the brighter paint gave it is lifted. Seam (closed mouth, near the inner line): reference = the lips on
+    // both sides across the mouth. Open mouth: no seam term (the samples would land on teeth and fill the gap red).
+    '    float seamW = 0.0; float seamRefP = 0.0; float seamDepB = 0.0;',
+    '    if (uDepthMatch.x + uDepthMatch.y > 0.0) {',
+    // Faded out toward the mouth corners (from 70 to 90% of the half mouth width): the corner shadow is real, not paint.
+    '      float along = abs(dot(suv * uViewport - uLipCenter.xy, uLipCenter.zw)) / max(uSeamPx.y, 1.0);',
+    '      seamW = mouthZone(suv * uViewport).y * (1.0 - uMouthOpen) * (1.0 - smoothstep(0.7, 0.9, along));',
+    '      vec2 pp = vec2(-uLipCenter.w, uLipCenter.z) * uSeamPx.x / uViewport;',
+    '      float refS = 0.5 * (lum(toLin(texture2D(uVideo, suv + pp).rgb)) + lum(toLin(texture2D(uVideo, suv - pp).rgb)));',
+    '      float refB = mix(wideL, max(refS, wideL), seamW);',
+    '      float lp0 = max(lum(layered), 1e-5);',
+    '      if (camL < refB) {',
+    '        float lp = lstar(lp0);',
+    // The painted reference = the reference × the paint gain of the lips beside it. Surface: this pixel's gain without its
+    // own crease term (fill deepens creases on detail > 1 finishes). Seam: the seam itself is thinly painted (lower lipM), so
+    // the gain of a fully covered lip (lipM 1) is used.
+    '        float gN = clamp(lum(mix(rPx, uLipAlbedo, clamp(uLipCov, 0.0, 1.0))) / max(lum(rPx), 1e-4), 0.25, uRatioMax);',
+    '        float gS = lp0 / (camL * clamp(fill, 0.6, 1.6));',
+    '        float refP = refB * mix(gS, max(gS, gN), seamW);',
+    '        float extra = (lstar(refP) - lp) - (lstar(refB) - lstar(camL));',
+    '        float sW = mix(uDepthMatch.x * cov * core * (1.0 - skinRefW), uDepthMatch.y * clamp(uLipCov, 0.0, 1.0), seamW);',
+    '        float lt = lp + sW * max(extra, 0.0);',
+    '        seamRefP = refP; seamDepB = lstar(refB) - lstar(camL);',
+    '        layered *= ystar(lt) / lp0;',
+    '      }',
+    '    }',
+    // Overlay layer (TUNING.lipOverlay, on): the product colour in Overlay mode in sRGB, Soft Light on dark pixels so a shadow
+    // does not get darker. Share × cov, so intensity 0 leaves the lip as it was.
+    '    if (uLipOverlay > 0.0) {',
+    '      vec3 bs = clamp(toSrgb(layered), 0.0, 1.0); vec3 ps = toSrgb(uLipAlbedo);',
+    '      vec3 ovl = mix(2.0 * bs * ps, 1.0 - 2.0 * (1.0 - bs) * (1.0 - ps), step(0.5, bs));',
+    '      vec3 slt = mix(bs - (1.0 - 2.0 * ps) * bs * (1.0 - bs), bs + (2.0 * ps - 1.0) * (sqrt(bs) - bs), step(0.5, ps));',
+    '      float ovW = clamp((dot(bs, vec3(0.2126, 0.7152, 0.0722)) - 0.18) / 0.25, 0.0, 1.0);',
+    '      layered = toLin(mix(bs, mix(slt, ovl, ovW), uLipOverlay * cov));',
+    '    }',
     // A light shade on a bright spot must stay that shade, not clip to white: soft knee on the peak
     // channel, whole color scaled (hue kept, light/dark order kept). Real speculars are added below.
     '    float pk = max(layered.r, max(layered.g, layered.b));',
     '    float pkSoft = pk < 0.7 ? pk : 0.7 + 0.3 * (1.0 - exp(-(pk - 0.7) / 0.3));',
     '    layered *= pkSoft / max(pk, 1e-4);',
-    '    float smooth1 = smoothT;',
+    // Reflection smoothness: the finish's own, or (a lip oil / balm over a colour lip) the smoother of the two. The colour path above
+    // keeps smoothT. Without a care layer uGlossRough = uLipRough, so nothing else changes.
+    '    float smooth1 = 1.0 - uGlossRough;',
     '    float keepHl = mix(1.0, mix(uHlKeep.x, uHlKeep.y, smooth1), cov);',
     // Clear coat: GGX on the real mesh normal toward the estimated light, plus glints on lip ridges.
     '    float glint = max(hpAbs - uGlintThreshold * meanL, 0.0) * uLipGlint * smooth1 * smooth1;',
     '    float lightMix = max(uLightConf, uSpecFill);',
-    '    float specPbr = ggx(n, l, v, uLipRough) * max(dot(n, l), 0.0) * uLightStrength * uExposure * uSkinRef * lightMix;',
-    '    float peakMask = pow(max(dot(n, normalize(l + v)), 0.0), mix(28.0, 64.0, uLipRough)) * core;',
+    '    float specPbr = ggx(n, l, v, uGlossRough) * max(dot(n, l), 0.0) * uLightStrength * uExposure * uSkinRef * lightMix;',
+    '    float peakMask = pow(max(dot(n, normalize(l + v)), 0.0), mix(28.0, 64.0, uGlossRough)) * core;',
     // Broad glow and sheen: the smooth form, or part of the lip's own lines with it (wideDetail).
+    // Upper-lip rim, shine only (11-23 finish plan D, user): the form normal tilts up at the upper lip's top line and met the
+    // frontal source's half vector there, so gloss and sheen piled into a band along the lip's top edge (phone captures; 5
+    // faces: 26 % of a gloss's shine in the top 30 % of the upper lip, 12–17 % if spread evenly). The upward part of that tilt
+    // is scaled by MATERIALS rimTilt for the reflection terms only; colour and form shading above keep the full form.
+    '    if (uRimTilt < 0.999) {',
+    '      vec2 qq = suv * uViewport - uLipCenter.xy; vec2 dn = vec2(-uLipCenter.w, uLipCenter.z); if (dn.y < 0.0) dn = -dn;',
+    '      float upW = 1.0 - smoothstep(-2.0, 2.0, dot(qq, dn));',
+    '      vec3 dN = lipFormN - lipBaseN; vec3 dD = lipDetailN - lipFormN;',
+    '      float kR = mix(1.0, uRimTilt, upW * step(0.0, dN.y));',
+    '      lipFormN = normalize(lipBaseN + vec3(dN.x, dN.y * kR, dN.z)); lipDetailN = normalize(lipFormN + dD);',
+    '    }',
     '    vec3 lipMidN = uWideDetail > 0.0 ? normalize(mix(lipFormN, lipDetailN, uWideDetail)) : lipFormN;',
     '    float sheen = pow(max(dot(lipMidN, normalize(l + v)), 0.0), mix(4.0, 10.0, smooth1)) * smooth1 * smooth1 * uLipSheen * lightMix * core;',
     // Finish highlight on the lip form: GGX at the finish's roughness, the light's color and strength,
@@ -3143,8 +5744,8 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     // A selfie always has a soft frontal source too (phone screen, the room in front): with a strong
     // side key light no lip normal faces its half vector, but the gloss still catches the front.
     '    vec3 hK = normalize(lG + v), hF = normalize(vec3(0.0, 0.3, 1.0) + v);',
-    '    float rS = sqrt(uLipRough * uLipRough + uLightSize.x * uLightSize.x);',
-    '    float rW = sqrt(uLipRough * uLipRough + uLightSize.y * uLightSize.y);',
+    '    float rS = sqrt(uGlossRough * uGlossRough + uLightSize.x * uLightSize.x);',
+    '    float rW = sqrt(uGlossRough * uGlossRough + uLightSize.y * uLightSize.y);',
     '    vec3 mT = vec3(uLipCenter.zw, 0.0);',
     '    float sK = uGlossAniso > 0.0 ? lobeA(lipDetailN, mT, hK, rS, uGlossAniso) : lobeN(max(dot(lipDetailN, hK), 0.0), rS);',
     '    float sF = uGlossAniso > 0.0 ? lobeA(lipDetailN, mT, hF, rS, uGlossAniso) : lobeN(max(dot(lipDetailN, hF), 0.0), rS);',
@@ -3155,26 +5756,117 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     '    float edgeLo = mix(0.0, 0.3, smooth1 * smooth1);',
     '    float edgeHi = min(edgeLo + uGlossShape.x, 1.0);',
     '    float sharpK = smoothstep(edgeLo, edgeHi, sK), sharpF = smoothstep(edgeLo, edgeHi, sF);',
-    '    float lobe = max(sharpK + uWideGloss * wK, uFrontGloss * (sharpF + uWideGloss * wF));',
-    '    float formSpec = glossCap * lobe * core * uFormOn * mix(1.0, exp(-cd * cd), uGlossShape.y);',
+        // uSharpW < 1 (a lip oil / balm) lets the broad glow lead and the hot spot soften.
+    '    float lobe = max(uSharpW * sharpK + uWideGloss * wK, uFrontGloss * (uSharpW * sharpF + uWideGloss * wF));',
+    // Environment reflection (11-10, user reference: a gloss shows the room's light bars as thin horizontal streaks that the lip's
+    // vertical lines break into pieces, not one round blob). Reflect the view on the lip form normal and look up a procedural
+    // room (two ceiling light bars + a faint one below, so the upper lip gets a little), shifted by the estimated light height.
+    // Where the lip's lines (procedural, fixed on the mouth axis) have a crease the reflection is cut. Only smooth finishes
+    // (smooth1^3), and only the reflection term: no colour path is touched. glossEnv 0 = the old lobe.
+    // 11-10 device: smooth1^3 left half of the round lobe on a gloss (envW ~0.5) and buried the streaks. A gloss (smooth 0.84) now
+    // takes the room fully, a sheer (0.68) partly, satin (0.58) and rougher keep the old lobe.
+    '    float envW = uEnvGloss.x * smoothstep(0.6, 0.8, smooth1);',
+    '    float envPeak = 0.0;',
+    '    if (envW > 0.0) {',
+    '      vec3 rr = 2.0 * lipFormN.z * lipFormN - v;',
+    '      float shiftY = (lG.y - 0.25) * uLightConf * 0.4;',
+    '      float soft = uEnvGloss.y;',
+    // Bar heights follow the measured reflect.y on the lower lip (about 0 to 0.3 on a frontal face, headless render 11-10), not the room's.
+    // 11-10 device (user captures): one wide soft bar read as a broad pale band, not the reference's thin lines. Three thin sharp
+    // bars inside that range give stacked thin streaks (several tubes), and the upper lip keeps one faint line.
+    '      float b1 = 1.0 - smoothstep(0.035 * (1.0 - soft), 0.035 * (1.0 + soft) + 0.005, abs(rr.y - 0.05 - shiftY));',
+    '      float b2 = 0.9 * (1.0 - smoothstep(0.03 * (1.0 - soft), 0.03 * (1.0 + soft) + 0.005, abs(rr.y - 0.16 - shiftY)));',
+    '      float b4 = 0.7 * (1.0 - smoothstep(0.025 * (1.0 - soft), 0.025 * (1.0 + soft) + 0.005, abs(rr.y - 0.28 - shiftY)));',
+    '      float b3 = 0.35 * (1.0 - smoothstep(0.03 * (1.0 - soft), 0.03 * (1.0 + soft) + 0.005, abs(rr.y + 0.22 - shiftY)));',
+    '      float envLobe = max(max(b1, b4), max(b2, b3)) * (1.0 - smoothstep(0.35, 0.8, abs(rr.x)));',
+    '      float lc = cd * uEnvGloss.z * 0.5;',
+    '      float lineJ = hash(vec2(floor(lc), 3.7));',
+    '      float lineT = cos(lc * 6.2832 + lineJ * 4.0) * (0.5 + lineJ);',
+    '      float lineFade = smoothstep(0.55, 0.8, lipDepth) * smoothstep(35.0, 60.0, uCenterHalf);',
+    '      envLobe *= mix(1.0, smoothstep(-0.7, -0.2, lineT), lineFade * uEnvGloss.w);',
+    '      lobe = mix(lobe, envLobe, envW);',
+    '      envPeak = envLobe;',
+    '    }',
+    // Thin streaks cover far less area than the round lobe: their peak is raised with the reflection mix (x3 at envW 1; measured
+    // on the headless face: gain 0 -> p99 L 191 / 22 px above 200, gain 2 -> 205 / 553, the old blob 202 / 343).
+    '    float formSpec = glossCap * (1.0 + envW * 2.0) * lobe * core * uFormOn * mix(1.0, exp(-cd * cd), uGlossShape.y);',
+    // Finish scale on the form highlight (MATERIALS glossScale, 1 = as before; a matte's broad lobe lifted 45 % of the lip).
+    '    formSpec *= uGlossScale;',
     '    float camSpec = hl / max(meanL, 1e-3);',
     '    formSpec *= 1.0 + uGlossFlat * (1.0 - smoothstep(0.02, 0.12, camSpec)) * smooth1 * smooth1;',
-    '    if (uGlossCavity > 0.0) { float cav = pow(clamp(camL / max(wideL, 1e-4), 0.3, 2.0), uGlossCavity); formSpec *= cav; sheen *= cav; }',
-    '    float spec = (min(specPbr * uLipSpec * peakMask, uLipSpecMax) * (1.0 - uFormOn) + min(glint, 0.05) + sheen) * cov;',
-    '    vec3 specTint = mix(uLipAlbedo, vec3(1.0), 0.16);',
+    '    float cav = 1.0;',
+    '    if (uGlossCavity > 0.0) { cav = pow(clamp(camL / max(wideL, 1e-4), 0.3, 2.0), uGlossCavity); formSpec *= cav; sheen *= cav; }',
+    // Matte specular mask (TUNING.matteSpecMask): local luminance contrast of the camera lip -> reflection strength. + = darker than its 3 px
+    // surround (a wrinkle): 0; - = brighter (a ridge): up to 1 + k.y. Multiplies every reflection term, only for roughness > 0.8.
+    '    float matteG = uMatteSpec.x > 0.0 ? smoothstep(0.8, 0.9, uLipRough) : 0.0;',
+    '    float faceF = matteG > 0.0 ? lobeN(max(dot(lipFormN, normalize(vec3(0.0, 0.3, 1.0) + v)), 0.0), 0.9) : 0.0;',
+    '    float matteW = uMatteSpec.x > 0.0 ? smoothstep(0.8, 0.9, uLipRough) * core * (1.0 - skinRefW) : 0.0;',
+    '    float crease = clamp((wideL - camL) / (uMatteSpec.z * meanL), -1.0, 1.0);',
+    '    float specMask = mix(1.0, 1.0 - smoothstep(0.0, 1.0, crease) + uMatteSpec.y * smoothstep(0.0, 1.0, -crease), matteW);',
+    '    formSpec *= specMask; sheen *= specMask;',
+    '    float spec = (min(specPbr * uLipSpec * peakMask, uLipSpecMax) * (1.0 - uFormOn) + min(glint, 0.05) * specMask + sheen) * glossCov;',
+    // Soft knee for a lip oil / balm (11-10, user: soft and natural): the added shine saturates smoothly (k (1 - exp(-x / k))) instead of
+    // clipping to white. uGlossKnee 0 = off (every other finish).
+    '    if (uGlossKnee > 0.0) spec = uGlossKnee * (1.0 - exp(-spec / uGlossKnee));',
+    '    float formAdd = formSpec * glossCov;',
+    '    if (uLookLip.y > 0.001) {',
+    '      vec2 q = suv * uViewport - uLookLipLower.xy;',
+    '      vec2 down = vec2(-uLipCenter.w, uLipCenter.z); if (down.y < 0.0) down = -down;',
+    '      vec2 local = vec2(dot(q, uLipCenter.zw), dot(q, down)) / max(uLookLipLower.zw, vec2(1.0));',
+    '      float lowerPeak = exp(-2.0 * dot(local, local));',
+    '      float wetBand = exp(-1.5 * local.x * local.x - 30.0 * (local.y + 0.3) * (local.y + 0.3));',
+    '      float ridges = 0.5 + 0.5 * sin(local.x * 31.0 + sin(local.x * 13.0) * 0.8 + lipDG.x * 5.0);',
+    '      float surfaceBreak = smoothstep(0.35, 0.8, ridges) * (0.4 + 0.6 * smoothstep(0.01, 0.08, abs(lipDG.x)));',
+    '      formAdd = formAdd * (1.0 + 0.25 * uLookLip.y * lowerPeak) + 0.65 * uLookLip.y * wetBand * surfaceBreak * glossCov * core;',
+    '    }',
+    '    if (uGlossKnee > 0.0) formAdd = uGlossKnee * (1.0 - exp(-formAdd / uGlossKnee));',
+    // Shine colour: the product colour for every finish (uLipSheenK 1). A lip oil / balm sends tint × 0.5, so a packaging-colour
+    // chip (blue, yellow) never colours its reflection and a tinted one only a little (11-10 headless: a blue chip turned the shine lilac).
+    // The wet shine of a clear product is the lip's own colour made brighter (a clear gloss deepens a lip, it does not whiten it).
+    '    vec3 bareHue = rPx / max(max(rPx.r, max(rPx.g, rPx.b)), 1e-3);',
+    '    vec3 specTint = mix(bareHue, mix(uLipAlbedo, vec3(1.0), 0.16), uLipSheenK);',
     // Gloss is the color brightened toward the light: a clear coat (glossy) reflects the light's own
     // color, a pigmented satin or cream sheen stays the product color (no white band on satin lips).
-    '    vec3 hue = uLipAlbedo / max(max(uLipAlbedo.r, max(uLipAlbedo.g, uLipAlbedo.b)), 1e-3);',
-    '    float peakness = max(sharpK, sharpF);',
+    '    vec3 hue = mix(bareHue, uLipAlbedo / max(max(uLipAlbedo.r, max(uLipAlbedo.g, uLipAlbedo.b)), 1e-3), uLipSheenK);',
+    // The reflection's whiteness follows the room's bars when they replace the round lobe (they sit where the old lobe is faint).
+    '    float peakness = mix(max(sharpK, sharpF), envPeak, envW);',
     '    vec3 sheenCol = mix(uLightColor, vec3(1.0), uGlossTone.y) * mix(hue, vec3(1.0), smooth1 * smooth1 * smooth1 * mix(uGlossTone.x, 1.0, peakness));',
-    '    float fl = uLipFlake * flake(vUv, n, l, v) * uLightStrength * core;',
-    '    col += layered + vec3(hl * keepHl) - cam + specTint * spec + vec3(fl) * lipM;',
-    '    col += sheenCol * formSpec * cov * mix(vec3(1.0), vec3(1.0) - clamp(col, 0.0, 1.0), uGlossTone.z);',
+    '    float fl = uLipFlake * flake(vUv, n, l, v) * uLightStrength * core * cav;',
+    // Video look: colour blend of the look's lip hue at the layered brightness (creases and shading stay), inner lip only.
+    '    if (uLookLipColor > 0.001) layered = mix(layered, uLipAlbedo / max(lum(uLipAlbedo), 1e-4) * lum(layered), uLookLipColor * core);',
+    '    if (uLookToneMap > 0.001) layered *= mix(1.0, clamp(lum(cam) / max(uSkinMeanLum, 1e-3), 0.55, 1.35), uLookToneMap * core);',
+    '    vec3 colPre = col;',
+    '    col += layered + vec3(hl * keepHl * specMask) - cam + specTint * spec + vec3(fl) * lipM;',
+    // The matte's own soft powder reflection (its sharp lobes are ~0): where the lip form faces the front light, the paint colour half-desaturated,
+    // shaped by the same mask (none in wrinkles).
+    '    if (matteW > 0.0) col += mix(layered, vec3(lum(layered)), 0.5) * (uMatteSpec.x * matteW * cov * faceF * specMask);',
+    '    col += sheenCol * formAdd * mix(vec3(1.0), vec3(1.0) - clamp(col, 0.0, 1.0), uGlossTone.z);',
+    // Seam, after the shine: the lips beside the seam also get the gloss the cavity term keeps out of the gap, so the gap read
+    // deeper again on cream / satin / gloss. Their shine is this pixel's before the cavity cut; the gap keeps the bare depth below
+    // that (it is not lit, only not deeper than on the bare lip).
+    '    if (seamW > 0.0 && seamRefP > 0.0) {',
+    // The seam is thinly painted (core, glossCov low), so its own shine is scaled back up to a fully covered lip's.
+    '      float glossN = (lum(sheenCol) * formAdd + lum(specTint) * spec) / max(cav * max(core, 0.1) * glossCov / max(uLipGlossCov, 1e-3), 0.05);',
+    '      float cur = lstar(max(lum(col), 1e-5));',
+    // The matte's powder reflection on the lips beside the seam (the seam itself gets none: matteW ~ 0 there) counts in the target too.
+    '      float tgt = lstar(seamRefP * (1.0 + uMatteSpec.x * matteG * faceF) + glossN) - seamDepB;',
+    '      if (cur < tgt) col *= ystar(mix(cur, tgt, seamW * uDepthMatch.y * clamp(uLipCov, 0.0, 1.0))) / max(lum(col), 1e-5);',
+    '    }',
+    '    col = colPre + uLipOpacity * (col - colPre);',
     '  }',
     '  gl_FragColor = vec4(toSrgb(col), 1.0);',
     '}',
   ].join(NL);
 
+  function uploadEyeLayer(gl, canvas, size) {
+    // The canvas pixels follow the current landmarks. Reuse only the texture storage.
+    if (lookMode && size.width === canvas.width && size.height === canvas.height) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+      return;
+    }
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+    size.width = canvas.width; size.height = canvas.height;
+  }
   function createGLRenderer() {
     const opts = { alpha: false, antialias: false, premultipliedAlpha: false, depth: true };
     let gl = glCanvas.getContext('webgl2', opts);
@@ -3199,8 +5891,8 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
       return { p, u };
     }
     const bg = program(BG_VERT, BG_FRAG, ['uVideo']);
-    const mesh = program(MESH_VERT, MESH_FRAG, ['uVideo', 'uMask', 'uViewport', 'uLightColor', 'uLightDir', 'uLightSH', 'uLightModel',
-      'uLightStrength', 'uLightConf', 'uExposure', 'uLipMeanLum', 'uSkinMeanLum', 'uLipAlbedo', 'uLipCov',
+    const MESH_UNIFORMS = ['uVideo', 'uMask', 'uViewport', 'uLightColor', 'uLightDir', 'uLightSH', 'uLightModel',
+      'uLightStrength', 'uLightConf', 'uExposure', 'uLipMeanLum', 'uSkinMeanLum', 'uLipAlbedo', 'uLipCov', 'uLipGlossCov', 'uLipSheenK',
       'uLipRough', 'uLipSpec', 'uLipFlake', 'uLipOn', 'uBlushAlbedo', 'uBlushCov', 'uBlushDyn', 'uBlushE0', 'uBlushR0', 'uBlushE1', 'uBlushR1', 'uBlushInner', 'uPearl', 'uShadowAlbedo', 'uShadowCov',
       'uShadowFlake', 'uShadowFlakeScale', 'uShadowFlakeDensity', 'uShadowSpec',
       'uLidSparkle', 'uLidGlitter', 'uLidGrainRad', 'uLidMinGrainPx', 'uLidOpen', 'uLidGlitterPower', 'uLidGlitterGain', 'uLidGlitterBase',
@@ -3208,19 +5900,30 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
       'uLipGlint', 'uGlintThreshold', 'uDiffuseCap', 'uSkinRef',
       'uLipTranslucent', 'uMaskBias',
       'uSpecFill', 'uLipColor', 'uPaperWhite', 'uRatioMax', 'uLipSpecMax', 'uHlKeep',
-      'uLumGainMax', 'uCreaseCover', 'uLipSheen',
-      'uOutline', 'uOutlineRect', 'uOutlineSoft', 'uForm', 'uFormStep', 'uFormTilt', 'uLowPx', 'uLipVolume', 'uFormOn', 'uGlossMax', 'uLightSize', 'uWideGloss', 'uMouthN', 'uGlossGain', 'uFrontGloss', 'uGlossFlat', 'uGlossShape', 'uGlossTone',
+      'uLumGainMax', 'uCreaseCover', 'uLipSheen', 'uMatteSpec', 'uDepthMatch', 'uSeamPx', 'uLipOpacity', 'uLipOverlay',
+      'uOutline', 'uOutlineRect', 'uOutlineSoft', 'uLipFeather', 'uForm', 'uFormStep', 'uFormTilt', 'uLowPx', 'uLipVolume', 'uFormOn', 'uGlossMax', 'uLightSize', 'uWideGloss', 'uMouthN', 'uGlossGain', 'uFrontGloss', 'uGlossFlat', 'uGlossScale', 'uRimTilt', 'uGlossShape', 'uGlossTone', 'uEnvGloss', 'uGlossRough', 'uGlossKnee', 'uSharpW',
       'uHlLocal', 'uHlSat', 'uHlBlown', 'uOpaqueShadeGamma', 'uLipFill', 'uLipDetail', 'uDetailNoise', 'uHlSparkle', 'uWideDetail', 'uGlossAniso', 'uGlossCavity', 'uInner', 'uTeethReach', 'uTeethRed', 'uTeethBright', 'uTeethFirm', 'uTeethOn', 'uMouthOpen',
       'uTeethGuard', 'uTeethSat', 'uTeethDark',
-      'uShadow2Albedo', 'uShadow2Cov', 'uInnerAlbedo', 'uInnerCov', 'uMask3', 'uHlAreas', 'uHlLegacy', 'uSkinColor',
-      'uLipCenter', 'uCenterHalf', 'uCenterHl', 'uMask2', 'uHlAlbedo', 'uHlCov', 'uHlFlake', 'uContourAlbedo', 'uContourCov', 'uFaceRough', 'uFaceSheen', 'uEyeHole', 'uCap', 'uCapFade', 'uPowderTint',
-      'uEye', 'uEyeRect', 'uLinerAlbedo', 'uLinerCov', 'uLinerAA', 'uLinerSoft', 'uMascaraAlbedo', 'uMascaraCov', 'uEyeSoft',
-      'uFoundAlbedo', 'uFoundCov', 'uFoundOpaque', 'uFoundShadeMax', 'uFoundHair', 'uFoundTone', 'uFoundSkin', 'uFoundSkinOn', 'uFoundFloor', 'uFoundLowerV', 'uOccOn', 'uOccGate', 'uBrowAlbedo', 'uBrowCov', 'uBrowPowder', 'uBrowLift', 'uBrowSoft', 'uBrowSkin', 'uBrowHead', 'uBrowTail']);
+      'uShadow2Albedo', 'uShadow2Cov', 'uInnerAlbedo', 'uInnerCov', 'uMask3',
+      'uShadowZoned', 'uShadowLift', 'uShadowMetal', 'uShadowInnerSheer', 'uShadowEye0', 'uShadowEye1', 'uShadowUp', 'uPearlA', 'uPearlB', 'uPearlC', 'uPearlD', 'uLidAxis', 'uVoroA', 'uVoroB', 'uVoroC', 'uVoroEdge', 'uVoroD', 'uHlAreas', 'uHlLegacy', 'uSkinColor',
+      'uLipCenter', 'uCenterHalf', 'uCenterHl', 'uMask2', 'uHlAlbedo', 'uHlCov', 'uHlFlake', 'uHlNat', 'uHlLift', 'uHlGloss', 'uHlHead', 'uHlRel', 'uHlSkin', 'uHlSkinOn', 'uHlGlintScale', 'uHlGlintDensity', 'uContourAlbedo', 'uContourCov', 'uVolume', 'uVolLight', 'uFaceRough', 'uFaceSheen', 'uEyeHole', 'uCap', 'uCapFade', 'uPowderTint', 'uJawFloor', 'uContourDebug', 'uJawCap', 'uJawCullOn', 'uJawYaw',
+      'uEye', 'uBrowTex', 'uEyeRect', 'uLinerAlbedo', 'uLinerCov', 'uLinerAA', 'uLinerSoft', 'uMascaraAlbedo', 'uMascaraCov', 'uEyeSoft', 'uLashBand', 'uLinerShade', 'uLashGloss', 'uBrowHairDepth', 'uBrowShift', 'uLashCore', 'uBrowHpx', 'uBrowSkinFloor', 'uBrowHairEdge', 'uBrowHeadSoft', 'uBrowTailFade', 'uBrowZoneSoft', 'uBrowFringeOn',
+      'uFoundAlbedo', 'uFoundCov', 'uFoundOpaque', 'uFoundShadeMax', 'uFoundHair', 'uFoundTone', 'uFoundSkin', 'uFoundSkinOn', 'uSegWarp', 'uFoundFloor', 'uFoundLowerV', 'uOccOn', 'uOccGate', 'uBrowAlbedo', 'uBrowCov', 'uBrowPowder', 'uBrowLift', 'uBrowSoft', 'uBrowBang', 'uBrowSkin', 'uBrowHead', 'uBrowTail', 'uBrowUp', 'uMask2Prev', 'uContourMix',
+      'uBlushSoft', 'uSkinTint', 'uSkinTone', 'uSkinClean', 'uHlGlow', 'uSkinWide', 'uLookLip', 'uLookLipLower',
+      'uSkinEven', 'uBlushColor', 'uLookLipColor', 'uLookToneMap'];
+    // The cross-fade needs a 9th fragment texture unit (the spec minimum is 8; phones report 16). If the variant does not compile or
+    // link the plain program is used and the shading changes in stepped repaints instead: never a black screen.
+    let mesh = null, xfadeOn = false;
+    if (TUNING.shadePersonalize && gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS) >= 9) {
+      try { mesh = program(MESH_VERT, '#define XFADE' + NL + MESH_FRAG, MESH_UNIFORMS); xfadeOn = true; } catch (e) { mesh = null; }
+    }
+    if (!mesh) mesh = program(MESH_VERT, MESH_FRAG, MESH_UNIFORMS);
     const bgPos = gl.getAttribLocation(bg.p, 'aPos');
     const aPos = gl.getAttribLocation(mesh.p, 'aPos');
     const aUv = gl.getAttribLocation(mesh.p, 'aUv');
     const aNormal = gl.getAttribLocation(mesh.p, 'aNormal');
     const aLidM = gl.getAttribLocation(mesh.p, 'aLidM');
+    const aSeg = gl.getAttribLocation(mesh.p, 'aSeg');
 
     function buffer(target, data, usage) {
       const b = gl.createBuffer();
@@ -3240,6 +5943,13 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     const capNrmBuf = buffer(gl.ARRAY_BUFFER, capNrm, gl.DYNAMIC_DRAW);
     const capUvBuf = buffer(gl.ARRAY_BUFFER, capUv, gl.STATIC_DRAW);
     const capIdxBuf = buffer(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(capIdx), gl.STATIC_DRAW);
+    const jawPosBuf = buffer(gl.ARRAY_BUFFER, jawPos, gl.DYNAMIC_DRAW);
+    const segMeshBuf = buffer(gl.ARRAY_BUFFER, segMesh, gl.DYNAMIC_DRAW);
+    const segCapBuf = buffer(gl.ARRAY_BUFFER, segCap, gl.DYNAMIC_DRAW);
+    const segJawBuf = buffer(gl.ARRAY_BUFFER, segJaw, gl.DYNAMIC_DRAW);
+    const jawNrmBuf = buffer(gl.ARRAY_BUFFER, jawNrm, gl.DYNAMIC_DRAW);
+    const jawUvBuf = buffer(gl.ARRAY_BUFFER, jawUv, gl.DYNAMIC_DRAW);
+    const jawIdxBuf = buffer(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(jawIdx), gl.STATIC_DRAW);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
 
     const videoTex = gl.createTexture();
@@ -3271,6 +5981,57 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
+    // Previous shading mask for the cross-fade (unit 8): the same data as mask 2 until a transition starts.
+    const mask2PrevTex = xfadeOn ? gl.createTexture() : null;
+    function uploadPrev(data) {
+      gl.activeTexture(gl.TEXTURE8);
+      gl.bindTexture(gl.TEXTURE_2D, mask2PrevTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, masks.size, masks.size, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.activeTexture(gl.TEXTURE0);
+    }
+    if (xfadeOn) uploadPrev(masks.rgba2);
+    function uploadMask2() {
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, mask2Tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, masks.size, masks.size, 0, gl.RGBA, gl.UNSIGNED_BYTE, masks.rgba2);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.activeTexture(gl.TEXTURE0);
+    }
+    // Default -> personalized shading (11-06). The default is already on the screen; a measured face shape starts a background job
+    // (a few ms per frame) and, when it is done, the mask changes over contourFadeMs: a GPU mix of the previous and the new mask, or
+    // (fewer than 9 texture units) three stepped repaints. Nothing here waits for the analysis; a failed analysis changes nothing.
+    const shade = { fitFor: null, phase: 'default', fadeAt: 0, step: 0 };
+    function shadeStep(now) {
+      if (shade.fitFor !== faceFitState) {
+        shade.fitFor = faceFitState;
+        if (faceFitState) { masks.startPersonal(faceFitState.fit); shade.phase = 'building'; }
+      }
+      if (shade.phase === 'building' && masks.personalReady()) {
+        shade.fadeAt = now; shade.step = 0;
+        if (xfadeOn) { uploadPrev(masks.snapshotPrev()); masks.setAuto('personal'); uploadMask2(); shade.phase = 'fading'; }
+        else shade.phase = 'stepping';
+      }
+      if (shade.phase === 'stepping') {
+        const want = Math.min(3, Math.ceil(3 * (now - shade.fadeAt) / Math.max(1, TUNING.contourFadeMs)));
+        if (want > shade.step) {
+          if (want >= 3) masks.setAuto('personal'); else masks.blendAuto(want / 3);
+          uploadMask2(); shade.step = want;
+        }
+        if (shade.step >= 3) shade.phase = 'personalized';
+      }
+      if (shade.phase === 'fading' && now - shade.fadeAt >= TUNING.contourFadeMs) shade.phase = 'personalized';
+    }
+    function contourMix(now) {
+      if (shade.phase !== 'fading') return 1;
+      const t = Math.min(1, Math.max(0, (now - shade.fadeAt) / Math.max(1, TUNING.contourFadeMs)));
+      return t * t * (3 - 2 * t);
+    }
+
     // Selectable highlighter areas (mask 3), painted once.
     const mask3Tex = gl.createTexture();
     gl.activeTexture(gl.TEXTURE6);
@@ -3284,6 +6045,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
 
     // Screen-space eye canvas (eyeliner, mascara), refreshed every frame they are on.
     const eyeTex = gl.createTexture();
+    const eyeTexSize = { width: 1, height: 1 };
     gl.activeTexture(gl.TEXTURE5);
     gl.bindTexture(gl.TEXTURE_2D, eyeTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
@@ -3291,6 +6053,18 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    // Brow canvas (green), its own texture so the eye canvas never needs an alpha channel.
+    const browTex = gl.createTexture();
+    const browTexSize = { width: 1, height: 1 };
+    gl.activeTexture(gl.TEXTURE9);
+    gl.bindTexture(gl.TEXTURE_2D, browTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.activeTexture(gl.TEXTURE0);
 
     // Blurred lip form field, refreshed with the outline.
     const formTex = gl.createTexture();
@@ -3332,24 +6106,32 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
       gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
     }
     function disableAll() {
-      for (const loc of [bgPos, aPos, aUv, aNormal, aLidM]) if (loc >= 0) gl.disableVertexAttribArray(loc);
+      for (const loc of [bgPos, aPos, aUv, aNormal, aLidM, aSeg]) if (loc >= 0) gl.disableVertexAttribArray(loc);
       if (aLidM >= 0) gl.vertexAttrib3f(aLidM, 1, 0, 1);
     }
     function material(zone) {
-      return MATERIALS[zone && zone.texture] || MATERIALS.matte;
+      if (zone && zone.care && MATERIALS[zone.care.kind]) return MATERIALS[zone.care.kind];
+      const base = MATERIALS[zone && zone.texture] || MATERIALS.matte;
+      const profile = zone && zone.applicationProfile;
+      return applyProfileValues(base, profile && profile.material, MATERIAL_PROFILE_RANGES);
     }
     function shadowFinish(zone) {
       if (!zone) return SHADOW_FINISHES.matte;
       const g = zone.geometry || {};
-      if (SHADOW_FINISHES[g.shadowFinish]) return SHADOW_FINISHES[g.shadowFinish];
-      if (g.sparkle != null && g.sparkle <= 0) return SHADOW_FINISHES.matte;
-      if (zone.texture === 'shimmer') return SHADOW_FINISHES.shimmer;
-      if (zone.texture === 'glossy') return SHADOW_FINISHES.glossy;
-      return SHADOW_FINISHES.matte;
+      let base = SHADOW_FINISHES.matte;
+      if (SHADOW_FINISHES[g.shadowFinish]) base = SHADOW_FINISHES[g.shadowFinish];
+      else if (g.sparkle != null && g.sparkle <= 0) base = SHADOW_FINISHES.matte;
+      // 11-17 v7: one glitter chip; a product whose name says metal is drawn as a metallic glitter (product AR only).
+      if (base === SHADOW_FINISHES.glitter && zone.particle && zone.particle.metal && !zone.applicationProfile) base = SHADOW_FINISHES.metallic;
+      else if (zone.texture === 'shimmer') base = SHADOW_FINISHES.shimmer;
+      else if (zone.texture === 'glossy') base = SHADOW_FINISHES.glossy;
+      const profile = zone.applicationProfile;
+      return applyProfileValues(base, profile && profile.shadowFinish, SHADOW_PROFILE_RANGES);
     }
 
     return {
       name: version,
+      shadeInfo: () => ({ phase: shade.phase, xfade: xfadeOn, mix: contourMix(performance.now()), job: masks ? masks.jobInfo() : null }),
       get lost() { return lost; },
       // Snapshot the current camera frame before detection, so image and landmarks are the same frame.
       upload() {
@@ -3363,7 +6145,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         gl.bindTexture(gl.TEXTURE_2D, foundSkinTex);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
       },
-      render(W, H, checkCommand, checkRestore) {
+      render(W, H, commandZone, checkRestore) {
         if (glCanvas.width !== W || glCanvas.height !== H) { glCanvas.width = W; glCanvas.height = H; }
         gl.viewport(0, 0, W, H);
         gl.disable(gl.SCISSOR_TEST);
@@ -3383,17 +6165,44 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
           gl.scissor(Math.floor(W / 2), 0, W - Math.floor(W / 2), H);
         }
 
-        const lip = makeup.lip, blush = makeup.blush, eye = makeup.eyeshadow;
+        // Lip layers (11-10): the colour lip, with a lip oil / balm (makeup.lipCare) over it, or the care layer alone on the bare lip.
+        const lipColorZ = makeup.lip, lipCareZ = makeup.lipCare;
+        const lip = lipColorZ || lipCareZ || null;
+        const careOver = lipColorZ && lipCareZ ? lipCareZ : null;
+        const careAny = careOver || (lip && lip.care ? lip : null);
+        const blush = makeup.blush, eye = makeup.eyeshadow;
         const liner = makeup.eyeliner || null;
         const browZ = makeup.brow || null;
         const foundZ = makeup.foundation || null;
-        // Mascara stays look-only (10-27). Highlighter and contour paint when the AR tab sets them.
-        const mascara = null;
+        // Mascara paints on celebrity/style looks. Explore chips never set it.
+        const mascara = makeup.mascara || null;
         const hl = makeup.highlighter || null;
         const contourZ = makeup.contour || null;
+        // The shading jobs (default warm-up, personalized mask) run a few ms per frame, with or without a face.
+        if (masks && masks.stepJob) masks.stepJob(TUNING.jobBudgetMs);
         if (!hasFace) return false;
+        if (TUNING.faceFit && (hl || contourZ)) {
+          guard('measure', () => faceFitStep(performance.now(), W, H));
+          const hlStyle = hl && hl.geometry && hl.geometry.hlStyle || '';
+          const coStyle = contourZ ? 'auto' : '';
+          const hlLay = hl && !hlStyle && TUNING.hlFaceLayout ? hlLayout(hl.geometry, faceFitState) : null;
+          const key = hlStyle + '|' + coStyle + '|' + (faceFitState ? faceFitState.rec.join() : 'none') + '|' + (hlLay ? hlLay.shape + ':' + hlLay.areas.join(',') : '');
+          if (key !== faceFitKey && masks && masks.repaintHlContour) {
+            faceFitKey = key;
+            hlLayoutHud = hlLay ? hlLay.shape + ' ' + hlLay.areas.join(',') : (hlStyle || 'off');
+            guard('repaint', () => {
+              masks.repaintHlContour(hlStyle, coStyle, faceFitState ? faceFitState.fit : null, hlLay);
+              gl.activeTexture(gl.TEXTURE2);
+              gl.bindTexture(gl.TEXTURE_2D, mask2Tex);
+              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, masks.size, masks.size, 0, gl.RGBA, gl.UNSIGNED_BYTE, masks.rgba2);
+              gl.generateMipmap(gl.TEXTURE_2D);
+              gl.activeTexture(gl.TEXTURE0);
+            });
+          }
+          if (TUNING.shadePersonalize && contourZ && masks) guard('shade', () => shadeStep(performance.now()));
+        }
         if (!(lip || blush || eye || liner || browZ || foundZ || mascara || hl || contourZ)) {
-          if ((checkCommand || checkRestore) && gl.getError() !== gl.NO_ERROR) throw new Error('AR render failed');
+          if ((commandZone || checkRestore) && gl.getError() !== gl.NO_ERROR) throw new Error('AR render failed');
           return !!checkRestore;
         }
 
@@ -3411,31 +6220,77 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         attrib(aPos, posBuf, 3);
         attrib(aUv, uvBuf, 2);
         attrib(aNormal, nrmBuf, 3);
+        if (segWarpDirty) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, segMeshBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, segMesh);
+          gl.bindBuffer(gl.ARRAY_BUFFER, segCapBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, segCap);
+          gl.bindBuffer(gl.ARRAY_BUFFER, segJawBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, segJaw);
+          segWarpDirty = false;
+        }
+        attrib(aSeg, segMeshBuf, 2);
         gl.activeTexture(gl.TEXTURE1);
         gl.bindTexture(gl.TEXTURE_2D, maskTex);
         const u = mesh.u;
         gl.activeTexture(gl.TEXTURE2);
         gl.bindTexture(gl.TEXTURE_2D, mask2Tex);
         gl.uniform1i(u.uMask2, 2);
+        if (mask2PrevTex) {
+          gl.activeTexture(gl.TEXTURE8);
+          gl.bindTexture(gl.TEXTURE_2D, mask2PrevTex);
+          gl.uniform1i(u.uMask2Prev, 8);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.uniform1f(u.uContourMix, contourMix(performance.now()));
+        }
         const innerPt = eye && eye.geometry && eye.geometry.innerPoint ? eye.geometry.innerPoint : null;
         const eyesOn = liner || mascara || innerPt || browZ ? drawEyes(W, H, liner, mascara, eye, browZ) : false;
+        eyeDbg.liner = liner ? liner.hex : '-'; eyeDbg.mascara = mascara ? mascara.hex : '-';
+        eyeDbg.lashes = mascara && mascara.geometry && Array.isArray(mascara.geometry.falseLash) ? mascara.geometry.falseLash.length : 0;
+        eyeDbg.on = !!eyesOn; eyeDbg.cw = eyeCanvas.width; eyeDbg.ch = eyeCanvas.height;
         gl.activeTexture(gl.TEXTURE5);
         gl.bindTexture(gl.TEXTURE_2D, eyeTex);
-        if (eyesOn) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, eyeCanvas);
+        if (eyesOn) uploadEyeLayer(gl, eyeCanvas, eyeTexSize);
         gl.uniform1i(u.uEye, 5);
+        gl.activeTexture(gl.TEXTURE9);
+        gl.bindTexture(gl.TEXTURE_2D, browTex);
+        if (eyesOn && (browZ || mascara)) uploadEyeLayer(gl, browCanvas, browTexSize);
+        gl.uniform1i(u.uBrowTex, 9);
+        gl.activeTexture(gl.TEXTURE5);   // leave the active unit as before this texture existed
         if (eyesOn) gl.uniform4f(u.uEyeRect, eyeRect[0], eyeRect[1], eyeRect[2], eyeRect[3]);
         else gl.uniform4f(u.uEyeRect, -2, -2, 1, 1);
         gl.uniform1f(u.uEyeHole, 0);
         gl.uniform1f(u.uCap, 0);
+        gl.uniform1f(u.uContourDebug, TUNING.contourDebug ? 1 : 0);
+        gl.uniform1f(u.uJawCap, 0);
         // With the skin mask the hairline is cut per pixel, so the cap's own top fade moves up out of the visible forehead.
         gl.uniform1f(u.uCapFade, foundZ && foundSkinReady ? TUNING.foundCapFadeMasked : TUNING.foundCapFade);
         gl.uniform1f(u.uEyeSoft, Math.max(0.6, 0.9 * light.blur));
         const hlMat = material(hl), blushMat = material(blush);
         const hlAlb = hl ? hexToLinear(hl.hex) : [0, 0, 0], contourAlb = contourZ ? hexToLinear(contourZ.hex) : [0, 0, 0];
         const linerAlb = liner ? hexToLinear(liner.hex) : [0, 0, 0], mascaraAlb = mascara ? hexToLinear(mascara.hex) : [0, 0, 0];
-        const eyeAlb2 = eye && eye.hexTo ? hexToLinear(eye.hexTo) : [0, 0, 0];
+        // 11-17: a product shadow (not a video look) is layered: without a second colour the same hex is packed again
+        // at the outer V / crease; the second colour (point shade) goes there instead.
+        const eyeZoned = !!(eye && !eye.applicationProfile);
+        const eyeSelf = eyeZoned && !eye.hexTo;
+        const eyeAlb2 = eye && eye.hexTo ? hexToLinear(eye.hexTo) : eyeSelf ? hexToLinear(eye.hex) : [0, 0, 0];
         gl.uniform3f(u.uShadow2Albedo, eyeAlb2[0], eyeAlb2[1], eyeAlb2[2]);
         gl.uniform1f(u.uShadow2Cov, eye && eye.hexTo ? clamp01(eye.intensity) * TUNING.shadow2Coverage : 0);
+        if (eyeSelf) gl.uniform1f(u.uShadow2Cov, clamp01(eye.intensity) * TUNING.shadowDepthSelf * Math.sqrt(Math.min(1, shadowOpacity(eye, shadowFinish(eye)) / 0.7)));
+        gl.uniform1f(u.uShadowZoned, eyeZoned ? 1 : 0);
+        gl.uniform1f(u.uShadowLift, TUNING.shadowLift);
+        gl.uniform1f(u.uShadowInnerSheer, TUNING.shadowInnerSheer);
+        gl.uniform1f(u.uShadowMetal, eye && shadowFinish(eye).metal ? 1 : 0);
+        gl.uniform4f(u.uShadowEye0, FACE_UV[266], FACE_UV[267], FACE_UV[66], FACE_UV[67]);       // 133 inner, 33 outer
+        gl.uniform4f(u.uShadowEye1, FACE_UV[724], FACE_UV[725], FACE_UV[526], FACE_UV[527]);     // 362 inner, 263 outer
+        // Which side of each corner line the lid is on: the side of the upper-lid midpoint (159 / 386).
+        const lidSide = (inner, outer, mid) => {
+          const dx = FACE_UV[2 * outer] - FACE_UV[2 * inner], dy = FACE_UV[2 * outer + 1] - FACE_UV[2 * inner + 1];
+          return dx * (FACE_UV[2 * mid + 1] - FACE_UV[2 * inner + 1]) - dy * (FACE_UV[2 * mid] - FACE_UV[2 * inner]) >= 0 ? 1 : -1;
+        };
+        gl.uniform2f(u.uShadowUp, lidSide(133, 33, 159), lidSide(362, 263, 386));
+        // 11-17 v4: each eye's corner axis on screen (view x right, y up; the video is mirrored and y-down) so a grain's
+        // facet tilt turns with the face instead of staying fixed to the screen.
+        const lidAxis = (a, b) => { const x = -(sx[a] - sx[b]) * W, y = -(sy[a] - sy[b]) * H, m = Math.hypot(x, y) || 1; return [x / m, y / m]; };
+        const ax0 = lidAxis(33, 133), ax1 = lidAxis(263, 362);
+        gl.uniform4f(u.uLidAxis, ax0[0], ax0[1], ax1[0], ax1[1]);
         const innerAlb = innerPt ? hexToLinear(innerPt.hex) : [0, 0, 0];
         gl.uniform3f(u.uInnerAlbedo, innerAlb[0], innerAlb[1], innerAlb[2]);
         gl.uniform1f(u.uInnerCov, innerPt ? clamp01(innerPt.a1) : 0);
@@ -3444,30 +6299,71 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         gl.uniform1i(u.uMask3, 6);
         const hlAreas = hl && hl.geometry && hl.geometry.areas;
         const hasArea = (name) => (hlAreas && hlAreas.indexOf(name) >= 0 ? 1 : 0);
-        gl.uniform1f(u.uHlLegacy, hlAreas ? 0 : 1);
+        gl.uniform1f(u.uHlLegacy, TUNING.hlFaceLayout || !hlAreas ? 1 : 0);
         gl.uniform4f(u.uHlAreas, hasArea('forehead'), hasArea('nose_bridge'), hasArea('under_eye'), hasArea('chin'));
         gl.uniform3f(u.uHlAlbedo, hlAlb[0], hlAlb[1], hlAlb[2]);
         const hlGain = hl && hl.geometry && hl.geometry.intensity != null ? clamp01(hl.geometry.intensity) : 1;
-        gl.uniform1f(u.uHlCov, hl ? clamp01(hl.intensity) * TUNING.hlCoverage * hlGain : 0);
-        gl.uniform1f(u.uHlFlake, hl ? hlMat.flake * TUNING.shimmerFlake * clamp01(hl.intensity) : 0);
+        const hlI = hl ? clamp01(hl.intensity) : 0;
+        const hlS = !TUNING.hlNatural ? hlI : hlI <= 0 ? 0 : (TUNING.hlSlider[0] + (TUNING.hlSlider[1] - TUNING.hlSlider[0]) * hlI) * Math.min(1, hlI / 0.05);
+        let hlCov = hl ? hlS * TUNING.hlCoverage * hlGain : 0;
+        if (hl && hl.applicationProfile) hlCov = profileCoverage(hl, hlCov);
+        gl.uniform1f(u.uHlCov, hlCov);
+        gl.uniform1f(u.uHlFlake, hl ? hlMat.flake * TUNING.shimmerFlake * hlS * pearlExposure(shownLight.skinMeanLum) : 0);
+        gl.uniform1f(u.uHlNat, TUNING.hlNatural ? 1 : 0);
+        gl.uniform3f(u.uHlLift, TUNING.hlLift, TUNING.hlTint, 0);
+        gl.uniform3f(u.uHlGloss, TUNING.hlGloss, TUNING.hlGlint, 0);
+        gl.uniform2f(u.uHlHead, TUNING.hlHeadroom[0], TUNING.hlHeadroom[1]);
+        gl.uniform2f(u.uHlRel, TUNING.hlRelief[0], TUNING.hlRelief[1]);
+        gl.uniform2f(u.uHlSkin, TUNING.hlForeheadSkin[0], TUNING.hlForeheadSkin[1]);
+        gl.uniform1f(u.uHlSkinOn, hl && foundSkinReady ? 1 : 0);
+        gl.uniform1f(u.uHlGlintScale, TUNING.hlGlintScale);
+        gl.uniform1f(u.uHlGlintDensity, TUNING.hlGlintDensity);
+        gl.uniform1f(u.uHlGlow, profileGain(hl, 'glow', 4));
         gl.uniform3f(u.uContourAlbedo, contourAlb[0], contourAlb[1], contourAlb[2]);
-        gl.uniform1f(u.uContourCov, contourZ ? clamp01(contourZ.intensity) * TUNING.contourCoverage : 0);
+        gl.uniform2f(u.uVolume, TUNING.hlContourVolume ? TUNING.volumeGain[0] : 0, TUNING.hlContourVolume ? TUNING.volumeGain[1] : 0);
+        gl.uniform1f(u.uVolLight, TUNING.volumeLight);
+        const jawShade = !!contourZ;
+        gl.uniform1f(u.uContourCov, contourZ ? clamp01(contourZ.intensity) * (jawShade ? 0.85 : TUNING.contourCoverage) : 0);
+        if (contourZ && contourZ.applicationProfile) gl.uniform1f(u.uContourCov, profileCoverage(contourZ, clamp01(contourZ.intensity) * (jawShade ? 0.85 : TUNING.contourCoverage)));
         const eyeFinish = shadowFinish(eye);
         gl.uniform3f(u.uFaceRough, blushMat.roughness, eyeFinish.roughness, hlMat.roughness);
         gl.uniform1f(u.uFaceSheen, TUNING.faceSheen);
-        gl.uniform1f(u.uPowderTint, TUNING.powderTint);
+        gl.uniform1f(u.uPowderTint, jawShade ? 0.32 : TUNING.powderTint);
         gl.uniform3f(u.uLinerAlbedo, linerAlb[0], linerAlb[1], linerAlb[2]);
         const linerGeo = liner ? Object.assign({}, TUNING.liner, liner.geometry || {}) : null;
         gl.uniform1f(u.uLinerCov, liner ? EYELINER_DARK.opacity : 0);
-        gl.uniform1f(u.uLinerAA, 0.5);
+        if (liner && liner.applicationProfile) gl.uniform1f(u.uLinerCov, profileCoverage(liner, EYELINER_DARK.opacity));
+        gl.uniform1f(u.uLinerAA, 0.5 + 0.25 * (TUNING.linerEdgeSoft[0] + TUNING.linerEdgeSoft[1]));
         gl.uniform1f(u.uLinerSoft, liner ? clamp01(linerGeo.linerSoftness || 0) : 0);
+        gl.uniform1f(u.uLashBand, mascara ? TUNING.lashRootBand : 0);
+        gl.uniform1f(u.uLashGloss, mascara ? (mascara.applicationProfile && typeof mascara.applicationProfile.lashGloss === 'number' ? clamp(mascara.applicationProfile.lashGloss, 0, 0.5) : TUNING.lashGloss) : 0);
+        gl.uniform1f(u.uBrowHairDepth, EYEBROW_PRESET.hairDepth);
+        gl.uniform1f(u.uBrowShift, EYEBROW_PRESET.hairShift);
+        gl.uniform1f(u.uLashCore, mascara ? TUNING.lashCore : 0);
+        gl.uniform1f(u.uLinerShade, liner ? TUNING.linerShade : 0);
         gl.uniform3f(u.uMascaraAlbedo, mascaraAlb[0], mascaraAlb[1], mascaraAlb[2]);
-        gl.uniform1f(u.uMascaraCov, mascara ? 0.5 + 0.45 * clamp01(mascara.intensity) : 0);
+        gl.uniform1f(u.uMascaraCov, mascara ? 0.55 + 0.35 * clamp01(mascara.intensity) : 0);
+        if (mascara && mascara.applicationProfile) gl.uniform1f(u.uMascaraCov, profileCoverage(mascara, 0.55 + 0.35 * clamp01(mascara.intensity)));
         const foundAlb = foundZ ? hexToLinear(foundZ.hex) : [0, 0, 0];
         gl.uniform3f(u.uFoundAlbedo, foundAlb[0], foundAlb[1], foundAlb[2]);
         const foundC = foundZ ? clamp01(foundZ.intensity) : 0;
         const span = (r) => r[0] + (r[1] - r[0]) * foundC;
         gl.uniform1f(u.uFoundCov, foundZ ? span(TUNING.foundCoverage) : 0);
+        if (foundZ && foundZ.applicationProfile) gl.uniform1f(u.uFoundCov, profileCoverage(foundZ, span(TUNING.foundCoverage)));
+        const shown = glideLight(performance.now());
+        const lookSkin = profileSkin(foundZ);
+        // Quality-first: the look skin stays full unless fps is near-unusable (fps===0 = first second, full).
+        const lookSkinGate = fps === 0 || fps >= TUNING.lookSkinMinFps ? 1 : fps >= TUNING.lookSkinHardFps ? TUNING.lookSkinSoft : 0;
+        const lookWideGate = fps === 0 || fps >= TUNING.lookSkinMinFps ? 1 : 0;
+        const skinTint = lookSkin
+          ? profileLightAdapt(foundZ, lookSkin.tint, shown.color, shown.exposure, light.colorConf)
+          : [0.5, 0.5, 0.5];
+        gl.uniform3f(u.uSkinTint, skinTint[0], skinTint[1], skinTint[2]);
+        gl.uniform1f(u.uSkinTone, lookSkin ? lookSkin.tone * lookSkinGate : 0);
+        gl.uniform1f(u.uSkinClean, lookSkin ? lookSkin.clean * lookSkinGate : 0);
+        gl.uniform1f(u.uSkinWide, profileGain(foundZ, 'skinWide', 1) * lookWideGate);
+        gl.uniform1f(u.uSkinEven, profileGain(foundZ, 'skinEven', 1) * lookSkinGate);
+        gl.uniform1f(u.uLookToneMap, profileGain(foundZ, 'toneMap', 1));
         gl.uniform1f(u.uFoundOpaque, span(TUNING.foundOpaque));
         gl.uniform1f(u.uFoundShadeMax, TUNING.foundShadeMax);
         gl.uniform2f(u.uFoundHair, TUNING.foundHair[0], TUNING.foundHair[1]);
@@ -3475,7 +6371,15 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         gl.activeTexture(gl.TEXTURE7);
         gl.bindTexture(gl.TEXTURE_2D, foundSkinTex);
         gl.uniform1i(u.uFoundSkin, 7);
-        gl.uniform1f(u.uFoundSkinOn, foundZ && foundSkinReady ? 1 : 0);
+        const jawShadeOn = !!contourZ;
+        const jawSpan = Math.max(1e-4, Math.abs(sx[234] - sx[454]));
+        const jawYaw = (sz[234] - sz[454]) / jawSpan;
+        gl.uniform1f(u.uJawCullOn, jawShadeOn ? 1 : 0);
+        gl.uniform1f(u.uJawYaw, jawYaw);
+        gl.uniform1f(u.uFoundSkinOn, (foundZ || jawShadeOn || browZ) && foundSkinReady ? 1 : 0);
+        gl.uniform1f(u.uSegWarp, TUNING.foundSegWarp && segWarpReady && foundSkinReady ? 1 : 0);
+        const jawFloor = jawShadeOn && foundSkinReady ? TUNING.jawLowerFloor : 0;
+        gl.uniform2f(u.uJawFloor, jawFloor * jawOcc[0], jawFloor * jawOcc[1]);
         gl.uniform1f(u.uFoundFloor, foundZ && foundSkinReady ? TUNING.foundLowerFloor * foundOcc : 0);
         gl.uniform2f(u.uFoundLowerV, TUNING.foundLowerV[0], TUNING.foundLowerV[1]);
         const occOn = TUNING.makeupOcclusion && foundSkinReady && occMakeupOn();
@@ -3484,15 +6388,25 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         const browAlb = browZ ? hexToLinear(browZ.hex) : [0, 0, 0];
         gl.uniform3f(u.uBrowAlbedo, browAlb[0], browAlb[1], browAlb[2]);
         gl.uniform1f(u.uBrowCov, browZ ? clamp01(browZ.intensity) * EYEBROW_PRESET.baseOpacity : 0);
+        if (browZ && browZ.applicationProfile) gl.uniform1f(u.uBrowCov, profileCoverage(browZ, clamp01(browZ.intensity) * EYEBROW_PRESET.baseOpacity));
         gl.uniform1f(u.uBrowPowder, EYEBROW_PRESET.powder);
         gl.uniform1f(u.uBrowLift, EYEBROW_PRESET.lift);
+        gl.uniform2f(u.uBrowBang, EYEBROW_PRESET.bangSkin[0], EYEBROW_PRESET.bangSkin[1]);
         if (browZ) {
           const bg = browGuides(W, H);
           gl.uniform2fv(u.uBrowSkin, bg.skin);
           gl.uniform2fv(u.uBrowHead, bg.head);
           gl.uniform2fv(u.uBrowTail, bg.tail);
+          gl.uniform2fv(u.uBrowUp, bg.up);
           gl.uniform1f(u.uBrowSoft, Math.max(1, EYEBROW_PRESET.softness * bg.height));
-        } else gl.uniform1f(u.uBrowSoft, 1);
+          gl.uniform1f(u.uBrowHpx, Math.max(2, bg.height));
+        } else { gl.uniform1f(u.uBrowSoft, 1); gl.uniform1f(u.uBrowHpx, 2); }
+        gl.uniform1f(u.uBrowSkinFloor, EYEBROW_PRESET.skinFloor);
+        gl.uniform1f(u.uBrowHairEdge, EYEBROW_PRESET.hairEdge);
+        gl.uniform1f(u.uBrowHeadSoft, EYEBROW_PRESET.headSoft);
+        gl.uniform1f(u.uBrowTailFade, EYEBROW_PRESET.tailFade);
+        gl.uniform1f(u.uBrowZoneSoft, EYEBROW_PRESET.zoneSoft);
+        gl.uniform1f(u.uBrowFringeOn, browZ && foundSkinReady ? EYEBROW_PRESET.fringeGuard : 0);
         const outlineOn = lip ? drawLipOutline(W, H, lip.geometry) : false;
         gl.activeTexture(gl.TEXTURE3);
         gl.bindTexture(gl.TEXTURE_2D, outlineTex);
@@ -3502,7 +6416,11 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         if (outlineOn) gl.uniform4f(u.uOutlineRect, outlineRect[0], outlineRect[1], outlineRect[2], outlineRect[3]);
         else gl.uniform4f(u.uOutlineRect, -2, -2, 1, 1);
         // Outline edge as soft as the camera's own blur; volume reach a share of this lip's thickness.
-        gl.uniform1f(u.uOutlineSoft, clamp(TUNING.lipEdgeBlurK * light.blur, 0.5, TUNING.lipEdgeSoftMax));
+        const lipThickNow = 0.5 * (lipThick.up + lipThick.low);
+        lipThickSm = lipThickSm > 0 ? lipThickSm + TUNING.lipThickSmooth * (lipThickNow - lipThickSm) : lipThickNow;
+        const lipThickPx = lipThickSm;
+        gl.uniform1f(u.uOutlineSoft, clamp(Math.max(TUNING.lipEdgeBlurK * light.blur, TUNING.lipEdgeFeatherK * lipThickPx), 0.5, Math.max(TUNING.lipEdgeSoftMax, TUNING.lipEdgeSoftMaxK * lipThickPx)));
+        gl.uniform3f(u.uLipFeather, TUNING.lipEdgeInset[0], TUNING.lipEdgeInset[1], TUNING.lipEdgeInset[2]);
         gl.activeTexture(gl.TEXTURE4);
         gl.bindTexture(gl.TEXTURE_2D, formTex);
         if (outlineOn && TUNING.lipForm) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, formCanvas);
@@ -3519,11 +6437,12 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         } else {
           gl.uniform2f(u.uLightSize, TUNING.lightSize[0], TUNING.lightSize[1]);
         }
-        gl.uniform1f(u.uWideGloss, TUNING.wideGloss);
+        gl.uniform1f(u.uWideGloss, careAny ? TUNING.wideGloss * (careAny.care.kind === 'oil' ? TUNING.careWideOil : TUNING.careWideBalm) : TUNING.wideGloss);
         gl.uniform3f(u.uMouthN, mouthN[0], mouthN[1], mouthN[2]);
         gl.uniform1f(u.uGlossGain, TUNING.glossGain);
         gl.uniform1f(u.uFrontGloss, TUNING.frontGloss);
         gl.uniform1f(u.uGlossFlat, TUNING.glossFlat);
+        gl.uniform4f(u.uEnvGloss, TUNING.glossEnv, TUNING.glossEnvSoft, TUNING.lipLineCount, TUNING.lipLineCut);
         gl.uniform4f(u.uGlossShape, TUNING.glossShape[0], TUNING.glossShape[1], TUNING.glossShape[2], TUNING.glossShape[3]);
         gl.uniform3f(u.uGlossTone, TUNING.glossTone[0], TUNING.glossTone[1], TUNING.glossTone[2]);
         gl.uniform1f(u.uHlLocal, TUNING.hlLocal);
@@ -3535,10 +6454,18 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         gl.uniform2f(u.uHlSat, TUNING.hlSat[0], TUNING.hlSat[1]);
         gl.uniform1f(u.uOpaqueShadeGamma, TUNING.opaqueShadeGamma);
         const lipMat = material(lip), eyeMat = material(eye);
-        const lipAlb = lip ? hexToLinear(lip.hex) : [0, 0, 0];
-        const blushAlb = blush ? hexToLinear(blush.hex) : [0, 0, 0];
+        const lipBare = [0, 1, 2].map((c) => light.lipColor[c] / Math.max(1e-3, shown.color[c] * Math.max(1e-3, shown.exposure)));
+        const lipAlb = onLipAlbedo(lip, lipMat, profileLightAdapt(
+          lip,
+          profilePigment(lip, lip ? hexToLinear(lip.hex) : [0, 0, 0], light.skinColor),
+          shown.color, shown.exposure, light.colorConf,
+        ), lipBare);
+        const blushAlb = profileLightAdapt(
+          blush,
+          profilePigment(blush, blush ? hexToLinear(blush.hex) : [0, 0, 0], light.skinColor),
+          shown.color, shown.exposure, light.colorConf,
+        );
         const eyeAlb = eye ? hexToLinear(eye.hex) : [0, 0, 0];
-        const shown = glideLight(performance.now());
         const exposure = shown.exposure;
         gl.uniform1i(u.uVideo, 0);
         gl.uniform1i(u.uMask, 1);
@@ -3560,12 +6487,22 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         gl.uniform1f(u.uSkinMeanLum, shown.skinMeanLum);
         gl.uniform3f(u.uLipAlbedo, lipAlb[0], lipAlb[1], lipAlb[2]);
         gl.uniform1f(u.uLipCov, lip ? lipCoverage(lip, lipMat) : 0);
+        if (lip && lip.applicationProfile) gl.uniform1f(u.uLipCov, profileCoverage(lip, lipCoverage(lip, lipMat)));
+        const careMat = careAny ? material(careAny) : null;
+        gl.uniform1f(u.uLipGlossCov, lip ? (careOver ? Math.max(lipCoverage(lip, lipMat), lipGlossCoverage(careOver, careMat)) : lipGlossCoverage(lip, lipMat)) : 0);
+        gl.uniform1f(u.uGlossRough, careOver ? Math.min(lipMat.roughness, careMat.roughness) : lipMat.roughness);
+        gl.uniform1f(u.uGlossKnee, careAny ? TUNING.careKnee : 0);
+        gl.uniform1f(u.uSharpW, careAny ? (careAny.care.kind === 'oil' ? TUNING.careSharpOil : TUNING.careSharpBalm) : 1);
+        gl.uniform1f(u.uLipSheenK, lip && lip.care ? clamp01(lip.care.tint) * 0.5 : 1);
         gl.uniform1f(u.uLipRough, lipMat.roughness);
-        gl.uniform1f(u.uLipSpec, lipMat.specular);
-        gl.uniform1f(u.uLipFlake, lip ? lipMat.flake * TUNING.shimmerFlake * clamp01(lip.intensity) : 0);
+        gl.uniform1f(u.uLipSpec, careOver ? Math.max(lipMat.specular, careMat.specular) : lipMat.specular);
+        gl.uniform1f(u.uLipFlake, lip ? lipMat.flake * TUNING.shimmerFlake * clamp01(lip.intensity) * pearlExposure(shownLight.skinMeanLum) : 0);
         gl.uniform1f(u.uLipOn, lipEffectEnabled(lip) ? 1 : 0);
         gl.uniform3f(u.uBlushAlbedo, blushAlb[0], blushAlb[1], blushAlb[2]);
         gl.uniform1f(u.uBlushCov, blush ? clamp01(blush.intensity) * TUNING.blushCoverage : 0);
+        if (blush && blush.applicationProfile) gl.uniform1f(u.uBlushCov, profileCoverage(blush, clamp01(blush.intensity) * TUNING.blushCoverage));
+        gl.uniform1f(u.uBlushSoft, profileGain(blush, 'softLight', 8));
+        gl.uniform1f(u.uBlushColor, profileGain(blush, 'blushColor', 8));
         const blushGeo = blush && blush.geometry;
         const blushDyn = !!(blushGeo && (blushGeo.blushPlacement || blushGeo.blushSize != null || blushGeo.blushSoftness != null));
         gl.uniform1f(u.uBlushDyn, blushDyn ? 1 : 0);
@@ -3578,7 +6515,8 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
           gl.uniform1f(u.uBlushInner, 1 - 0.9 * clamp01(blushGeo.blushSoftness == null ? 0.6 : blushGeo.blushSoftness));
         }
         gl.uniform3f(u.uShadowAlbedo, eyeAlb[0], eyeAlb[1], eyeAlb[2]);
-        gl.uniform1f(u.uShadowCov, eye ? clamp01(eye.intensity) * eyeFinish.opacity : 0);
+        gl.uniform1f(u.uShadowCov, eye ? clamp01(eye.intensity) * shadowOpacity(eye, eyeFinish) : 0);
+        if (eye && eye.applicationProfile) gl.uniform1f(u.uShadowCov, profileCoverage(eye, clamp01(eye.intensity) * eyeFinish.opacity));
         const eg = eye && eye.geometry;
         gl.uniform1f(u.uShadowFlake, eye && eyeFinish.sparkleDensity > 0 ? clamp01(eye.intensity) : 0);
         const isGlitter = eyeFinish.sparkleDensity >= 0.7;
@@ -3606,6 +6544,20 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         }
         gl.uniform1f(u.uLidSparkle, sparkle2 ? 1 : 0);
         gl.uniform1f(u.uShadowSpec, eyeFinish.specular);
+        // 11-17 v2 product lid pearl / sheen per finish (the shader reads them only for product shadows).
+        const eyeFinishId = Object.keys(SHADOW_FINISHES).find((k) => SHADOW_FINISHES[k] === eyeFinish) || 'matte';
+        const pu = pearlUniforms(eyeFinishId);
+        gl.uniform4f(u.uPearlA, pu.a[0], pu.a[1], pu.a[2], pu.a[3]);
+        gl.uniform4f(u.uPearlB, pu.b[0], pu.b[1], pu.b[2], pu.b[3]);
+        gl.uniform4f(u.uPearlC, pu.c[0], pu.c[1], pu.c[2], pu.c[3]);
+        gl.uniform4f(u.uPearlD, pu.d[0], pu.d[1], pu.d[2], pu.d[3]);
+        // 11-17 v7 Voronoi pearl of this finish at the fixed capture values (none for matte / satin / glossy: density 0).
+        const vu = eye && !eye.applicationProfile ? voroUniforms(eyeFinishId, eye.particle) : null;
+        gl.uniform4f(u.uVoroA, vu ? vu.a[0] : 1, vu ? vu.a[1] : 0, vu ? vu.a[2] : 0.5, vu ? vu.a[3] : 0);
+        gl.uniform4f(u.uVoroB, vu ? vu.b[0] : 0, vu ? vu.b[1] : 0, vu ? vu.b[2] : 1, vu ? vu.b[3] : 0);
+        gl.uniform4f(u.uVoroC, vu ? vu.c[0] : 0, vu ? vu.c[1] : 0, vu ? vu.c[2] : 0, vu ? vu.c[3] : 0.3);
+        gl.uniform1f(u.uVoroEdge, vu ? vu.edge : 0.5);
+        gl.uniform4f(u.uVoroD, vu ? vu.d[0] : 0, vu ? vu.d[1] : 0, vu ? vu.d[2] : 0, vu ? vu.d[3] : 0);
         gl.uniform1f(u.uPearl, eg && eg.pearl ? clamp(eg.pearl, 0, 0.5) : 0);
         gl.uniform1f(u.uSpecMax, TUNING.specMax);
         gl.uniform1f(u.uFlakeDensity, TUNING.flakeDensity);
@@ -3614,8 +6566,13 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         gl.uniform1f(u.uLipRed, light.lipRed);
         gl.uniform1f(u.uSkinRed, light.skinRed);
         gl.uniform1f(u.uRefine, clamp((light.lipRed - light.skinRed - TUNING.refineMinContrast) / TUNING.refineMinContrast, 0, 1));
-        gl.uniform1f(u.uLipDetailGain, lipMat.detail * TUNING.creaseGain);
+        gl.uniform1f(u.uLipDetailGain, lipMat.detail * (careOver ? careMat.detail : 1) * TUNING.creaseGain);
         gl.uniform1f(u.uLipTranslucent, lipMat.translucent);
+        gl.uniform3f(u.uMatteSpec, TUNING.matteSpecMask[0], TUNING.matteSpecMask[1], TUNING.matteSpecMask[2]);
+        gl.uniform2f(u.uDepthMatch, lipMat.shadeMatch || 0, TUNING.lipSeamMatch);
+        gl.uniform2f(u.uSeamPx, Math.max(2, TUNING.lipSeamRefK * 0.5 * (lipThick.up + lipThick.low)), 0.5 * Math.hypot((sx[291] - sx[61]) * W, (sy[291] - sy[61]) * H));
+        gl.uniform1f(u.uLipOpacity, lipMat.opacity == null ? 1 : lipMat.opacity);
+        gl.uniform1f(u.uLipOverlay, TUNING.lipOverlay ? (lipMat.overlay || 0) : 0);
         gl.uniform1f(u.uMaskBias, Math.log2(Math.max(1, light.blur)));
         gl.uniform1f(u.uLipGlint, TUNING.lipGlint);
         gl.uniform1f(u.uGlintThreshold, TUNING.glintThreshold);
@@ -3627,6 +6584,9 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         const mAx = (sx[291] - sx[61]) * W, mAy = (sy[291] - sy[61]) * H, mLen = Math.hypot(mAx, mAy) || 1;
         gl.uniform4f(u.uLipCenter, ((sx[0] + sx[17]) / 2) * W, ((sy[0] + sy[17]) / 2) * H, mAx / mLen, mAy / mLen);
         gl.uniform1f(u.uCenterHalf, TUNING.lipCenterWidth * mLen);
+        gl.uniform2f(u.uLookLip, profileGain(lip, 'lipGradient', 0.85), profileGain(lip, 'lipGloss', 3));
+        gl.uniform1f(u.uLookLipColor, profileGain(lip, 'lipColor', 1));
+        gl.uniform4f(u.uLookLipLower, (sx[14] + sx[17]) * W * 0.5, (sy[14] + sy[17]) * H * 0.5, mLen * 0.28, Math.max(1, lipThick.low * 0.48));
         const [dPx0, dPx1] = TUNING.lipDetailMouthPx;
         const dSize = clamp01((mLen - dPx0) / (dPx1 - dPx0));
         gl.uniform1f(u.uLipDetail, TUNING.lipDetail * TUNING.lipDetailTilt * dSize * dSize * (3 - 2 * dSize));
@@ -3635,7 +6595,10 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         gl.uniform1f(u.uHlSparkle, TUNING.hlSparkle);
         gl.uniform1f(u.uWideDetail, TUNING.wideDetail);
         gl.uniform1f(u.uGlossAniso, TUNING.glossAniso);
-        gl.uniform1f(u.uGlossCavity, TUNING.glossCavity);
+        gl.uniform1f(u.uGlossCavity, careAny ? TUNING.careCavity : (lipMat.cavity ?? TUNING.glossCavity));
+        // 11-23 finish plan D (MATERIALS glossScale / rimTilt, 1 = as before); a lip oil / balm keeps its own shine
+        gl.uniform1f(u.uGlossScale, careAny ? 1 : (lipMat.glossScale ?? 1));
+        gl.uniform1f(u.uRimTilt, careAny ? 1 : (lipMat.rimTilt ?? 1));
         gl.uniform1f(u.uTeethOn, TUNING.teeth && outlineOn ? 1 : 0);
         gl.uniform2fv(u.uInner, innerRingPx);
         gl.uniform1f(u.uTeethReach, Math.max(1, TUNING.teethReach * 0.5 * (lipThick.up + lipThick.low)));
@@ -3651,6 +6614,25 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         gl.uniform1f(u.uLumGainMax, TUNING.lumGainMax);
         gl.uniform1f(u.uCreaseCover, TUNING.creaseCover);
         gl.uniform1f(u.uLipSheen, TUNING.lipSheen);
+        // 11-17 v6 (user: 13~17 fps with the eyeshadow alone): when only eye zones are on, the face mesh is drawn through
+        // a scissor around the eyes and brows (with room for the crease, outer V, lower lash and lashes), so the large
+        // makeup shader runs on that box instead of the whole face. Screen = mirrored video, GL y up. Compare mode keeps
+        // its right half (intersection).
+        const eyeOnly = !lip && !blush && !hl && !contourZ && !foundZ && !!(eye || liner || mascara || browZ);
+        if (eyeOnly && TUNING.eyeScissor) {
+          let bx0 = 1, bx1 = 0, by0 = 1, by1 = 0;
+          for (const e of EYE_LINES) for (const i of e.upper.concat(e.lower, e.brow)) {
+            bx0 = Math.min(bx0, sx[i]); bx1 = Math.max(bx1, sx[i]); by0 = Math.min(by0, sy[i]); by1 = Math.max(by1, sy[i]);
+          }
+          for (const i of BROWS) { bx0 = Math.min(bx0, sx[i]); bx1 = Math.max(bx1, sx[i]); by0 = Math.min(by0, sy[i]); by1 = Math.max(by1, sy[i]); }
+          const padX = TUNING.eyeScissorPad[0] * (bx1 - bx0), padY = TUNING.eyeScissorPad[1] * (by1 - by0);
+          let sx0 = Math.max(0, Math.floor(W * (1 - (bx1 + padX)))), sx1 = Math.min(W, Math.ceil(W * (1 - (bx0 - padX))));
+          const sy0 = Math.max(0, Math.floor(H * (1 - (by1 + padY)))), sy1 = Math.min(H, Math.ceil(H * (1 - (by0 - padY))));
+          if (compare) sx0 = Math.max(sx0, Math.floor(W / 2));
+          gl.enable(gl.SCISSOR_TEST);
+          gl.scissor(sx0, sy0, Math.max(0, sx1 - sx0), Math.max(0, sy1 - sy0));
+        }
+        eyeDbg.scissor = eyeOnly && TUNING.eyeScissor ? 1 : 0;
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
         gl.drawElements(gl.TRIANGLES, FACE_TRIANGLES.length, gl.UNSIGNED_SHORT, 0);
         // The mouth hole too: the outline paints the thin gap of closed lips and leaves an open mouth
@@ -3673,14 +6655,35 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
           gl.bufferSubData(gl.ARRAY_BUFFER, 0, capNrm);
           attrib(aPos, capPosBuf, 3);
           attrib(aUv, capUvBuf, 2);
+          attrib(aSeg, segCapBuf, 2);
           attrib(aNormal, capNrmBuf, 3);
           if (aLidM >= 0) { gl.disableVertexAttribArray(aLidM); gl.vertexAttrib3f(aLidM, 1, 0, 1); }
           gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, capIdxBuf);
           gl.drawElements(gl.TRIANGLES, capIdx.length, gl.UNSIGNED_SHORT, 0);
           gl.uniform1f(u.uCap, 0);
         }
-        if ((checkCommand || checkRestore) && gl.getError() !== gl.NO_ERROR) throw new Error('AR render failed');
-        return checkRestore ? (!lip || outlineOn) : !!lip && outlineOn;
+        // Jawline skirt past the mesh outline (both sides; a turned-away side carries weight 0 and is discarded).
+        if (jawShadeOn && foundSkinReady && TUNING.jawSkirt > 0) {
+          gl.uniform1f(u.uEyeHole, 0);
+          gl.uniform1f(u.uJawCap, 1);
+          gl.bindBuffer(gl.ARRAY_BUFFER, jawPosBuf);
+          gl.bufferSubData(gl.ARRAY_BUFFER, 0, jawPos);
+          gl.bindBuffer(gl.ARRAY_BUFFER, jawNrmBuf);
+          gl.bufferSubData(gl.ARRAY_BUFFER, 0, jawNrm);
+          gl.bindBuffer(gl.ARRAY_BUFFER, jawUvBuf);
+          gl.bufferSubData(gl.ARRAY_BUFFER, 0, jawUv);
+          attrib(aPos, jawPosBuf, 3);
+          attrib(aUv, jawUvBuf, 2);
+          attrib(aSeg, segJawBuf, 2);
+          attrib(aNormal, jawNrmBuf, 3);
+          if (aLidM >= 0) { gl.disableVertexAttribArray(aLidM); gl.vertexAttrib3f(aLidM, 1, 0, 1); }
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, jawIdxBuf);
+          gl.drawElements(gl.TRIANGLES, jawIdx.length, gl.UNSIGNED_SHORT, 0);
+          gl.uniform1f(u.uJawCap, 0);
+        }
+        if ((commandZone || checkRestore) && gl.getError() !== gl.NO_ERROR) throw new Error('AR render failed');
+        if (checkRestore) return !lip || outlineOn;
+        return commandZone === 'lip' ? !!lip && outlineOn : !!makeup[commandZone];
       },
     };
   }
@@ -3693,8 +6696,30 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
   function toggleHud() {
     hudOn = !hudOn;
     hud.style.display = hudOn ? 'block' : 'none';
+    refreshLightBtn();
     if (!hudOn) overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
   }
+  // Debug only (HUD on): a button that flips the candidate-light matching on / off so the lighting can be compared on the
+  // phone without a new build. It is a measurement aid; the saved default stays TUNING.lightMatch.
+  function refreshLightBtn() {
+    lightBtn.style.display = hudOn ? 'block' : 'none';
+    lightBtn.textContent = 'lightMatch ' + (TUNING.lightMatch ? 'ON' : 'OFF') + '  (tap)';
+    envBtn.style.display = hudOn ? 'block' : 'none';
+    envBtn.textContent = 'gloss env ' + (TUNING.glossEnv > 0 ? 'ON' : 'OFF') + '  (tap)';
+  }
+  for (const ev of ['touchstart', 'touchend', 'touchcancel', 'dblclick']) envBtn.addEventListener(ev, (e) => e.stopPropagation());
+  envBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    TUNING.glossEnv = TUNING.glossEnv > 0 ? 0 : GLOSS_ENV_ON;
+    refreshLightBtn();
+  });
+  for (const ev of ['touchstart', 'touchend', 'touchcancel', 'dblclick']) lightBtn.addEventListener(ev, (e) => e.stopPropagation());
+  lightBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    TUNING.lightMatch = !TUNING.lightMatch;
+    lastSceneAt = -1e9; lastLightAt = 0;   // read the light again right away
+    refreshLightBtn();
+  });
   // HUD only: landmark outer lip line (white) and camera-measured lip edge (green = trusted,
   // red = not found / outlier). Same size and mirroring as the WebGL canvas, so dots sit on the video.
   function drawLipPoints(W, H) {
@@ -3912,14 +6937,29 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
   document.addEventListener('touchend', onPinchEnd);
   document.addEventListener('touchcancel', onPinchEnd);
   document.addEventListener('dblclick', toggleHud);
+  function faceHud() {
+    if (!TUNING.shadePersonalize) return 'default (personalize off)';
+    return 'hl ' + hlLayoutHud + '  ' + faceFitStatus + ' ' + (faceFitState ? faceFitState.shape + ' ' + faceFitState.conf.toFixed(2) + ' in ' + (faceFitMs / 1000).toFixed(1) + 's/' + faceFitUsed + 'f' : 'measuring ' + (faceFitAcc ? faceFitAcc.n + '/' + TUNING.faceFitFrames + ' rej ' + faceFitAcc.rejected : '-'));
+  }
+  function shadeHud() {
+    const i = renderer && renderer.shadeInfo ? renderer.shadeInfo() : null;
+    if (!i) return '-';
+    const j = i.job || {};
+    return i.phase + (i.xfade ? ' xfade ' + i.mix.toFixed(2) : ' stepped') + ' job ' + (j.running || (j.last ? j.last.label + ' ' + j.last.ms.toFixed(0) + 'ms/' + j.last.steps + ' worst ' + j.last.maxStep.toFixed(1) : 'idle')) + (j.defaultReady ? '' : ' (default building)');
+  }
   function updateHud() {
     if (!hudOn) return;
     const f = (v) => v.toFixed(2);
     hud.textContent = [
-      'fps ' + fps + '  ' + (renderer ? renderer.name : '-') + '  face ' + landmarkerDelegate + '  zoom ' + viewZoom.toFixed(2) + 'x',
+      lowHud(),
+      expHud(),
+      'fps ' + fps + '  detect ' + detectMs.toFixed(1) + 'ms ' + (shapesOn ? 'bs on' : 'bs off') + ' seg ' + foundSegMs.toFixed(0) + 'ms x' + segPerSec + (faceSpeed < TUNING.faceStillSpeed && sceneChange < TUNING.sceneStillDiff ? ' still' : '') + '  ' + (renderer ? renderer.name : '-') + '  face ' + landmarkerDelegate + '  zoom ' + viewZoom.toFixed(2) + 'x',
       'light rgb ' + light.color.map(f).join(' ') + '  conf ' + f(light.colorConf),
       'bg ' + f(light.bgFraction) + '  seg ' + (segmenter ? 'on' : 'off') + (TUNING.lightColorEdge ? '  edge w ' + f(light.colorEdgeW) : ''),
       'found ' + (makeup.foundation ? 'on ' + makeup.foundation.hex + ' ' + f(makeup.foundation.intensity || 0) : 'off') + '  mask ' + (foundSkinReady ? 'ready' : 'none') + '  skin cat ' + f(foundSkinStat.cat) + ' prob ' + f(foundSkinStat.prob) + '  lower floor ' + f(foundSkinReady ? TUNING.foundLowerFloor * foundOcc : 0) + '  seg call ' + foundSegMs.toFixed(0) + 'ms',
+      'jaw ' + (makeup.contour ? 'shade ' + faceHud() + '  mask ' + shadeHud() + '  floor L ' + f(jawOcc[0]) + ' R ' + f(jawOcc[1]) + '  yaw ' + f((sz[234] - sz[454]) / Math.max(1e-4, Math.abs(sx[234] - sx[454]))) + (TUNING.contourDebug ? '  debug' : '') : 'off'),
+      (guardErrors || renderErrors ? 'ERR guard ' + guardErrors + ' (' + guardLast + ')  render ' + renderErrors + ' (' + renderErrLast + ')' : 'err none'),
+      'eye build ' + EYE_HUD_BUILD + '  liner ' + eyeDbg.liner + '  mascara ' + eyeDbg.mascara + ' lash ' + eyeDbg.lashes + ' shrink ' + (eyeDbg.lashShrink || 1).toFixed(2) + ' n ' + (eyeDbg.lashStrands || 0) + '  blink ' + (Number.isNaN(blink[0]) ? '-' : blink[0].toFixed(2) + '/' + blink[1].toFixed(2)) + '  a0 ' + alphaZeroColor + '  canvas ' + (eyeDbg.on ? eyeDbg.cw + 'x' + eyeDbg.ch : 'off'),
       'occ ' + (TUNING.makeupOcclusion ? 'on lip ' + f(occGate.lip) + ' eye ' + f(occGate.eye) + ' cheek ' + f(occGate.cheek) : 'off'),
       'dir ' + light.dir.map(f).join(' ') + '  conf ' + f(light.dirConf) + (TUNING.lightMatch ? '  match r2 ' + f(light.matchR2) : '  fit'),
       'light ms ' + lightMs.toFixed(1) + (TUNING.lightDirGlide ? '  glide on' : '') + (TUNING.lightModel === 'sh9' ? '  sh9 ' + (light.shUsed ? 'fit' : 'linear') : ''),
@@ -3932,15 +6972,30 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
       'lip inner ' + (TUNING.lipInnerMeasure ? (mouthClosed() ? 'closed' : 'inset ' + f(Array.from(lipInner.t).reduce((s, v, j) => s + (lipInner.conf[j] >= 0.5 ? v : 0), 0) / Math.max(1, Array.from(lipInner.conf).filter((c) => c >= 0.5).length)) + ' rays ' + Array.from(lipInner.conf).filter((c) => c >= 0.5).length) : 'off') + '  teeth guard ' + (TUNING.lipTeethGuard ? 'on' : 'off') + '  edge pull ' + (TUNING.lipEdgePull ? 'on' : 'off'),
       'lip outline ' + outlineCanvas.width + 'x' + outlineCanvas.height + '  form reach ' + (TUNING.formReach * 0.5 * (lipThick.up + lipThick.low)).toFixed(1) + 'px',
       'lip up/low ' + f(light.lipUpLow),
+      'lip care ' + (makeup.lipCare && makeup.lipCare.care ? makeup.lipCare.care.kind + (makeup.lip ? ' over colour' : ' alone') + '  tint ' + f(makeup.lipCare.care.tint) + (makeup.lip ? '' : '  colour cov ' + f(lipCoverage(makeup.lipCare, null))) : 'no'),
       'lip rgb ' + light.lipColor.map(f).join(' ') + '  red lip ' + f(light.lipRed) + '  skin ' + f(light.skinRed) + '  grain ' + f(light.grain) + '  blur ' + f(light.blur),
       'lid fit  eye33 ' + lidHud[0] + '  eye263 ' + lidHud[1] + '  ' + lidFitMs.toFixed(1) + 'ms',
       'lid sparkle ' + (TUNING.lidSparkle ? 'on' : 'off') + '  px/cell shimmer ' + (lidSparkle.pxPerUv / TUNING.lidShimmerScale).toFixed(1) + ' glitter ' + (lidSparkle.pxPerUv / TUNING.lidGlitterScale).toFixed(1) + '  open ' + f(lidSparkle.open),
-      'wb ' + (wbLocked ? 'locked' : 'auto') + (colorTempK ? '  ' + colorTempK + 'K' : ''),
+      'wb ' + (wbLocked ? 'locked' : 'auto') + (colorTempK ? '  ' + colorTempK + 'K' : '') + '  ' + wbInfo.result + (wbInfo.modes ? ' [' + wbInfo.modes + ']' : '') + (wbInfo.ct ? ' ct ' + wbInfo.ct : '') + (wbInfo.exp ? ' exp [' + wbInfo.exp + ']' : '') + (wbInfo.expTime ? ' t ' + wbInfo.expTime : '') + (wbInfo.iso ? ' iso ' + wbInfo.iso : ''),
+      camHud(),
+      perfHud(),
+      // skin = the measured skin brightness, exposure / pearl = what the makeup would get now (the drawn values glide toward these)
+      'expo ref ' + (expRef.n ? expRef.skin.toFixed(3) : '-') + ' skin ' + light.skinMeanLum.toFixed(3) + ' exposure ' + exposureFor(light.skinMeanLum).toFixed(2) + ' pearl ' + pearlExposure(light.skinMeanLum).toFixed(2),
+      // 6-2a (measure only): bare-skin red / blue now over this session's settled reference; > 1 warmer, < 1 cooler. trusted = the held light colour.
+      'skinrb ' + (expRef.rb ? (light.skinColor[0] / Math.max(1e-4, light.skinColor[2]) / expRef.rb).toFixed(2) + ' (ref ' + expRef.rb.toFixed(2) + ')' : '-') + '  trusted ' + (light.trusted ? light.trusted.map((v) => v.toFixed(2)).join(' ') : '-') + '  rawRb ' + light.rawRb.toFixed(2),
+      'tone black ' + envM.tone.black.toFixed(0) + ' mid ' + envM.tone.mid.toFixed(0) + ' white ' + envM.tone.white.toFixed(0) + ' hl ' + (100 * envM.tone.hl).toFixed(1) + '% shadow ' + (100 * envM.tone.shadow).toFixed(1) + '% key ' + envM.tone.key.toFixed(3) + ' dr ' + envM.tone.dr.toFixed(1) + ' gamma ' + envM.tone.gamma.toFixed(2),
+      'env ' + (envPrimary() || 'ok') + '  on ' + (ENV_GROUPS.flat().filter((id) => envState.on[id]).join(',') || '-') + '  bg/face ' + f(envM.bgLum / Math.max(1e-4, envM.faceLum)) + ' frame ' + f(envM.frameLum) + ' lr ' + f(envM.lr) + ' rb ' + f(envM.rb) + ' gm ' + f(envM.gm) + ' yaw ' + envM.yaw.toFixed(0) + ' pitch ' + envM.pitch.toFixed(0) + ' eye ' + envM.eyePx.toFixed(0) + 'px ' + f(envM.eyeFrac) + ' grain ' + light.grain.toFixed(3) + ' grainN ' + (light.grain * Math.sqrt(Math.max(1e-4, light.skinMeanLum))).toFixed(4) + ' blur ' + f(light.blur) + ' spd ' + f(faceSpeed) + (envM.out ? ' out ' + envM.outIds.join('/') : '') + (performance.now() < envState.camHoldUntil ? ' camhold' : ''),
     ].join(NL);
   }
 
   // ── Main loop ────────────────────────────────────────────────────────
   // Runs once per new camera frame: upload → detect on that frame → draw.
+  function deferLookSceneForSkin(now, settling) {
+    // Spread scene sampling and a due skin mask across frames, including while the face moves.
+    // When lighting needs its own mask, the existing sample path shares a single inference.
+    return !lookSceneDeferred && !settling && !lightSegDue(now) &&
+      segmenter && !segmentBusy && foundSkinReady && wantSkinMask() && now - lastFoundSegAt > skinSegGap();
+  }
   function processFrame(now) {
     if (video.readyState < 2) return;
     const W = video.videoWidth, H = video.videoHeight;
@@ -3963,56 +7018,87 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     let faceThisFrame = false;
     if (landmarker) {
       try {
+        // Blendshapes only while a mascara is on (they drive the lash closing and nothing else): a look without
+        // mascara skips that output. The HUD shows the detect time with it on / off.
+        const wantShapes = !!makeup.mascara;
+        if (wantShapes !== shapesOn && typeof landmarker.setOptions === 'function') {
+          try { landmarker.setOptions({ outputFaceBlendshapes: wantShapes }); shapesOn = wantShapes; } catch (e) { shapesOn = wantShapes; }
+        }
+        const t0 = performance.now();
         const result = landmarker.detectForVideo(video, now);
+        detectMs += (performance.now() - t0 - detectMs) * 0.1;   // HUD: what the landmarker (with blendshapes) costs per frame
         const face = result.faceLandmarks && result.faceLandmarks[0];
         if (face) {
-          filterLandmarks(face, now / 1000);
+          readBlink(result, now / 1000);
+          filterLandmarks(face, now / 1000, W, H);
           faceThisFrame = true;
           hasFace = true;
           lastFaceAt = now;
           setStatus('tracking');
+          if (poseEnabled) postPoseHint(face, W, H, now);
         } else if (now - lastFaceAt > 700) {
           hasFace = false;
           lipThick.upBase = 0; lipThick.lowBase = 0;
           lipEdge.samples = 0; lipEdge.conf.fill(0);
+          lipGrowSm.fill(-1);
           filterReady = false;
           resetLidFit();
           shownLight.t = 0;
+          clearPoseHint();
           setStatus('no-face');
           if (lastLightHint) { lastLightHint = null; post({ type: 'light_hint', value: null }); }
+          envReset();
         }
       } catch (e) { /* skip frame */ }
     }
 
     if (hasFace) {
       updateMesh(W, H);
-      if (TUNING.lipInnerMeasure && makeup.lip) {
+      if (TUNING.lipInnerMeasure && (makeup.lip || makeup.lipCare)) {
         try { measureLipInner(W, H, now); } catch (e) { /* inner line measurement is best-effort */ }
       }
       if (now - lastLightAt > TUNING.lightEveryMs) {
-        lastLightAt = now;
-        try { sampleScene(now, W, H); } catch (e) { /* light estimation is best-effort */ }
-        maybeLockWhiteBalance();
-        measureLipThickness(W, H);
-        try { measureLipEdge(W, H); } catch (e) { /* edge measurement is best-effort */ }
-        updateHud();
+        // The light estimate (22-35 ms on the phone, 11-08 HUD) only changes when the scene does: a still face in a still
+        // scene re-reads it every lightStillMs instead. The lip measurements below keep their own pace (the mouth moves
+        // while the face is still).
+        const settling = camSettling(now);
+        const still = faceSpeed < TUNING.faceStillSpeed && sceneChange < TUNING.sceneStillDiff;
+        const sceneDue = settling || now - lastSceneAt >= (still ? TUNING.lightStillMs : 0);
+        if (sceneDue && lookMode && faceThisFrame && deferLookSceneForSkin(now, settling)) {
+          lookSceneDeferred = true;
+        } else {
+          lookSceneDeferred = false;
+          lastLightAt = now;
+          if (sceneDue) {
+            lastSceneAt = now;
+            try { sampleScene(now, W, H); } catch (e) { /* light estimation is best-effort */ }
+          }
+          try { envEvaluate(now, W, H); } catch (e) { /* environment guidance is best-effort */ }
+          maybeLockWhiteBalance();
+          measureLipThickness(W, H);
+          try { measureLipEdge(W, H); } catch (e) { /* edge measurement is best-effort */ }
+          updateHud();
+        }
       }
     }
     if (wantSkinMask()) {
-      const skinDue = now - lastFoundSegAt > (fps >= TUNING.segmentMinFps || !foundSkinReady ? TUNING.foundSegEveryMs : TUNING.foundSegEveryLowFpsMs);
+      const skinDue = now - lastFoundSegAt > skinSegGap();
       try { runSegmenter(now, false, skinDue); } catch (e) { /* skin mask is best-effort */ }
     } else { foundSkinReady = false; occGate.lip = occGate.eye = occGate.cheek = 1; }
 
     fpsFrames++;
-    if (now - fpsAt >= 1000) { fps = fpsFrames; fpsFrames = 0; fpsAt = now; }
+    if (now - fpsAt >= 1000) { fps = fpsFrames; fpsFrames = 0; fpsAt = now; segPerSec = segCount; segCount = 0; }
 
     try {
-      const frameRendered = renderer.render(W, H, !!pendingRender, !!pendingRestore);
+      const frameRendered = renderer.render(W, H, pendingRender && pendingRenderZone, !!pendingRestore);
       if ((pendingRender || pendingRestore) && faceThisFrame && frameRendered && !renderer.lost) {
         post(Object.assign({ type: pendingRestore ? 'restore_result' : 'render_result', status: 'rendered' }, pendingRestore || pendingRender));
         pendingRender = null; pendingRestore = null;
       }
     } catch (e) {
+      // Was silent: an exception here means nothing is drawn this frame. Keep the message for the HUD (and the console, once).
+      renderErrors++;
+      if (renderErrLast !== String(e && e.message)) { renderErrLast = String(e && e.message); console.error('AR render: ' + renderErrLast); }
       if (pendingRender || pendingRestore) {
         post(Object.assign({ type: pendingRestore ? 'restore_result' : 'render_result', status: 'failed' }, pendingRestore || pendingRender));
         pendingRender = null; pendingRestore = null;
@@ -4020,16 +7106,77 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     }
     if (hudOn || guide) drawOverlay(W, H);
   }
+  // 11-19 (plan step 2-a): HUD measures only, nothing reads them. frame = processFrame start to end; lat = camera frame time
+  // (requestVideoFrameCallback captureTime, else presentationTime; none on the rAF path) to the end of processFrame (the
+  // compositor's display delay is not in it); jit = per-frame movement of the drawn (filtered) nose tip while the face is
+  // still. Last 120 frames, p50 / p95.
+  const PERF_N = 120;
+  const perf = { frame: new Float32Array(PERF_N), lat: new Float32Array(PERF_N), jit: new Float32Array(PERF_N), nFrame: 0, nLat: 0, nJit: 0, latSrc: '-', px: NaN, py: NaN };
+  function perfPush(key, v) {
+    const n = 'n' + key[0].toUpperCase() + key.slice(1);
+    perf[key][perf[n] % PERF_N] = v; perf[n]++;
+  }
+  function perfPct(key, q) {
+    const m = Math.min(perf['n' + key[0].toUpperCase() + key.slice(1)], PERF_N);
+    if (!m) return NaN;
+    const a = Array.from(perf[key].subarray(0, m)).sort((x, y) => x - y);
+    return a[Math.min(m - 1, Math.round(q * (m - 1)))];
+  }
+  function perfFrame(t0, camT, src) {
+    const t1 = performance.now();
+    perfPush('frame', t1 - t0);
+    if (camT > 0 && t1 - camT >= 0 && t1 - camT < 2000) { perfPush('lat', t1 - camT); perf.latSrc = src; }
+    if (!hasFace) { perf.px = NaN; return; }
+    const W = video.videoWidth, H = video.videoHeight;
+    const x = sx[1] * W, y = sy[1] * H;
+    if (faceSpeed < TUNING.faceStillSpeed && perf.px === perf.px) perfPush('jit', Math.hypot(x - perf.px, y - perf.py));
+    perf.px = x; perf.py = y;
+  }
+  function perfHud() {
+    const p = (key) => { const a = perfPct(key, 0.5), b = perfPct(key, 0.95); return a === a ? a.toFixed(1) + ' / ' + b.toFixed(1) : '-'; };
+    return 'perf frame ' + p('frame') + 'ms  lat(' + perf.latSrc + ') ' + p('lat') + 'ms  jit still ' + p('jit') + 'px n ' + Math.min(perf.nJit, PERF_N);
+  }
+  // 4-a (11-20, measure only): the values the low-light decisions read, short enough to fit a phone-wide HUD (the long
+  // env / cam lines run off the screen). fr = frame brightness (linear mean), face = skin brightness, gr / gN = grain and
+  // grain x sqrt(skin), then the dark flag. exp = the camera's current exposure time / ISO / mode (raw units, '-' when the
+  // WebView does not report them), hold = the white-balance-lock settle window (3-a), wb = lock result.
+  function lowHud() {
+    const n = (v, d) => (Number.isFinite(v) ? v.toFixed(d) : '-');
+    return 'low fr ' + n(envM.frameLum, 3) + ' face ' + n(envM.faceLum, 3) + ' gr ' + n(light.grain, 3) + ' gN ' + n(light.grain * Math.sqrt(Math.max(1e-4, light.skinMeanLum)), 4) + (envState.on.dark ? ' DARK' : ' -');
+  }
+  function expHud() {
+    let set = {};
+    try { set = camTrack && camTrack.getSettings ? camTrack.getSettings() || {} : {}; } catch (e) { /* not offered */ }
+    const v = (x) => (x == null ? '-' : typeof x === 'number' ? String(+x.toFixed(1)) : String(x));
+    return 'exp t ' + v(set.exposureTime) + ' iso ' + v(set.iso) + ' ' + v(set.exposureMode) + '  hold ' + (camSettling(performance.now()) ? 'on' : '-') + '  wb ' + wbInfo.result;
+  }
+  // Camera controls this WebView offers: constraint supported (Y/N), capability range or modes, current setting (=). Read
+  // only while the HUD is on; 'apply' is the white-balance lock attempt (tryLockWhiteBalance). No control is requested here.
+  let camTrack = null;
+  const CAM_KEYS = [['whiteBalanceMode', 'wb'], ['colorTemperature', 'ct'], ['exposureMode', 'expM'], ['exposureTime', 'expT'], ['exposureCompensation', 'expC'], ['iso', 'iso']];
+  function camHud() {
+    if (!camTrack) return 'cam -';
+    let sup = {}, caps = {}, set = {};
+    try { sup = navigator.mediaDevices.getSupportedConstraints ? navigator.mediaDevices.getSupportedConstraints() || {} : {}; } catch (e) { /* not offered */ }
+    try { caps = camTrack.getCapabilities ? camTrack.getCapabilities() || {} : {}; } catch (e) { /* not offered */ }
+    try { set = camTrack.getSettings ? camTrack.getSettings() || {} : {}; } catch (e) { /* not offered */ }
+    const cap = (c) => c == null ? '-' : Array.isArray(c) ? (c.join('/') || '-') : typeof c === 'object' ? c.min + '..' + c.max : String(c);
+    return 'cam ' + CAM_KEYS.map(([k, s]) => s + ' ' + (sup[k] ? 'Y' : 'N') + ' ' + cap(caps[k]) + ' =' + (set[k] == null ? '-' : set[k])).join(' | ') + '  apply ' + wbInfo.result;
+  }
   // Prefer requestVideoFrameCallback (fires once per camera frame, AR_SPEC 6-1); else poll with rAF.
-  function onVideoFrame() {
+  function onVideoFrame(t, meta) {
     video.requestVideoFrameCallback(onVideoFrame);
-    processFrame(performance.now());
+    const t0 = performance.now();
+    processFrame(t0);
+    perfFrame(t0, meta ? meta.captureTime || meta.presentationTime || 0 : 0, meta && meta.captureTime ? 'cap' : 'pres');
   }
   function onAnimationFrame(now) {
     requestAnimationFrame(onAnimationFrame);
     if (video.currentTime === lastVideoTime) return;
     lastVideoTime = video.currentTime;
+    const t0 = performance.now();
     processFrame(now);
+    perfFrame(t0, 0, '-');
   }
   function startLoop() {
     if (typeof video.requestVideoFrameCallback === 'function') video.requestVideoFrameCallback(onVideoFrame);
@@ -4067,6 +7214,8 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
       baseOptions: { modelAssetPath: MODEL_URL, delegate },
       runningMode: 'VIDEO',
       numFaces: 1,
+      // 11-08: blendshapes give the eye closure directly (eyeBlinkLeft/Right) instead of a lid-gap guess from landmarks.
+      outputFaceBlendshapes: true,
       minFaceDetectionConfidence: 0.5,
       minTrackingConfidence: 0.5,
     });
@@ -4093,22 +7242,34 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     wbTrack = null;
     tryLockWhiteBalance(track);
   }
+  // 11-19: what this camera allows (HUD 'wb' line), so a phone capture tells whether the white balance was really
+  // locked; without 'manual' the colour comes from the screen analysis only (never reported as a camera setting).
+  const wbInfo = { result: 'pending', modes: '', ct: '', exp: '', expTime: 0, iso: 0 };
   function tryLockWhiteBalance(track) {
     try {
-      const caps = track.getCapabilities ? track.getCapabilities() : {};
+      const caps = track.getCapabilities ? track.getCapabilities() : null;
+      if (!caps) { wbInfo.result = 'no-caps'; return; }
       const settings = track.getSettings ? track.getSettings() : {};
       if (settings.colorTemperature) colorTempK = settings.colorTemperature;
+      wbInfo.modes = (caps.whiteBalanceMode || []).join('/');
+      wbInfo.ct = caps.colorTemperature ? caps.colorTemperature.min + '-' + caps.colorTemperature.max : '';
+      wbInfo.exp = (caps.exposureMode || []).join('/');
+      // 11-19: exposure the camera reports, where it does (display only; support differs per device).
+      if (settings.exposureTime) wbInfo.expTime = settings.exposureTime;
+      if (settings.iso) wbInfo.iso = settings.iso;
+      wbInfo.result = 'unsupported';
       if (caps.whiteBalanceMode && caps.whiteBalanceMode.indexOf('manual') >= 0) {
+        wbInfo.result = 'trying';
         // Pass the current temperature along: 'manual' alone can jump to a default temperature on some phones
         // instead of freezing the one the camera settled on.
         const wb = { whiteBalanceMode: 'manual' };
         const ct = caps.colorTemperature;
         if (colorTempK && (!ct || (colorTempK >= ct.min && colorTempK <= ct.max))) wb.colorTemperature = colorTempK;
         track.applyConstraints({ advanced: [wb] })
-          .then(() => { wbLocked = true; })
-          .catch(() => {});
+          .then(() => { wbLocked = true; wbInfo.result = 'locked'; envCameraChanged(performance.now()); })
+          .catch(() => { wbInfo.result = 'rejected'; });
       }
-    } catch (e) { /* not supported */ }
+    } catch (e) { wbInfo.result = 'error'; }
   }
 
   async function start() {
@@ -4131,10 +7292,13 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     const track = stream.getVideoTracks()[0];
     wbLocked = false;
     wbTrack = track || null;
+    camTrack = track || null;
     wbStartAt = performance.now();
 
     try {
       masks = paintMasks();
+      // The default shading is built in idle slices, so choosing a shading colour finds it ready (else it is built on the spot).
+      masks.startDefault();
       renderer = createGLRenderer();
     } catch (e) {
       renderer = null;

@@ -1,7 +1,8 @@
 import { requireNativeView as requireNativeViewManager, requireOptionalNativeModule } from 'expo';
-import { Platform, type ViewProps } from 'react-native';
+import { NativeModules, Platform, type ViewProps } from 'react-native';
 import Constants, { ExecutionEnvironment } from 'expo-constants';
 import type { ComponentType } from 'react';
+import { skinWebAssetsUrl } from '@/lib/skinWebHtml';
 import type { SkinAnalysisResult, SkinCameraEvent, SkinIndicator, SkinWebRun, SkinPreview } from '@/types/skin';
 
 interface SkinNativeModule {
@@ -13,17 +14,36 @@ interface SkinNativeModule {
 export const skinAnalysisEnabled = process.env.EXPO_PUBLIC_ENABLE_SKIN_ANALYSIS === '1';
 const native = Platform.OS === 'android' && skinAnalysisEnabled
   ? requireOptionalNativeModule<SkinNativeModule>('SkinAnalysis') : null;
-const hostUri = Constants.expoConfig?.hostUri;
-export const skinAnalysisUsesWebView = skinAnalysisEnabled && !native && (Constants.executionEnvironment === ExecutionEnvironment.StoreClient || __DEV__) &&
-  (Platform.OS === 'android' || Platform.OS === 'ios') && !!hostUri;
+
+/** Metro host (`host:port`) for `/skin-runtime/` assets. Resolved at run time. */
+export function resolveSkinDevHostUri(): string | null {
+  const fromConfig = Constants.expoConfig?.hostUri?.trim();
+  if (fromConfig) return fromConfig;
+  const legacy = (Constants as { manifest?: { debuggerHost?: string } }).manifest?.debuggerHost
+    ?? (Constants as { manifest2?: { extra?: { expoClient?: { hostUri?: string } } } }).manifest2?.extra?.expoClient?.hostUri;
+  if (legacy?.trim()) return legacy.trim();
+  const scriptURL = (NativeModules.SourceCode as { scriptURL?: string } | undefined)?.scriptURL;
+  if (!scriptURL) return null;
+  try {
+    const url = new URL(scriptURL);
+    if (!url.hostname || url.protocol === 'file:') return null;
+    return url.host;
+  } catch {
+    return null;
+  }
+}
+
+const webViewRuntime = Constants.executionEnvironment === ExecutionEnvironment.StoreClient || __DEV__;
+export const skinAnalysisUsesWebView = skinAnalysisEnabled && !native && webViewRuntime
+  && (Platform.OS === 'android' || Platform.OS === 'ios') && !!resolveSkinDevHostUri();
 export const skinAnalysisSupported = !!native || skinAnalysisUsesWebView;
 let webAttempts = 0;
 const webSessionId = `${Constants.sessionId}-${Date.now()}`;
 export function createSkinWebRun(): SkinWebRun {
+  const hostUri = resolveSkinDevHostUri();
   if (!skinAnalysisUsesWebView || !hostUri) throw new Error('skin.unsupported');
-  const origin = new URL(hostUri.includes('://') ? hostUri : `http://${hostUri}`);
   const firstInProcess = webAttempts++ === 0;
-  return { assetsUrl: `${origin.origin}/skin-runtime/`, run: {
+  return { assetsUrl: skinWebAssetsUrl(hostUri), run: {
     runId: `${webSessionId}-${webAttempts}`, processId: webSessionId,
     firstInProcess, device: Constants.deviceName || Platform.OS,
     androidVersion: `${Platform.OS} ${Platform.Version}`, build: `${Constants.expoConfig?.version || 'unknown'}:expo-go:${__DEV__ ? 'dev' : 'production-js'}`,

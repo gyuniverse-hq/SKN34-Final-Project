@@ -1,22 +1,25 @@
-import { CARE_GOALS } from '@/types/skincare';
+import { SUPPORT_PRIORITY_CONCERNS } from '@/constants/skinSurvey';
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { Stack, useFocusEffect, useRouter } from 'expo-router';
-import { useCallback, useEffect, useRef, useState, type ComponentRef } from 'react';
+import { Stack, useFocusEffect, useLocalSearchParams, usePreventRemove, useRouter } from 'expo-router';
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from 'react';
 import { AppState, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { ConcernPicker } from '@/components/skin/ConcernPicker';
 import { SkinReportDetail } from '@/components/skin/SkinReportDetail';
 import { SkinCareHighlights, SkinReportOverview } from '@/components/skin/SkinReportOverview';
-import { SkinSolution } from '@/components/skin/SkinSolution';
+import { SkinRoutine, SkinSolution } from '@/components/skin/SkinSolution';
 import { ProductLineCard } from '@/components/shop/ProductLineCard';
 import { Button } from '@/components/ui/Button';
 import { InlineState } from '@/components/ui/InlineState';
 import { Notice } from '@/components/ui/Notice';
 import { LoadingState } from '@/components/ui/StateViews';
 import { theme } from '@/constants/theme';
+import { useSkinAccess } from '@/hooks/useSkinAccess';
+import { offerAction } from '@/lib/confirm';
+import { useRecommendationCardFeedback } from '@/hooks/useRecommendationFeedback';
 import { useSkinReport } from '@/hooks/useSkinReport';
 import { useI18n } from '@/lib/i18n';
-import { productHref, searchHref, SKIN_CONCERNS } from '@/lib/routes';
+import { displayCareGoal } from '@/lib/skincare';
+import { searchHref } from '@/lib/routes';
 import type { SkinConcern } from '@/types';
 import { useSkinPreviewStore } from '@/store/skinPreviewStore';
 
@@ -24,7 +27,25 @@ import { useSkinPreviewStore } from '@/store/skinPreviewStore';
 export default function SkinRecommendationsScreen() {
   const router = useRouter();
   const { t } = useI18n();
-  const flow = useSkinReport();
+  const access = useSkinAccess();
+  const flow = useSkinReport(access.subscribed);
+  const { freeTrial } = useLocalSearchParams<{ freeTrial?: string }>();
+  const [invited, setInvited] = useState(false);
+  const offering = useRef(false);
+  const shouldOffer = freeTrial === '1' && flow.live && !access.subscribed && !invited;
+  const disablePrevention = usePreventRemove(shouldOffer, ({ repeat }) => invite(repeat));
+  function invite(leave: () => void) {
+    if (!shouldOffer) { leave(); return; }
+    if (offering.current) return;
+    offering.current = true;
+    const finish = (action: () => void) => {
+      setInvited(true);
+      disablePrevention();
+      action();
+    };
+    offerAction(t('skinAccess.reportInvite'), t('skinAccess.viewMembership'), t('skinAccess.later'),
+      () => finish(() => router.replace('/membership')), () => finish(leave));
+  }
   useFocusEffect(useCallback(() => () => { useSkinPreviewStore.getState().clear(); }, []));
   useEffect(() => {
     const listener = AppState.addEventListener('change', state => {
@@ -34,8 +55,8 @@ export default function SkinRecommendationsScreen() {
   }, []);
   const [tab, setTab] = useState<'solution' | 'results'>('solution');
   const [expanded, setExpanded] = useState(true);
-  const [adjusting, setAdjusting] = useState(false);
   const [history, setHistory] = useState(false);
+  const [tabsHeight, setTabsHeight] = useState(0);
   const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
   const tabsY = useRef(0);
   const switchTab = (id: 'solution' | 'results') => {
@@ -45,7 +66,15 @@ export default function SkinRecommendationsScreen() {
   const showDetail = (concern: SkinConcern) => {
     flow.setActive(concern); switchTab('results');
   };
-  const start = () => router.push('/skin-analysis');
+  const start = () => invite(() => router.push('/skin-analysis'));
+  const { recommendations } = flow;
+  const data = recommendations.data;
+  const matches = data?.overallTop10 ?? data?.overallTop5;
+  const cards = useMemo(() => matches?.map((match, index) => ({
+    productId: match.product.id, optionId: match.optionId, candidateId: match.candidateId, rank: index + 1,
+  })), [matches]);
+  const { viewportRef, refresh, setCard, href } = useRecommendationCardFeedback(data?.history, cards, flow.owner,
+    tab === 'solution' && !history, tabsHeight);
   if (flow.loading) return <LoadingState />;
   if (flow.loadFailed) return <SafeAreaView style={styles.screen}>
     <InlineState status="error" message={t('skin.loadFailed')} onRetry={() => { void flow.reload(); }} />
@@ -56,21 +85,26 @@ export default function SkinRecommendationsScreen() {
     <Stack.Screen options={{ headerShown: false }} />
     <View style={styles.header}>
       <Pressable accessibilityRole="button" accessibilityLabel={t('common.back')} style={styles.iconButton}
-        onPress={() => { if (router.canGoBack()) router.back(); else router.replace('/(tabs)'); }}>
+        onPress={() => invite(() => { if (router.canGoBack()) router.back(); else router.replace('/(tabs)'); })}>
         <Ionicons name="arrow-back" size={23} color={theme.colors.ink} />
       </Pressable>
       <View style={styles.headerTitle}><Text style={styles.headerLabel}>{t('report.title')}</Text></View>
       <Pressable accessibilityRole="button" accessibilityLabel={t('report.latest')} onPress={() => setHistory(true)} style={styles.iconButton}>
         <Ionicons name="reader-outline" size={23} color={theme.colors.ink} />
       </Pressable>
-      <Pressable accessibilityRole="button" accessibilityLabel={t('tabs.home')} onPress={() => router.replace('/(tabs)')} style={styles.iconButton}>
+      <Pressable accessibilityRole="button" accessibilityLabel={t('tabs.home')} onPress={() => invite(() => router.replace('/(tabs)'))} style={styles.iconButton}>
         <Ionicons name="home-outline" size={23} color={theme.colors.ink} />
       </Pressable>
     </View>
-    <ScrollView ref={scroll} style={styles.scroll} contentContainerStyle={styles.page} stickyHeaderIndices={[2]}>
+    <View ref={viewportRef} collapsable={false} style={styles.scroll}>
+    <ScrollView ref={scroll} style={styles.scroll} contentContainerStyle={styles.page} stickyHeaderIndices={[2]}
+      onScroll={refresh} scrollEventThrottle={100}>
       <SkinReportOverview report={flow.report} example={flow.example} expanded={expanded} onExpand={() => setExpanded(!expanded)} onStart={start} />
-      <SkinCareHighlights metrics={flow.report.priorities} onPress={showDetail} />
-      <View style={styles.tabs} onLayout={(event) => { tabsY.current = event.nativeEvent.layout.y; }}>
+      <SkinCareHighlights metrics={flow.report.priorities} allMetrics={flow.report.metrics} onPress={showDetail} />
+      <View style={styles.tabs} onLayout={({ nativeEvent: { layout } }) => {
+        tabsY.current = layout.y;
+        setTabsHeight(layout.height);
+      }}>
         <View style={styles.tabsRow}>
           {(['solution', 'results'] as const).map((id) => <Pressable key={id} onPress={() => switchTab(id)} accessibilityRole="tab" accessibilityState={{ selected: tab === id }} style={[styles.tab, tab === id && styles.tabOn]}>
             <Text style={[styles.tabLabel, tab === id && styles.tabLabelOn]}>{t(`report.${id}`)}</Text>
@@ -78,36 +112,29 @@ export default function SkinRecommendationsScreen() {
         </View>
       </View>
       {tab === 'solution' ? <View>
-        <SkinSolution concerns={SKIN_CONCERNS} active={flow.activeConcern} onChange={flow.setActive} ingredients={flow.ingredients} />
+        <SkinSolution concerns={SUPPORT_PRIORITY_CONCERNS} active={displayCareGoal(flow.activeConcern)} onChange={flow.setActive} ingredients={flow.ingredients} />
         <View style={styles.products}>
           <Text style={styles.title} accessibilityRole="header">{t('report.products')}</Text>
-          <Pressable onPress={() => setAdjusting(!adjusting)} style={styles.adjust} accessibilityRole="button" accessibilityState={{ expanded: adjusting }}>
-            <Text style={styles.link}>{t('report.adjust')}</Text><Ionicons name={adjusting ? 'chevron-up' : 'chevron-down'} size={18} color={theme.colors.rose} />
-          </Pressable>
-          {!adjusting && flow.primary ? <Text style={styles.caption}>{t('skincare.primary')}: {t(`support.priorityChoice.${flow.primary}`)}</Text> : null}
-          {adjusting ? <View style={styles.concernPanel}>
-            <Text style={styles.panelTitle}>{t('skincare.primary')}</Text>
-            <View style={styles.goalList}>{CARE_GOALS.map(g => <Pressable key={g} onPress={() => flow.setPrimary(g)} accessibilityRole="radio" accessibilityState={{ checked: flow.primary === g }} style={[styles.goal, flow.primary === g && styles.goalOn]}>
-              <Text style={flow.primary === g ? styles.goalTextOn : styles.goalText}>{t(`support.priorityChoice.${g}`)}</Text>
-            </Pressable>)}</View>
-            <Text style={styles.panelTitle}>{t('skincare.secondary')}</Text>
-            <ConcernPicker goalLabels concerns={CARE_GOALS.filter(g => g !== flow.primary)} selected={flow.selected} suggested={flow.report.concerns} onToggle={flow.toggle} />
-          </View> : null}
           <Text style={styles.caption}>{t('skincare.disclosure')}</Text>
-          {!flow.live ? <Text style={styles.caption}>{t('skincare.requestPrompt')}</Text> : flow.recommendations.isPending ? <InlineState status="loading" />
-            : flow.recommendations.isError ? <InlineState status="error" onRetry={() => flow.recommendations.refetch()} />
-              : <>
-                {flow.recommendations.data?.coverage.filter(c => c.status !== 'ok').map(c => <Text key={c.goal} style={styles.caption}>{t(c.status === 'mapping_unavailable' ? 'skincare.mapping_unavailable' : 'skincare.no_matches', { goal: t(`support.priorityChoice.${c.goal}`) })}</Text>)}
-                {flow.recommendations.data?.matches.map((match, index, matches) => <View key={match.product.id}>
-                  {match.reasonCode === 'secondary' && (index === 0 || matches[index - 1].reasonCode !== 'secondary') ? <Text style={styles.title}>{t('skincare.secondary')}</Text> : null}
-                  <ProductLineCard
-                  product={{ ...match.product, priceKRW: match.priceKRW }} eyebrow={match.optionName}
-                  note={t(match.reasonCode === 'primary' ? 'skincare.reason.primary' : 'skincare.reason.secondary', { goal: t(`support.priorityChoice.${match.targetConcern}`) })}
-                  onPress={() => router.push(productHref(match.product.id))} /></View>)}
-              </>}
-          <Button label={t('report.liveProducts')} variant="secondary" disabled={!flow.primary} loading={flow.recommendations.isFetching} onPress={flow.findProducts} />
-          <Button label={t('skinFlow.skip')} variant="ghost" onPress={() => router.push(searchHref({ source: 'skin' }))} />
+          {!flow.live ? <Text style={styles.caption}>{t('skincare.requestPrompt')}</Text>
+            : !access.subscribed ? <Button label={t('skinAccess.viewMembership')} variant="secondary"
+                onPress={() => { setInvited(true); disablePrevention(); router.push('/membership'); }} />
+            : recommendations.isPending ? <InlineState status="loading" />
+            : recommendations.isError ? <InlineState status="error" onRetry={() => recommendations.refetch()} />
+              : matches && cards && <View style={styles.concernPanel}>
+                <Text style={styles.panelTitle} accessibilityRole="header">{t('skincare.topPicks', { limit: data?.overallTop10 ? 10 : 5 })}</Text>
+                {matches.length ? <>
+                  <Text style={styles.caption}>{t('skincare.profileDescription')}</Text>
+                  {matches.map((match, index) => <View key={match.product.id} collapsable={false}
+                    ref={node => setCard(cards[index], node)}>
+                    <ProductLineCard product={{ ...match.product, priceKRW: match.priceKRW }} eyebrow={match.optionName}
+                      onPress={() => router.push(href(cards[index]))} />
+                  </View>)}
+                </> : <Text style={styles.caption}>{t('skincare.emptyProfileMatches')}</Text>}
+              </View>}
+          <Button label={t('skinFlow.skip')} variant="ghost" onPress={() => invite(() => router.push(searchHref({ source: 'skin' })))} />
         </View>
+        <SkinRoutine />
       </View> : <SkinReportDetail metrics={flow.report.metrics} active={flow.activeConcern} onChange={flow.setActive} preview={flow.preview} />}
       <View style={styles.footer}>
         <Notice title={t('skinFlow.notMedicalTitle')} body={t('skinFlow.notMedicalBody')} />
@@ -115,6 +142,7 @@ export default function SkinRecommendationsScreen() {
         <Button label={t('report.top')} variant="ghost" icon="arrow-up" onPress={() => scroll.current?.scrollTo({ y: 0, animated: true })} />
       </View>
     </ScrollView>
+    </View>
     <Modal visible={history} transparent animationType="fade" onRequestClose={() => setHistory(false)}>
       <View style={styles.overlay}><View style={styles.dialog} accessibilityViewIsModal>
         <Text style={styles.title}>{t('report.latest')}</Text>
@@ -137,12 +165,7 @@ const styles = StyleSheet.create({
   tabLabel: { fontSize: 15, fontWeight: '600', color: theme.colors.inkFaint }, tabLabelOn: { color: theme.colors.rose, fontWeight: '800' },
   products: { padding: 24, paddingTop: 0, gap: 16 }, title: { color: theme.colors.ink, fontSize: 21, fontWeight: '800', lineHeight: 30 },
   caption: { color: theme.colors.inkMuted, fontSize: 12, lineHeight: 20 },
-  adjust: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', minHeight: 44, gap: 10 }, link: { color: theme.colors.rose, fontSize: 13, fontWeight: '700' },
   concernPanel: { gap: 12 }, panelTitle: { color: theme.colors.ink, fontSize: 15, fontWeight: '700' },
-  goalList: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-  goal: { minHeight: 44, justifyContent: 'center', paddingHorizontal: 14, borderRadius: theme.radius.md, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.card },
-  goalOn: { borderColor: theme.colors.rose, backgroundColor: theme.colors.roseSoft },
-  goalText: { color: theme.colors.inkMuted, fontSize: 13, fontWeight: '600' }, goalTextOn: { color: theme.colors.rose, fontSize: 13, fontWeight: '700' },
   footer: { padding: 24, gap: 16, borderTopWidth: 1, borderTopColor: theme.colors.border },
   overlay: { flex: 1, backgroundColor: theme.colors.overlay, justifyContent: 'center', alignItems: 'center', padding: 24 },
   dialog: { width: '100%', maxWidth: 400, backgroundColor: theme.colors.surface, borderRadius: 20, padding: 24, gap: 20 },

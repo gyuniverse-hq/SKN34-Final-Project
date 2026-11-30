@@ -10,22 +10,27 @@ import { ProductImage } from '@/components/ui/ProductImage';
 import { ShadePicker } from '@/components/ui/ShadePicker';
 import { EmptyState, ErrorState, LoadingState } from '@/components/ui/StateViews';
 import { theme } from '@/constants/theme';
+import { HomeChatButton } from '@/components/chat/HomeChatButton';
 import { canTryOn, pickShade } from '@/lib/catalog';
 import { isSafeExternalUrl } from '@/lib/externalLink';
 import { notify } from '@/lib/confirm';
 import { formatKRW } from '@/lib/format';
 import { useI18n, type TranslationKey } from '@/lib/i18n';
-import { useProduct, useProductVideos } from '@/lib/queries';
-import { arHref, parseId, productVideoHref, recommendationsHref } from '@/lib/routes';
+import { useProduct, useProductOption, useProductVideos } from '@/lib/queries';
+import { arHref, chatHref, parseId, productVideoHref, recommendationsHref } from '@/lib/routes';
 import { useCartStore } from '@/store/cartStore';
+import { useRecommendationProductFeedback } from '@/hooks/useRecommendationProductFeedback';
 import { MAX_COMPARE, useCompareStore } from '@/store/compareStore';
 export default function ProductDetailScreen() {
-  const params = useLocalSearchParams<{ id: string; shade?: string }>();
+  const params = useLocalSearchParams<{ id: string; shade?: string; recommendation?: string; requireShade?: string; optionId?: string }>();
   const id = parseId(params.id);
+  const optionId = parseId(params.optionId);
+  const sale = useProductOption(id, optionId);
   const requestedShadeId = parseId(params.shade);
   const router = useRouter();
   const { t } = useI18n();
   const product = useProduct(id);
+  const feedback = useRecommendationProductFeedback(parseId(params.recommendation), id, product.isSuccess);
   const productVideos = useProductVideos(id);
   const addToCart = useCartStore((s) => s.add);
   const addToCompare = useCompareStore((s) => s.add);
@@ -35,23 +40,30 @@ export default function ProductDetailScreen() {
   const pickedShadeId = selection.productId === id
     ? selection.shadeId
     : requestedShadeId === selection.shadeId ? undefined : requestedShadeId;
-  const [added, setAdded] = useState(false);
+  const selectionKey = JSON.stringify([id, optionId, pickedShadeId]);
+  const [addedKey, setAddedKey] = useState<string>();
+  const added = addedKey === selectionKey;
 
   useEffect(() => {
     if (!added) return;
-    const timer = setTimeout(() => setAdded(false), 2400);
+    const timer = setTimeout(() => setAddedKey(undefined), 2400);
     return () => clearTimeout(timer);
   }, [added]);
 
+  if (params.optionId !== undefined && !optionId) return <EmptyState icon="search-outline" title={t('sale.unavailable')} />;
   if (!id) return <EmptyState icon="search-outline" title={t('common.notFound')} />;
   if (product.isPending) return <LoadingState />;
   if (product.isError) return <ErrorState error={product.error} onRetry={() => product.refetch()} />;
 
+  if (optionId && sale.isPending) return <LoadingState />;
+  if (optionId && (sale.isError || sale.data?.productId !== id || sale.data?.optionId !== optionId))
+    return <EmptyState icon="search-outline" title={t('sale.unavailable')} />;
+  const option = optionId ? sale.data : undefined;
   const p = product.data;
-  const selectedShade = pickShade(p, pickedShadeId);
-  const arShade = p.shades.find((shade) => shade.id === pickedShadeId);
+  const selectedShade = optionId ? p.shades.find(s => s.id === option?.arShadeId) : params.requireShade === '1' ? p.shades.find((shade) => shade.id === pickedShadeId) : pickShade(p, pickedShadeId);
+  const arShade = optionId ? selectedShade : p.shades.find((shade) => shade.id === pickedShadeId);
   const shadeMissing = !!requestedShadeId && pickedShadeId === requestedShadeId && !p.shades.some((s) => s.id === requestedShadeId);
-  const tryOn = canTryOn(p);
+  const tryOn = canTryOn(p) && (!optionId || !!arShade);
 
   const selectShade = (shadeId: string) => {
     setSelection({ productId: id, shadeId });
@@ -59,12 +71,20 @@ export default function ProductDetailScreen() {
   };
 
   const onAdd = () => {
-    addToCart({ productId: p.id, shadeId: selectedShade?.id });
-    setAdded(true);
+    if (!optionId && params.requireShade === '1' && p.shades.length && !selectedShade) { notify(t('chat.ingredient.selection')); return; }
+    const quantity = () => useCartStore.getState().items.find(i => i.productId === p.id && (optionId ? i.optionId === optionId : !i.optionId && i.shadeId === selectedShade?.id))?.quantity ?? 0;
+    const before = quantity();
+    const cart = feedback.prepareCartAdd();
+    addToCart({ productId: p.id, shadeId: selectedShade?.id, ...(optionId ? { optionId } : {}),
+      ...(cart?.source ? { skincareCartSources: [cart.source] } : {}),
+    });
+    if (quantity() > before) cart?.record();
+    setAddedKey(selectionKey);
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
   };
 
   const onCompare = () => {
+    if (!optionId && params.requireShade === '1' && p.shades.length && !selectedShade) { notify(t('chat.ingredient.selection')); return; }
     if (addToCompare({ productId: p.id, shadeId: selectedShade?.id })) router.push('/compare');
     else notify(t('compare.full', { max: MAX_COMPARE }));
   };
@@ -72,94 +92,106 @@ export default function ProductDetailScreen() {
   return (
     <SafeAreaView style={styles.screen} edges={['bottom']}>
       <Stack.Screen options={{ title: p.brand }} />
-      <ScrollView contentContainerStyle={styles.content}>
-        <ProductImage uri={p.imageUrl} category={p.category} style={styles.hero} recyclingKey={p.id} />
-        <View style={styles.body}>
-          <Text style={styles.brand}>{p.brand}</Text>
-          <Text style={styles.name} accessibilityRole="header">
-            {p.name}
-          </Text>
-          <Text style={styles.nameKo}>{p.nameKo}</Text>
-          <View style={styles.priceRow}>
-            <Text style={styles.price}>{formatKRW(p.priceKRW)}</Text>
-            <Text style={styles.priceLabel}>
-              {t('product.referencePrice')} · {t('product.size')} {p.volume}
+      <View style={styles.scrollArea}>
+        <ScrollView contentContainerStyle={styles.content}>
+          <ProductImage uri={optionId ? option?.image?.url ?? '' : p.imageUrl} category={p.category} style={styles.hero} recyclingKey={optionId ?? p.id} />
+          <View style={styles.body}>
+            {feedback.failed ? <Notice tone="warning" body={t('skincare.feedbackFailed')} /> : null}
+            <Text style={styles.brand}>{p.brand}</Text>
+            <Text style={styles.name} accessibilityRole="header">
+              {p.name}
             </Text>
-          </View>
-
-          {p.shades.length > 0 ? (
-            <View style={styles.section}>
-              <Text style={styles.sectionTitle}>
-                {t('product.shades')}
-                {selectedShade ? <Text style={styles.sectionValue}>  {selectedShade.name}</Text> : null}
+            <Text style={styles.nameKo}>{p.nameKo}</Text>
+            {option ? <>
+              <Text style={styles.sectionTitle}>{option.name}</Text>
+              <Text style={styles.hint}>{t(option.image ? `sale.image.${option.image.kind}` : 'sale.image.missing')}</Text>
+              <Text style={styles.hint}>{t('sale.checkoutBlocked')}</Text>
+              {option.observedAt ? <Text style={styles.hint}>{t('sale.observedAt', { date: option.observedAt })}</Text> : null}
+            </> : null}
+            <View style={styles.priceRow}>
+              <Text style={styles.price}>{optionId ? option?.priceKRW != null ? formatKRW(option.priceKRW) : t('sale.priceUnknown') : formatKRW(p.priceKRW)}</Text>
+              <Text style={styles.priceLabel}>
+                {t('product.referencePrice')} · {t('product.size')} {p.volume}
               </Text>
-              {shadeMissing ? <Notice tone="warning" body={t('catalog.shadeMissingPicked')} /> : null}
-              <ShadePicker shades={p.shades} selectedId={selectedShade?.id} onSelect={(s) => selectShade(s.id)} />
-              <Text style={styles.hint}>{t('product.swatchNote')}</Text>
             </View>
-          ) : null}
 
-          <View style={styles.inlineActions}>
-            {tryOn && selectedShade ? (
+            {!optionId && p.shades.length > 0 ? (
+              <View style={styles.section}>
+                <Text style={styles.sectionTitle}>
+                  {t('product.shades')}
+                  {selectedShade ? <Text style={styles.sectionValue}>  {selectedShade.name}</Text> : null}
+                </Text>
+                {shadeMissing ? <Notice tone="warning" body={t('catalog.shadeMissingPicked')} /> : null}
+                <ShadePicker shades={p.shades} selectedId={selectedShade?.id} onSelect={(s) => selectShade(s.id)} />
+                <Text style={styles.hint}>{t('product.swatchNote')}</Text>
+              </View>
+            ) : null}
+
+            <View style={styles.inlineActions}>
+              {tryOn && selectedShade ? (
+                <Button
+                  label={t('product.similar')}
+                  icon="color-filter-outline"
+                  variant="secondary"
+                  compact
+                  onPress={() =>
+                    router.push(recommendationsHref({ productId: p.id, shadeId: selectedShade.id, zone: p.makeupZone ?? undefined }))
+                  }
+                  style={styles.inlineBtn}
+                />
+              ) : null}
               <Button
-                label={t('product.similar')}
-                icon="color-filter-outline"
+                label={inCompare ? t('compare.view') : t('compare.add')}
+                icon="git-compare-outline"
                 variant="secondary"
                 compact
-                onPress={() =>
-                  router.push(recommendationsHref({ productId: p.id, shadeId: selectedShade.id, zone: p.makeupZone ?? undefined }))
-                }
+                disabled={!!optionId}
+                onPress={onCompare}
                 style={styles.inlineBtn}
               />
+            </View>
+
+            {p.description ? <Text style={styles.description}>{p.description}</Text> : null}
+
+            {p.keyIngredients.length > 0 ? (
+              <View style={styles.section}>
+                <Text style={styles.sectionTitle}>{t('product.keyIngredients')}</Text>
+                <View style={styles.tags}>
+                  {p.keyIngredients.map((ing) => (
+                    <View key={ing} style={styles.tag}>
+                      <Text style={styles.tagText}>{ing}</Text>
+                    </View>
+                  ))}
+                </View>
+              </View>
             ) : null}
-            <Button
-              label={inCompare ? t('compare.view') : t('compare.add')}
-              icon="git-compare-outline"
-              variant="secondary"
-              compact
-              onPress={onCompare}
-              style={styles.inlineBtn}
-            />
-          </View>
 
-          {p.description ? <Text style={styles.description}>{p.description}</Text> : null}
+            {p.texture ? (
+              <View style={styles.section}>
+                <Text style={styles.sectionTitle}>{t('compare.texture')}</Text>
+                <Text style={styles.hint}>{t(`texture.${p.texture}` as TranslationKey)}</Text>
+              </View>
+            ) : null}
 
-          {p.keyIngredients.length > 0 ? (
-            <View style={styles.section}>
-              <Text style={styles.sectionTitle}>{t('product.keyIngredients')}</Text>
-              <View style={styles.tags}>
-                {p.keyIngredients.map((ing) => (
-                  <View key={ing} style={styles.tag}>
-                    <Text style={styles.tagText}>{ing}</Text>
-                  </View>
+            {productVideos.data?.length ? (
+              <View style={styles.section}>
+                <Text style={styles.sectionTitle}>{t('product.videosTitle')}</Text>
+                {productVideos.data.map((video) => (
+                  <Pressable key={`${video.source}-${video.id}-${video.shadeId ?? ''}`}
+                    accessibilityRole="link" style={styles.videoLink}
+                    onPress={() => router.push(productVideoHref(video.source, video.id))}>
+                    <Text style={styles.videoTitle}>{video.title}</Text>
+                    {video.channelName ? <Text style={styles.hint}>{video.channelName}</Text> : null}
+                  </Pressable>
                 ))}
               </View>
-            </View>
-          ) : null}
+            ) : null}
 
-          {p.texture ? (
-            <View style={styles.section}>
-              <Text style={styles.sectionTitle}>{t('compare.texture')}</Text>
-              <Text style={styles.hint}>{t(`texture.${p.texture}` as TranslationKey)}</Text>
-            </View>
-          ) : null}
-
-          {productVideos.data?.length ? (
-            <View style={styles.section}>
-              <Text style={styles.sectionTitle}>{t('product.videosTitle')}</Text>
-              {productVideos.data.map((video) => (
-                <Pressable key={`${video.source}-${video.id}-${video.shadeId ?? ''}`}
-                  accessibilityRole="link" style={styles.videoLink}
-                  onPress={() => router.push(productVideoHref(video.source, video.id))}>
-                  <Text style={styles.videoTitle}>{video.title}</Text>
-                  {video.channelName ? <Text style={styles.hint}>{video.channelName}</Text> : null}
-                </Pressable>
-              ))}
-            </View>
-          ) : null}
-
-        </View>
-      </ScrollView>
+          </View>
+        </ScrollView>
+        <HomeChatButton label={t('home.chatFab')} hint={t('home.chatFabHint')}
+          onPress={() => router.push(chatHref({ productId: p.id, shadeId: arShade?.id, optionId: option?.optionId }))} />
+      </View>
 
       <View style={styles.footer}>
         {tryOn ? (
@@ -179,7 +211,7 @@ export default function ProductDetailScreen() {
             label={t('ar.openStore')}
             icon="open-outline"
             variant="secondary"
-            onPress={() => WebBrowser.openBrowserAsync(p.sourceUrl!)}
+            onPress={() => { void WebBrowser.openBrowserAsync(p.sourceUrl!); }}
             style={styles.footerBtn}
           />
         ) : null}
@@ -197,7 +229,8 @@ export default function ProductDetailScreen() {
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: theme.colors.surface },
-  content: { paddingBottom: 24 },
+  scrollArea: { flex: 1 },
+  content: { paddingBottom: 94 },
   hero: { width: '100%', aspectRatio: 1, backgroundColor: theme.colors.surfaceAlt },
   body: { padding: theme.spacing.xl, gap: 4 },
   brand: { fontSize: 12, color: theme.colors.accent, fontWeight: '800', letterSpacing: 0.5 },

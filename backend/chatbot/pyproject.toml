@@ -4,13 +4,24 @@ version = "0.1.0"
 description = "VISHUE chatbot: LLM answers grounded in the Neo4j product graph"
 requires-python = ">=3.12"
 dependencies = [
+    "alembic>=1.20.1",
+    "asyncpg>=0.32.0",
+    "av>=19.0.2",
     "fastapi>=0.161.1",
     "httpx>=0.28.1",
+    "langfuse>=5,<6",
+    "langgraph>=1,<2",
+    "langgraph-checkpoint-postgres>=3,<4",
     "neo4j>=6.4.1",
+    "opentelemetry-sdk>=1.33,<2",
+    "psycopg[binary,pool]>=3.2,<4",
     "pydantic-settings>=2.16.1",
     "pyjwt[crypto]>=2.15.1",
     "redis>=8.1.0",
+    "sqlalchemy[asyncio]>=2.1.6",
+    "tiktoken>=0.14.0",
     "uvicorn[standard]>=0.54.0",
+    "websockets>=17.3",
 ]
 
 [tool.uv]
@@ -19,6 +30,7 @@ package = false
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+markers = ["integration: needs a disposable PostgreSQL (TEST_CHAT_DATABASE_URL)"]
 
 [tool.ruff]
 line-length = 100
@@ -42,6 +54,7 @@ layers = [
     "app.routers",
     "app.services",
     "app.repositories | app.clients",
+    "app.models",
     "app.schemas",
     "app.core",
 ]
@@ -56,7 +69,13 @@ allow_indirect_imports = true
 [[tool.importlinter.contracts]]
 name = "Clients do not depend on each other"
 type = "independence"
-modules = ["app.clients.catalog_client", "app.clients.llm_client"]
+modules = [
+    "app.clients.catalog_client",
+    "app.clients.knowledge_client",
+    "app.clients.langfuse_client",
+    "app.clients.llm_client",
+    "app.clients.openai_responses_client",
+]
 
 [dependency-groups]
 dev = [

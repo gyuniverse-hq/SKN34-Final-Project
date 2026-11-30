@@ -1,10 +1,13 @@
 import {
   arHref,
+  checkoutHref,
+  lookPreviewHref,
   externalLinkHref,
   loginHref,
   paramValue,
   parseCategory,
   parseConcerns,
+  parseCheckoutSelection,
   parseFlag,
   parseId,
   parseIntensity,
@@ -16,6 +19,15 @@ import {
   searchHref,
   signupHref,
 } from '@/lib/routes';
+
+test('direct checkout keeps both catalog IDs across auth routes', () => {
+  const selection = { productId: 'p1', shadeId: '02' };
+  expect(parseCheckoutSelection(selection)).toEqual(selection);
+  expect(parseCheckoutSelection({ productId: 'p1', shadeId: 'invalid/shade' })).toBeUndefined();
+  expect(checkoutHref(selection)).toEqual({ pathname: '/checkout', params: selection });
+  expect(loginHref('checkout', selection)).toEqual({ pathname: '/login', params: { returnTo: 'checkout', ...selection } });
+  expect(signupHref({ returnTo: 'checkout', selection })).toEqual({ pathname: '/signup', params: { returnTo: 'checkout', ...selection } });
+});
 
 describe('route param parsing', () => {
   it('takes the first trimmed value of repeated params', () => {
@@ -56,8 +68,10 @@ describe('route param parsing', () => {
     expect(parseFlag('true')).toBe(false);
   });
 
-  it('only allows checkout as a post-login destination', () => {
+  it('accepts known post-login destinations', () => {
     expect(parseLoginReturnTo('checkout')).toBe('checkout');
+    expect(parseLoginReturnTo('membership')).toBe('membership');
+    expect(parseLoginReturnTo('rewards')).toBe('rewards');
     expect(parseLoginReturnTo('/my')).toBeUndefined();
   });
 });
@@ -66,11 +80,19 @@ describe('route builders pass ids, never names', () => {
   it('product detail keeps the exact shade', () => {
     expect(productHref('p1', '02')).toEqual({ pathname: '/product/[id]', params: { id: 'p1', shade: '02' } });
     expect(productHref('p1')).toEqual({ pathname: '/product/[id]', params: { id: 'p1' } });
+    expect(productHref('p1', undefined, undefined, true)).toEqual({ pathname: '/product/[id]', params: { id: 'p1', requireShade: '1' } });
   });
 
   it('AR carries product + shade, and drops a shade without a product', () => {
     expect(arHref({ productId: 'p1', shadeId: '02' })).toEqual({ pathname: '/ar', params: { productId: 'p1', shadeId: '02' } });
     expect(arHref({ shadeId: '02', compare: true })).toEqual({ pathname: '/ar', params: { compare: '1' } });
+  });
+
+  it('look preview carries look id and optional title before video AR', () => {
+    expect(lookPreviewHref({ lookId: 'style-ZAozXs-ZZik', title: 'Strawberry' })).toEqual({
+      pathname: '/look-preview',
+      params: { id: 'style-ZAozXs-ZZik', title: 'Strawberry' },
+    });
   });
 
   it('recommendations carry product, shade, zone and intensity', () => {
@@ -96,7 +118,8 @@ describe('route builders pass ids, never names', () => {
     });
   });
 
-  it('login return links are limited to the checkout flow', () => {
+  it('login links retain the requested destination', () => {
+    expect(loginHref('rewards')).toEqual({ pathname: '/login', params: { returnTo: 'rewards' } });
     expect(loginHref('checkout')).toEqual({ pathname: '/login', params: { returnTo: 'checkout' } });
   });
 
@@ -107,5 +130,12 @@ describe('route builders pass ids, never names', () => {
       pathname: '/signup',
       params: { returnTo: 'checkout', email: 'a@b.co', verify: '1' },
     });
+  });
+});
+
+
+it('carries sale option independently of shade in product links', () => {
+  expect(productHref('p', undefined, undefined, true, 'sale-02')).toEqual({
+    pathname: '/product/[id]', params: { id: 'p', requireShade: '1', optionId: 'sale-02' },
   });
 });

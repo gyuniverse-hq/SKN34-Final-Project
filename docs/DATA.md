@@ -1,5 +1,18 @@
 # 카탈로그 데이터 관리 (데이터 담당자용)
 
+## 관리자 상태 (로컬 구현, 공용 DB 적용 전 검토 필요)
+
+| 테이블 | 쓰기 주체 | 용도·시드 관계 |
+| --- | --- | --- |
+| `staff_roles` | 운영자 grant 잡 | admin·viewer 지정. 시드와 무관, 회원 삭제 시 역할 제거 |
+| `admin_audit_log` | 관리자 API·운영자 잡 | 변경 전후 허용 필드·요청 ID. 시드와 무관, actor 탈퇴 시 NULL |
+| `product_admin_state` | 관리자 API·결제 확정·취소 | 노출·nullable 재고. 시드에서 유지 상품은 잠금·트랜잭션으로 복구, 제거 상품만 CASCADE 삭제 |
+| `eval_runs` | 관리자 숫자 게시 API | 얼굴 자료 없는 집계. 시드와 무관, 업로더 탈퇴 시 NULL |
+
+상태 행이 없으면 기존처럼 노출·재고 제한 없음이다. 재고는 제품 단위다. 가격·이름·HEX·measure_method는 관리자 편집 대상이 아니다. 시드와 재고 변경은 `7284732` transaction advisory lock을 공유한다. `order_lines.stock_debited`는 실제 차감량이며 과거 NULL은 소급 복원하지 않는다.
+
+네 테이블에 RLS를 켜고 anon/authenticated 직접 접근 정책을 만들지 않는다. 프런트엔드는 관리자 API만 호출한다. 보관 기간·탈퇴 추가 처리·migration 번호는 [관리자 ERD](design/admin-web-erd.md)를 DB 담당자와 검토한다.
+
 제품, 룩, 매장 데이터를 넣고 고치는 방법입니다. 시드 파일을 직접 편집할 때는 DB 접속 권한이 필요하지 않습니다. 원본 DB에서 시드를 생성하는 스크립트는 원본 DB 읽기 권한이 필요합니다. **서빙 데이터는 Git으로 관리하고, 배포가 DB에 넣습니다.**
 
 ## 한눈에 보기
@@ -14,14 +27,14 @@ GitHub Actions(dev-data)가 Supabase에 교체 → 챗봇 DB(AuraDB)에 복사
 앱(dev 서버)과 Supabase 대시보드에서 확인
 ```
 
-### 올리브영 v29 원본에서 상품 카탈로그 만들기
+### 올리브영 원본에서 안전한 상품 카탈로그 검토 후보 만들기
 
 - `public.oy_catalog_category_rule`의 21개 표준 카테고리별로 `requires_texture`와 `requires_color`를 관리합니다. 초기값은 AR 담당 팀원과 2026-10-30에 합의한 기준이며, `0010_oy_catalog_category_rules.py` 마이그레이션에 들어 있습니다. 원본 `raw_oy_category`의 카테고리명과 표준 카테고리는 일대일이 아니므로 별도 규칙 표를 사용합니다.
 - 범위 밖 상품, 필수 제형이 없는 상품, 그리고 색상 필수 카테고리에서 호수 옵션 중 색상 HEX가 하나라도 없는 상품을 제외합니다. 원본 또는 규칙이 바뀌면 결과 수를 다시 검증해야 합니다.
-- `scripts/data/oliveyoung/build_catalog.py`는 원본 DB를 **읽기만** 하고, 현재 시드의 올리브영 상품만 교체한 로컬 검토 파일을 만듭니다. 기존 비올리브영 상품·룩·매장은 보존합니다. v29에서 확인된 홀리카홀리카 단독 구성품 옵션 4개는 카탈로그 호수에서만 제외하며 raw 원본은 보존합니다. 실행 위치는 `backend/api`입니다.
+- 공식 검토 경로는 `scripts/data/oliveyoung/build_catalog_review.py`입니다. 현재 seed와 실제 서빙의 상품·호수 ID 및 실질값 일치를 확인하고, 기존 상품·호수·룩·매장을 보존합니다. `reviewed_product_overrides.json`에서 승인된 신규 상품만 후보에 추가하며 미검수 항목은 보고합니다. 기존 `build_catalog.py`와 `export_oy_catalog`는 `--legacy-diagnostic`을 지정한 진단용 파일 생성에만 사용합니다. 전체 재시드로 기존 DB를 교체하지 않습니다. 실행 위치는 `backend/api`입니다.
 
 ```bash
-uv run python ../../scripts/data/oliveyoung/build_catalog.py --expect-source 2512 --output ../../tmp/catalog-v29-review.json
+uv run --group data python ../../scripts/data/oliveyoung/build_catalog_review.py --seed seed/catalog.json --overrides ../../scripts/data/oliveyoung/reviewed_product_overrides.json --output catalog-review.json --report catalog-review-report.json
 ```
 
 상품별 대표 썸네일 URL만 `products.image_url`에 넣습니다. 옵션·색상칩·상세 설명 이미지는 앱 카탈로그에 넣지 않으며 이미지 파일 자체도 저장하지 않습니다. 리뷰 원문과 검수되지 않은 주요 성분·피부 효능 태그도 제외합니다. 추출한 색은 `measureMethod: estimated`와 추출 출처·신뢰도를 함께 보관합니다. 실제 발색 측정값으로 취급하지 않으며 AR 사용 전 출처와 적합성을 검토합니다. 출처 활용 범위를 확인한 뒤 검토 파일을 `backend/api/seed/catalog.json`에 반영하고 PR을 올립니다. 시드가 교체 적재되면 `raw_oy_product.is_in_catalog`도 같은 트랜잭션에서 갱신됩니다.
@@ -35,16 +48,20 @@ uv run python ../../scripts/data/oliveyoung/build_catalog.py --expect-source 251
 ```bash
 uv run python -m app.jobs.match_video_products
 # seed/source/video_product_mapping_review.csv를 사람이 검수
-uv run python -m app.jobs.apply_video_product_mappings
-uv run python -m app.jobs.apply_video_product_mappings --write
+uv run python -m app.jobs.apply_video_product_mappings   # 검수 CSV 검증(미리보기)
 uv run pytest tests/test_video_product_matching.py tests/test_video_mapping_apply.py tests/test_video_mapping_integrity.py
 ```
 
+- 스타일·셀럽 영상 화면과 상품 상세 관련 영상은 DB(`makeup_looks`, `youtube_videos`, `raw_yt_product_mention.source_payload`)를 읽는다. 확정 매핑은 `yt_oy_product_match`(`decision_status = confirmed`)·`yt_catalog_product_link`·`yt-` 상품 ID에서 붙는다. 조사 상품 적재·매칭 절차는 `scripts/data/youtube/README.md`를 따른다.
+- `apply_video_product_mappings --write`는 중지했다. JSON에 쓴 매핑은 화면에 반영되지 않는다. 위 CSV 검수는 후보 확인용으로만 남아 있다.
+- 큐레이션 영상 추가: 조사 언급 적재(`scripts/data/youtube/load_products.py`) → `register_look_videos`로 영상·룩 등록(미분류·비공개) → `app/catalog_data/*.json`과 `lib/devCatalog/*.json`에 같은 항목 추가 → `uv run python -m app.jobs.load_makeup_look_catalog`(미리보기) → `--write` → `tests/test_video_mapping_integrity.py`의 영상·언급 건수 갱신. 적재 작업은 미분류 룩과 빈 payload만 채운다.
+- 이미 공개된 영상의 제목·순서 등을 바꿀 때는 DB 값을 고치고 두 JSON 사본도 같은 값으로 고친다. 적재 작업은 DB에 다른 값이 있으면 멈추고 덮어쓰지 않는다. `tests/test_curated_videos_db_pg.py`가 DB 응답과 JSON 사본이 같은지 확인한다.
+
 - `decision`은 사람이 `approve_shade`(제품·셰이드 확인), `approve_product`(제품만 확인), `reject` 또는 빈칸으로 정한다. `reviewer`, `decidedAt`도 기입한다. 제품만 승인하면 AR에서 사용할 셰이드를 추측하지 않는다.
 - 후보 생성 시 기존 검수 결정은 보존한다. 후보·원본 제품 정보·규칙 버전이 바뀌면 `reason`의 `candidate_changed`가 표시되고 승인이 있어도 반영을 거부한다. 새 후보를 다시 검수하고 검수자가 표시를 제거한 후 승인 내용을 갱신한다.
-- 반영 잡은 기본 dry-run이다. 유효하지 않은 상품·셰이드, placeholder 셰이드, 원본 변경, 누락 또는 중복 행이 하나라도 있으면 `--write`를 거부한다. 쓰기 시 서버 JSON과 앱 개발용 사본을 함께 변경한다. `--catalog`로 검수 대상 카탈로그를 바꿀 수 있으나 배포 DB와 동일한 데이터인지 확인해야 한다.
+- 반영 잡은 미리보기만 한다. 유효하지 않은 상품·셰이드, placeholder 셰이드, 원본 변경, 누락 또는 중복 행을 오류로 보고한다. `--catalog`로 검수 대상 카탈로그를 바꿀 수 있으나 배포 DB와 동일한 데이터인지 확인해야 한다.
 - `seed/source/brand_aliases.csv`에는 확인된 별칭만 `alias,brand` 형식으로 추가한다. `EXACT_MATCH`는 **검수 후보 상태**이며 사람의 승인이나 측정된 정밀도를 뜻하지 않는다.
-- 영상의 공개·임베드 상태는 `uv run python -m app.jobs.check_curated_videos --output 경로.csv`로 별도 점검할 수 있다. API 키가 없으면 호출하지 않으며 실패 후 `--from 인덱스`로 이어서 확인한다. 원본 JSON을 수정하지 않는다.
+- 영상의 공개·임베드 상태는 `uv run python -m app.jobs.check_curated_videos --output 경로.csv`로 별도 점검할 수 있다. 영상 목록은 DB의 일반 공개 룩에서 읽는다. API 키가 없으면 호출하지 않으며 실패 후 `--from 인덱스`로 이어서 확인한다. DB와 JSON을 수정하지 않는다.
 
 `backend/api/seed/catalog.json` 하나에 세 목록이 들어갑니다. 각 항목의 모양은 앱의 [`types/index.ts`](../types/index.ts)에 있는 `Product`, `CelebLook`, `Store`와 같습니다.
 

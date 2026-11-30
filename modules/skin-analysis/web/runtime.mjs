@@ -1,7 +1,9 @@
-import { createPreprocessor, detectRegions, inputCrop } from './preprocessing.mjs';
-import { createJpegRoundTrip } from './jpeg.mjs';
-import { CaptureGate, previewFace } from './gate.mjs';
-import { validateModelManifest, decodeGrade, decodeBinary, meanSkinType } from './model-contract.mjs';
+// A module loaded from a Blob has no directory for relative imports.
+const localModule = async name => import(globalThis.skinAssetUrl
+  ? await globalThis.skinAssetUrl(name) : new URL(name, import.meta.url).href);
+const [{ acneTensor, createPreprocessor, detectRegions, inputCrop }, { createJpegRoundTrip },
+  { CaptureGate, previewFace }, { validateModelManifest, decodeGrade, decodeBinary, meanSkinType }] =
+  await Promise.all(['preprocessing.mjs', 'jpeg.mjs', 'gate.mjs', 'model-contract.mjs'].map(localModule));
 
 const FACE_OVAL = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109];
 const CHUNK_SIZE = 48 * 1024, MAX_PREVIEW_CHARS = 4 * 1024 * 1024;
@@ -37,6 +39,7 @@ export async function boot(config) {
   document.addEventListener('visibilitychange', () => { if (document.hidden) cleanup(); });
   const check = () => { if (stopped) throw new Error('cancelled'); };
   const fetchBytes = async name => {
+    if (window.skinAssetBytes) return window.skinAssetBytes(name);
     const response = await fetch(base + name, { signal: abort.signal });
     if (!response.ok) throw new Error('model');
     return new Uint8Array(await response.arrayBuffer());
@@ -65,10 +68,10 @@ export async function boot(config) {
       return cv.imread(temporary);
     } finally { URL.revokeObjectURL(url); }
   };
-  const run = async (session, values) => {
-    const input = new ort.Tensor('float32', values, [1, 3, 256, 256]);
+  const run = async (session, values, shape = [1, 3, 256, 256], outputName = 'logits') => {
+    const input = new ort.Tensor('float32', values, shape);
     let output;
-    try { output = await session.run({ image: input }); return Float32Array.from(output.logits.data); }
+    try { output = await session.run({ image: input }); return Float32Array.from(output[outputName].data); }
     finally { input.dispose(); if (output) Object.values(output).forEach(value => value.dispose()); }
   };
 
@@ -96,8 +99,9 @@ export async function boot(config) {
     try { if (!detector.load('face.xml')) throw new Error('model'); regions = detectRegions(cv, image, detector); }
     finally { detector.delete(); cv.FS_unlink('/face.xml'); }
     const detectionMs = elapsed(detectedAt), features = {}, cautionProbabilities = {}, models = [];
-    const binary = manifest.schema === 'skin-analysis-assets-v4';
-    let skinType;
+    const v41 = manifest.schema === 'skin-analysis-assets-v4.1';
+    const binary = manifest.schema === 'skin-analysis-assets-v4' || v41;
+    let skinType, acneScore;
     for (const model of manifest.models) {
       check(); post({ type: 'progress', indicator: model.indicator }); await sleepFrame();
       const downloadAt = performance.now(); let bytes = await asset(model.file);
@@ -107,12 +111,23 @@ export async function boot(config) {
       const loadMs = elapsed(loadAt), modelValidationAt = performance.now();
       try {
         const fixture = await asset(model.fixture);
-        const actual = await run(session, new Float32Array(fixture.buffer, fixture.byteOffset, fixture.byteLength / 4));
+        const actual = await run(session, new Float32Array(fixture.buffer, fixture.byteOffset, fixture.byteLength / 4), model.inputShape, model.output);
         if (actual.length !== model.outputs || actual.some((v, i) => !Number.isFinite(v) || Math.abs(v - model.expectedLogits[i]) > 1e-4 + 1e-3 * Math.abs(model.expectedLogits[i]))) throw new Error('model');
         const modelValidationMs = elapsed(modelValidationAt);
         let preprocessingMs = 0, inferenceMs = 0;
         const typeLogits = [];
-        for (const [key, region] of parts[model.indicator]) {
+        if (model.indicator === 'acne') {
+          const preparedAt = performance.now();
+          const input = acneTensor(cv, image);
+          preprocessingMs += elapsed(preparedAt);
+          const inferenceAt = performance.now();
+          const score = await run(session, input, model.inputShape, model.output);
+          inferenceMs += elapsed(inferenceAt);
+          if (score.length !== 1 || !Number.isFinite(score[0]) || score[0] < 0 || score[0] > 1) throw new Error('model');
+          acneScore = score[0];
+          features.acne = Number(acneScore >= model.threshold);
+        }
+        for (const [key, region] of parts[model.indicator] ?? []) {
           check(); const preparedAt = performance.now();
           const input = await tensor(image, regions[region]);
           preprocessingMs += elapsed(preparedAt);
@@ -132,8 +147,9 @@ export async function boot(config) {
       } finally { await session.release(); }
     }
     check();
-    return { regions: regions.map(box => inputCrop(box, image.cols, image.rows)), result: { schema: binary ? 'skin-analysis-mobile-v4' : 'skin-analysis-mobile-v3', features, skinType,
+    return { regions: regions.map(box => inputCrop(box, image.cols, image.rows)), result: { schema: v41 ? 'skin-analysis-mobile-v4.1' : binary ? 'skin-analysis-mobile-v4' : 'skin-analysis-mobile-v3', features, skinType,
       ...(binary ? { cautionProbabilities } : {}),
+      ...(v41 ? { acneScore, acneThreshold: .5 } : {}),
       roiMethod: 'opencv_haar_facebox_proportions_v1', validationStatus: 'experimental_unvalidated',
       preprocessing: 'skin-v3-embedded-enhancement',
       timing: { ...config.run, runtime: 'onnxruntime-web-1.30.0/wasm-cpu/threads=1',
@@ -142,15 +158,20 @@ export async function boot(config) {
   }
 
   async function prepareAnalysis() {
-    ort = await import(base + 'ort.wasm.min.mjs');
+    const assetUrl = name => window.skinAssetUrl ? window.skinAssetUrl(name) : base + name;
+    ort = await import(await assetUrl('ort.wasm.min.mjs'));
     check();
-    await Promise.all([script(base + 'opencv.js'), script(base + 'jpeg.js')]);
+    await Promise.all(['opencv.js', 'jpeg.js'].map(async name => script(await assetUrl(name))));
     const cvModule = window.cv;
     if (cvModule instanceof Promise) cv = await cvModule;
     else { if (!cvModule.Mat) await new Promise(resolve => { cvModule.onRuntimeInitialized = resolve; }); cv = cvModule; }
-    const jpeg = await window.libjpegturbowasm({ locateFile: name => base + name });
+    const jpegWasm = await assetUrl('libjpegturbowasm.wasm');
+    const jpeg = await window.libjpegturbowasm({ locateFile: () => jpegWasm });
     tensor = createPreprocessor(cv, createJpegRoundTrip(jpeg));
-    ort.env.wasm.numThreads = 1; ort.env.wasm.wasmPaths = base;
+    ort.env.wasm.numThreads = 1;
+    ort.env.wasm.wasmPaths = window.skinAssetUrl ? {
+      mjs: await assetUrl('ort-wasm-simd-threaded.mjs'), wasm: await assetUrl('ort-wasm-simd-threaded.wasm'),
+    } : base;
     manifest = JSON.parse(new TextDecoder().decode(await fetchBytes('manifest.json')));
     validateModelManifest(manifest);
     // Cache API availability/quota varies between WebViews. Cache misses remain explicit in timings.

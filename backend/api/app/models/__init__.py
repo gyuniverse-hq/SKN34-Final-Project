@@ -1,3 +1,12 @@
+from app.models.account_deletion import AccountDeletionJobRow
+from app.models.admin import (
+    AdminAuditLogRow,
+    EvalRunRow,
+    LipEvalProductRow,
+    LipEvalSlotRow,
+    ProductAdminStateRow,
+    StaffRoleRow,
+)
 from app.models.aihub import (
     AihubClaimReviewRow,
     AihubDatasetReleaseRow,
@@ -10,13 +19,53 @@ from app.models.aihub import (
     AihubSkinConcernRow,
     AihubSkinTypeRow,
 )
+from app.models.ar_personalization import (
+    ArActivityEventRow,
+    ArRecommendationCandidateRow,
+    ArRecommendationImpressionRow,
+    ArRecommendationRequestRow,
+)
+from app.models.cart_recommendation import (
+    CartRecommendationImpressionRow,
+    CartRecommendationVisitRow,
+)
 from app.models.catalog import LookItemRow, LookRow, ProductRow, ShadeRow, StoreRow
-from app.models.idol_look import LookArSettingRow, LookProductRow, MakeupLookRow, YoutubeVideoRow
-from app.models.member import MemberRow
+from app.models.cosing import (
+    CosingFunctionRow,
+    CosingIngredientLookupRow,
+    FunctionConcernRow,
+    IngredientFunctionRow,
+)
+from app.models.idol_look import (
+    LookArSettingRow,
+    LookProductRow,
+    LookVideoTagRow,
+    MakeupLookRow,
+    YoutubeVideoRow,
+)
+from app.models.knowledge import (
+    AihubDocumentBlockRow,
+    AihubDocumentExtractionRow,
+    AihubQuoteAlignmentRow,
+)
+from app.models.look_community import LookPostReportRow, LookPostRow, LookPostVoteRow
+from app.models.makeup_troubleshooting import (
+    MakeupTroubleshootingProblemEvidenceRow,
+    MakeupTroubleshootingProblemRow,
+    MakeupTroubleshootingReleaseRow,
+    MakeupTroubleshootingSituationEvidenceRow,
+    MakeupTroubleshootingSituationRow,
+    MakeupTroubleshootingSourceRow,
+)
+from app.models.member import MemberRow, SkinSubscriptionCheckoutRow
 from app.models.order import OrderLineRow, OrderRow
 from app.models.oy_catalog_category_rule import OyCatalogCategoryRuleRow
 from app.models.oy_mfds_ingredient_map import OyMfdsIngredientMapRow
 from app.models.raw_mfds_ingredient import RawMfdsIngredientRow
+from app.models.raw_official_product import (
+    RawOfficialProductOptionRow,
+    RawOfficialProductRow,
+)
 from app.models.raw_oliveyoung import (
     RawOyBrandRow,
     RawOyCategoryRow,
@@ -41,22 +90,46 @@ from app.models.raw_oliveyoung import (
     RawOySurveyQuestionRow,
     RawOyTextureTypeRow,
 )
+from app.models.raw_youtube_product import (
+    RawYtProductMentionRow,
+    RawYtProductRow,
+    YtCatalogProductLinkRow,
+    YtOyProductMatchRow,
+)
 from app.models.recommendation import (
     RecConcernMatchRow,
     RecConcernRow,
     RecEvidenceRow,
     RecIngredientDictionaryRow,
     RecIngredientLinkRow,
-    RecManualReviewCandidateRow,
+    RecMappingEvidenceRow,
     RecMappingIngredientRow,
     RecMappingRow,
+    RecommendationLegacyArchiveRow,
 )
+from app.models.recommendation_feedback import (
+    RecommendationCandidateRow,
+    RecommendationImpressionRow,
+    RecommendationRequestRow,
+    UserBehaviorEventRow,
+)
+from app.models.reward import RewardAttendanceRow, RewardCouponRow
 from app.models.skincare import SkincareServingRow
 
 __all__ = [
+    "AccountDeletionJobRow",
+    "AdminAuditLogRow",
+    "EvalRunRow",
+    "LipEvalProductRow",
+    "LipEvalSlotRow",
+    "ProductAdminStateRow",
+    "StaffRoleRow",
     "AihubClaimReviewRow",
     "AihubDatasetReleaseRow",
+    "AihubDocumentBlockRow",
+    "AihubDocumentExtractionRow",
     "AihubIngredientMentionRow",
+    "AihubQuoteAlignmentRow",
     "AihubKnowledgeDocumentFileRow",
     "AihubKnowledgeDocumentRow",
     "AihubQaCaseRawRow",
@@ -64,27 +137,59 @@ __all__ = [
     "AihubQaSourceLinkRow",
     "AihubSkinConcernRow",
     "AihubSkinTypeRow",
+    "ArActivityEventRow",
+    "ArRecommendationCandidateRow",
+    "ArRecommendationImpressionRow",
+    "ArRecommendationRequestRow",
+    "CartRecommendationImpressionRow",
+    "CartRecommendationVisitRow",
+    "CosingFunctionRow",
+    "CosingIngredientLookupRow",
+    "FunctionConcernRow",
+    "IngredientFunctionRow",
     "SkincareServingRow",
     "LookArSettingRow",
     "LookItemRow",
+    "LookPostReportRow",
+    "LookPostRow",
+    "LookPostVoteRow",
     "LookProductRow",
+    "LookVideoTagRow",
     "LookRow",
     "MakeupLookRow",
+    "MakeupTroubleshootingProblemEvidenceRow",
+    "MakeupTroubleshootingProblemRow",
+    "MakeupTroubleshootingReleaseRow",
+    "MakeupTroubleshootingSituationEvidenceRow",
+    "MakeupTroubleshootingSituationRow",
+    "MakeupTroubleshootingSourceRow",
     "MemberRow",
+    "SkinSubscriptionCheckoutRow",
     "OrderLineRow",
     "OrderRow",
     "OyCatalogCategoryRuleRow",
     "OyMfdsIngredientMapRow",
     "ProductRow",
     "RawMfdsIngredientRow",
+    "RawOfficialProductOptionRow",
+    "RawOfficialProductRow",
+    "RawYtProductMentionRow",
+    "RawYtProductRow",
     "RecConcernMatchRow",
     "RecConcernRow",
     "RecEvidenceRow",
     "RecIngredientDictionaryRow",
     "RecIngredientLinkRow",
-    "RecManualReviewCandidateRow",
     "RecMappingIngredientRow",
+    "RecMappingEvidenceRow",
     "RecMappingRow",
+    "RecommendationCandidateRow",
+    "RecommendationImpressionRow",
+    "RecommendationLegacyArchiveRow",
+    "RecommendationRequestRow",
+    "UserBehaviorEventRow",
+    "RewardAttendanceRow",
+    "RewardCouponRow",
     "RawOyBrandRow",
     "RawOyCategoryRow",
     "RawOyCrawlLogRow",
@@ -110,4 +215,6 @@ __all__ = [
     "ShadeRow",
     "StoreRow",
     "YoutubeVideoRow",
+    "YtOyProductMatchRow",
+    "YtCatalogProductLinkRow",
 ]

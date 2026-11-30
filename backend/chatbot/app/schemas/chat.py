@@ -1,12 +1,56 @@
 from typing import Annotated, Literal, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StringConstraints, model_validator
 from pydantic.alias_generators import to_camel
 
-from app.schemas.catalog import CatalogIngredients
-from app.schemas.style_recipe import StyleContext, StyleRecipe
-from app.schemas.supervisor import ScreenContext, SupervisorResult, ToolResult
+from app.core.config import get_settings
+from app.schemas.ar_geometry import STYLE_IDS
+from app.schemas.catalog import (
+    BaseProductType,
+    CatalogIngredients,
+    IngredientSelection,
+    OptionSearchResponse,
+)
+from app.schemas.compound_consultation import CompoundContext, CompoundDisplay
+from app.schemas.consultation_answer import ConsultationAnswer
+from app.schemas.consultation_parent import (
+    ComparisonChoice,
+    ConsultationIntent,
+    ConsultationParent,
+    ConsultationSummary,
+    ParentQuestion,
+)
+from app.schemas.consultation_task import (
+    ConsultationTaskResult,
+    ProductAssessment,
+    ProductRequirement,
+    TaskContinuation,
+)
+from app.schemas.conversation import ConversationMetadata
+from app.schemas.knowledge import KnowledgeReply
+from app.schemas.memory import (
+    AppliedColorMemory,
+    AppliedMemory,
+    AppliedOwnedProductMemory,
+    AppliedSkinTypeMemory,
+    ConsultationMemory,
+    MemoryProposal,
+)
+from app.schemas.owned_look_context import (
+    OwnedLookContext,
+    OwnedLookOptionDisplay,
+    OwnedLookOutcome,
+)
+from app.schemas.product_style_consultation import ProductStyleContext
+from app.schemas.style_recipe import (
+    StyleCandidate,
+    StyleCandidateRef,
+    StyleCondition,
+    StyleContext,
+    StyleRecipe,
+)
+from app.schemas.supervisor import IngredientComparison, ScreenContext, SupervisorResult, ToolResult
 
 Locale = Literal["en", "ko", "ja", "zh"]
 
@@ -33,22 +77,126 @@ class ArModel(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class ArLipSelection(ArModel):
+ArZone = Literal[
+    "lip", "blush", "eyeshadow", "eyeliner", "brow", "foundation", "contour", "highlighter"
+]
+
+
+class ArSelection(ArModel):
     product_id: ArIdentifier
     shade_id: ArIdentifier
     intensity: ArIntensity
 
 
+ArLipSelection = ArSelection
+
+
+class ArUndo(ArModel):
+    zone: ArZone
+    value: ArIntensity
+
+
+class ArControlScreen(ArModel):
+    choices: list[Annotated[str, StringConstraints(min_length=1, max_length=120)]] = Field(
+        min_length=1, max_length=400
+    )
+    summary: str = Field(max_length=12000)
+
+
+ArColorFamily = Literal["red", "coral", "pink", "berry", "nude", "brown"]
+ArLightness = Literal["light", "medium", "deep"]
+ArChroma = Literal["muted", "medium", "vivid"]
+ArLipType = Literal["lipstick", "tint", "gloss"]
+
+
+class ArControlSelection(ArModel):
+    choice: str = Field(min_length=1, max_length=120)
+    family: ArColorFamily | None = None
+    lightness: ArLightness | None = None
+    chroma: ArChroma | None = None
+    lip_type: ArLipType | None = None
+    lookup_detail: Literal["count", "list"] | None = None
+    name: str | None = Field(default=None, max_length=128)
+    product_id: str | None = Field(default=None, max_length=128)
+    shade_id: str | None = Field(default=None, max_length=128)
+    steps: int | None = Field(default=None, strict=True, ge=1, le=100)
+    ordinal: int | None = Field(default=None, strict=True, ge=1, le=2**53 - 1)
+    value: float | None = Field(default=None, strict=True, ge=0, le=1.7, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def validate_color_preferences(self) -> Self:
+        if self.choice.startswith("reapply_try_on/") != (self.ordinal is not None):
+            raise ValueError("An ordinal is required only for reapply_try_on")
+        preferences = any((self.family, self.lightness, self.chroma))
+        by_color = self.choice.endswith("/by_color")
+        if (by_color and not preferences) or (
+            preferences and not by_color and self.choice != "apply_shade/product_pick"
+        ):
+            raise ValueError("by_color requires color preferences and product_pick accepts them")
+        if self.lip_type and self.choice not in {
+            "apply_shade/lip/pick",
+            "apply_shade/lip/by_color",
+            "find_shades/lip/by_color",
+        }:
+            raise ValueError("lipType requires a lip catalog selection")
+        return self
+
+
+class ArControlProposal(ArControlSelection):
+    session_id: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
+    fine_adjustment: bool = Field(default=False, exclude_if=lambda v: not v)
+    on_applied_reply: str | None = Field(default=None, max_length=180)
+    action: Literal["ar_control"]
+    command_id: UUID
+    expected_state_version: ArVersion
+
+
+class ArCatalogProduct(ArModel):
+    product_id: ArIdentifier
+    zone: ArZone
+    brand: str = Field(max_length=500)
+    product: str = Field(max_length=1000)
+
+
+class ArCatalogProductMatch(ArCatalogProduct):
+    reference: str = Field(min_length=1, max_length=1000)
+
+
+class ArCatalogNameMatch(ArCatalogProduct):
+    shade_id: ArIdentifier
+    shade: str = Field(max_length=500)
+
+
 class ArContext(ArModel):
     """Caller-supplied snapshot, not proof of catalog validity or current app state."""
 
+    control: ArControlScreen | None = None
+    catalog_name_matches: list[ArCatalogNameMatch] = Field(default_factory=list, max_length=1000)
+    catalog_product_matches: list[ArCatalogProductMatch] = Field(
+        default_factory=list, max_length=1000
+    )
+    session_id: UUID | None = None
+    previous_adjustment_id: UUID | None = None
     screen_id: Literal["A-01"]
     state_version: ArVersion
-    active_zone: Literal["lip", "blush", "eyeshadow", "eyeliner", "brow", "foundation"] | None
+    active_zone: ArZone | None
     supported_actions: list[Annotated[str, StringConstraints(min_length=1, max_length=64)]] = Field(
         max_length=16
     )
-    lip: ArLipSelection | None
+    lip: ArSelection | None
+    selections: dict[ArZone, ArSelection] | None = None
+    undo: ArUndo | None = None
+    highlighter: ArSelection | None = None
+    contour: ArSelection | None = None
+    blush: ArSelection | None = None
+    eyeshadow: ArSelection | None = None
+    eyeliner: ArSelection | None = None
+    mascara: ArSelection | None = None
+
+    def selection(self, zone: ArZone) -> ArSelection | None:
+        if self.selections is not None:
+            return self.selections.get(zone)
+        return self.lip if zone == "lip" else None
 
 
 class IngredientFilter(ArModel):
@@ -57,6 +205,15 @@ class IngredientFilter(ArModel):
 
 
 class BeautyFilters(ArModel):
+    product_type: BaseProductType | None = Field(default=None, exclude_if=lambda v: v is None)
+    unsupported_conditions: list[str] = Field(
+        default_factory=list, max_length=8, exclude_if=lambda v: not v
+    )
+    option_search: bool = Field(default=False, exclude_if=lambda v: not v)
+    price_basis: Literal["current_offer", "catalog_reference", "collected_snapshot"] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    texture: Literal["matte"] | None = Field(default=None, exclude_if=lambda v: v is None)
     category: Literal["lip", "cheek", "eye", "base", "skincare", "suncare"] | None = None
     max_price_krw: Annotated[int, Field(strict=True, ge=0, le=100_000_000)] | None = Field(
         default=None, alias="maxPriceKRW"
@@ -78,12 +235,17 @@ class ChatSessionRef(ArModel):
 class BeautyContext(ArModel):
     """Client-carried search context; IDs and facts are always rechecked with Catalog."""
 
+    compound: CompoundContext | None = Field(default=None, exclude_if=lambda v: v is None)
+    option_scope: list[IngredientSelection] | None = Field(
+        default=None, max_length=42, exclude_if=lambda v: v is None
+    )
     version: Literal[1] = 1
     issued_at: Annotated[int, Field(strict=True, ge=0)]
     filters: BeautyFilters
     candidate_ids: list[ArIdentifier] = Field(default_factory=list, max_length=6)
     scope_ids: list[ArIdentifier] = Field(default_factory=list, max_length=6)
     selected_product_id: ArIdentifier | None = None
+    selected_option_id: str | None = Field(default=None, max_length=128)
     shade_selections: dict[ArIdentifier, ArIdentifier] = Field(
         default_factory=dict, max_length=6, exclude_if=lambda v: not v
     )
@@ -97,15 +259,98 @@ class ProductEvidence(ArModel):
     fragrance_status: Literal["unknown"] = "unknown"
 
 
+class RecentChatMessage(ArModel):
+    id: ArIdentifier
+    role: Literal["user", "assistant"]
+    text: str = Field(min_length=1, max_length=2000)
+
+    @model_validator(mode="after")
+    def limit_user_text(self) -> Self:
+        if self.role == "user" and len(self.text) > 1000:
+            raise ValueError("User history exceeds 1000 characters")
+        return self
+
+
+class PendingClarification(ArModel):
+    id: UUID
+    missing_slot: Literal["product", "shade"]
+    product_id: ArIdentifier | None = None
+    result_set_id: UUID
+    created_request_id: UUID
+    created_state_version: int = Field(ge=1)
+    expires_at: int = Field(ge=0)
+    ingredient_conditions: list[IngredientFilter] = Field(default_factory=list, max_length=6)
+
+
 class ChatRequest(ApiModel):
+    _comparison_question: ParentQuestion | None = PrivateAttr(default=None)
+    _comparison_followup: bool = PrivateAttr(default=False)
+    _product_requirement: ProductRequirement | None = PrivateAttr(default=None)
+    _product_operation: str | None = PrivateAttr(default=None)
+    _product_contract_required: bool = PrivateAttr(default=False)
+    _parent_intent: ConsultationIntent | None = PrivateAttr(default=None)
+    _parent_intent_audit: dict | None = PrivateAttr(default=None)
+    _parent_deadline: float | None = PrivateAttr(default=None)
+    _parent_replan: dict | None = PrivateAttr(default=None)
+    _requested_explanation: str = PrivateAttr(default="")
+    _requested_explanation: str = PrivateAttr(default="")
+    _parent_sources: dict = PrivateAttr(default_factory=dict)
+    _consultation_parent: ConsultationParent | None = PrivateAttr(default=None)
+    _product_style_context: ProductStyleContext | None = PrivateAttr(default=None)
+    structured_memory: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
+    _server_history: bool = PrivateAttr(default=False)
+    _historical_product_ids: tuple[str, ...] = PrivateAttr(default=())
+    _compound_context: CompoundContext | None = PrivateAttr(default=None)
+    _owned_look_context: OwnedLookContext | None = PrivateAttr(default=None)
+    _owned_look_goal_followup: bool = PrivateAttr(default=False)
+    _owned_look_llm: object | None = PrivateAttr(default=None)
+    _owned_look_reference: bool = PrivateAttr(default=False)
+    _owned_look_answer: tuple[str, str, str, str] | None = PrivateAttr(default=None)
+    _question_answers: list[tuple[ParentQuestion, str]] = PrivateAttr(default_factory=list)
+    _g7_execution: object | None = PrivateAttr(default=None)
+    _consented_memories: list[str] = PrivateAttr(default_factory=list)
+    _consultation_memories: tuple[ConsultationMemory, ...] | None = PrivateAttr(default=None)
+    _memory_epoch: int | None = PrivateAttr(default=None)
+    _memory_generation: str | None = PrivateAttr(default=None)
+    style_search: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
+    excluded_style: StyleCandidateRef | None = None
+    previous_style_candidates: list[StyleCandidateRef] = Field(
+        default_factory=list, max_length=6, exclude_if=lambda v: not v
+    )
+    previous_style_selection: StyleCandidateRef | None = None
+    style_conditions: list[StyleCondition] | None = Field(default=None, max_length=7)
+    style_compare: bool = False
+    recent_messages: list[RecentChatMessage] = Field(
+        default_factory=list, max_length=8, exclude_if=lambda v: not v
+    )
+    clarification_id: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @model_validator(mode="after")
+    def validate_recent_messages(self) -> Self:
+        ids = [m.id for m in self.recent_messages]
+        if len(ids) != len(set(ids)) or sum(len(m.text) for m in self.recent_messages) > 8000:
+            raise ValueError("Invalid recent conversation")
+        looks = [(item.kind, item.look_id) for item in self.previous_style_candidates]
+        if len(looks) != len(set(looks)):
+            raise ValueError("Duplicate previous looks")
+        slots = [item.slot for item in self.style_conditions or []]
+        if len(slots) != len(set(slots)):
+            raise ValueError("Duplicate style conditions")
+        return self
+
+    general_makeup: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     message: str = Field(min_length=1, max_length=1000)
     locale: Locale = "en"
     skin: SkinHint | None = None
-    request_type: Literal["chat", "ar_command", "beauty_consultation", "style_consultation"] = (
-        "chat"
-    )
+    request_type: Literal[
+        "chat", "ar_command", "beauty_consultation", "style_consultation", "knowledge_consultation"
+    ] = "chat"
     chat_context: BeautyContext | None = None
     request_id: UUID | None = None
+    conversation_id: UUID | None = None
+    expected_conversation_version: Annotated[int, Field(strict=True, ge=0, le=2**53 - 1)] | None = (
+        None
+    )
     ar_context: ArContext | None = None
     screen_context: ScreenContext | None = None
     style_context: StyleContext | None = None
@@ -114,21 +359,52 @@ class ChatRequest(ApiModel):
     @classmethod
     def ignore_ar_fields_for_chat(cls, data):
         # Older chat clients could send unrecognized fields; keep them inert.
+        if not isinstance(data, dict):
+            return data
+        request_type = data.get("requestType", data.get("request_type", "chat"))
+        g2_enabled = data.get("locale", "en") == "ko" and get_settings().g1_supervisor_enabled
+        style_search = data.get("styleSearch", data.get("style_search")) is True
         if (
-            isinstance(data, dict)
-            and data.get("requestType", data.get("request_type", "chat")) != "beauty_consultation"
-        ):
+            not g2_enabled or request_type not in {"chat", "beauty_consultation"}
+        ) and not style_search:
+            ignored = {"clarificationId", "clarification_id"}
+            if not (
+                g2_enabled
+                and get_settings().g5_enabled
+                and request_type == "knowledge_consultation"
+            ):
+                ignored.update({"recentMessages", "recent_messages"})
+            data = {k: v for k, v in data.items() if k not in ignored}
+        if data.get("generalMakeup", data.get("general_makeup")) is True and not g2_enabled:
+            # The app used to omit context for these requests; preserve that OFF contract.
             data = {k: v for k, v in data.items() if k not in {"chatContext", "chat_context"}}
-        if (
-            isinstance(data, dict)
-            and data.get("requestType", data.get("request_type", "chat")) == "chat"
-        ):
+        session_chat = request_type in {"chat", "knowledge_consultation"} and g2_enabled
+        if request_type != "beauty_consultation" and not session_chat:
+            data = {k: v for k, v in data.items() if k not in {"chatContext", "chat_context"}}
+        if isinstance(data, dict) and request_type in {"chat", "knowledge_consultation"}:
             ar_fields = {"requestId", "request_id", "arContext", "ar_context"}
+            if session_chat or data.get("conversationId", data.get("conversation_id")) is not None:
+                ar_fields = {"arContext", "ar_context"}
             data = {k: v for k, v in data.items() if k not in ar_fields}
         return data
 
     @model_validator(mode="after")
     def validate_ar_request(self) -> Self:
+        if self.conversation_id is not None:
+            if self.request_type == "ar_command":
+                raise ValueError("AR commands do not support persistent conversations")
+            if self.request_id is None or self.expected_conversation_version is None:
+                raise ValueError("Persistent chat requires a request ID and expected version")
+        if self.style_search and self.request_type not in {"chat", "style_consultation"}:
+            raise ValueError("Style search is only available in chat")
+        if self.excluded_style and (not self.style_search or self.previous_style_candidates):
+            raise ValueError("Look exclusion requires a new style search")
+        if (
+            self.previous_style_candidates or self.previous_style_selection
+        ) and not self.style_search:
+            raise ValueError("Previous look references require style search")
+        if self.style_compare and (not self.style_search or not self.previous_style_candidates):
+            raise ValueError("Style comparison requires previous candidates")
         if self.request_type == "ar_command" and (
             self.request_id is None or self.ar_context is None or not self.message.strip()
         ):
@@ -136,10 +412,33 @@ class ChatRequest(ApiModel):
         return self
 
 
-class ArAction(ArModel):
+class ArIntensityAction(ArModel):
     action: Literal["set_intensity"]
     zone: Literal["lip"]
     value: ArIntensity
+
+
+class ArGeometryAction(ArModel):
+    action: Literal["set_geometry"]
+    zone: Literal[
+        "highlighter",
+        "contour",
+        "eyeliner",
+        "blush",
+        "eyeshadow",
+        "lip",
+        "mascara",
+    ]
+    style: Annotated[str, StringConstraints(min_length=1, max_length=64)]
+
+    @model_validator(mode="after")
+    def style_belongs_to_zone(self) -> Self:
+        if self.style not in STYLE_IDS.get(self.zone, ()):
+            raise ValueError("style is not allowed for zone")
+        return self
+
+
+ArAction = Annotated[ArIntensityAction | ArGeometryAction, Field(discriminator="action")]
 
 
 class ArActionDecision(ArModel):
@@ -167,11 +466,27 @@ ArDecision = Annotated[
 ]
 
 
-class ArActionProposal(ArAction):
+class ArIntensityProposal(ArModel):
+    action: Literal["set_intensity", "undo"]
+    zone: ArZone
+    value: ArIntensity
     command_id: UUID
     expected_state_version: ArVersion
     product_id: ArIdentifier
     shade_id: ArIdentifier
+
+
+class ArGeometryProposal(ArGeometryAction):
+    command_id: UUID
+    expected_state_version: ArVersion
+    product_id: ArIdentifier
+    shade_id: ArIdentifier
+    geometry: dict[str, object]
+
+
+ArActionProposal = Annotated[
+    ArIntensityProposal | ArGeometryProposal | ArControlProposal, Field(discriminator="action")
+]
 
 
 class ArResult(ArModel):
@@ -181,6 +496,8 @@ class ArResult(ArModel):
     reason: (
         Literal[
             "lip_not_selected",
+            "product_not_selected",
+            "undo_unavailable",
             "target_required",
             "value_required",
             "ambiguous_value",
@@ -190,6 +507,7 @@ class ArResult(ArModel):
             "compound_request",
             "client_capability_missing",
             "invalid_intensity",
+            "zone_not_selected",
         ]
         | None
     ) = Field(default=None, exclude_if=lambda v: v is None)
@@ -203,12 +521,31 @@ class ArResult(ArModel):
         return self
 
 
+class ArIntensityChange(ArModel):
+    zone: ArZone
+    before: ArIntensity
+    after: ArIntensity
+
+
+class ArAdjustmentSnapshot(ArIntensityChange):
+    state_version: ArVersion
+
+
 class ArAckRequest(ArModel):
     request_id: UUID
     command_id: UUID
     session_id: UUID
-    status: Literal["APPLIED", "NO_CHANGE", "REJECTED", "FAILED", "UNKNOWN"]
+    status: Literal["OK", "APPLIED", "NO_CHANGE", "REJECTED", "FAILED", "UNKNOWN"]
     actual_state_version: ArVersion | None = None
+    intensity_change: ArIntensityChange | None = None
+
+
+class ArControlFeedback(ArModel):
+    request_id: UUID
+    command_id: UUID
+    locale: Locale
+    message: str = Field(max_length=2000)
+    result: str = Field(max_length=12000)
 
 
 class ArAckResponse(ApiModel):
@@ -222,7 +559,56 @@ class ProductRef(ApiModel):
     category: str
 
 
+class FragranceSearchSummary(ApiModel):
+    checked: int = Field(ge=0)
+    total: int = Field(ge=0)
+    verified_product_ids: list[ArIdentifier] = Field(default_factory=list)
+
+
+class ChatIngredientResult(CatalogIngredients):
+    shade_name: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
 class ChatResponse(ApiModel):
+    consultation: ConsultationSummary | None = Field(default=None, exclude_if=lambda v: v is None)
+    _comparison_choices: list[ComparisonChoice] = PrivateAttr(default_factory=list)
+    _comparison_price_basis: (
+        Literal["current_offer", "catalog_reference", "collected_snapshot"] | None
+    ) = PrivateAttr(default=None)
+    _comparison_base_id: str | None = PrivateAttr(default=None)
+    _product_assessment: ProductAssessment | None = PrivateAttr(default=None)
+    _consultation_answer: ConsultationAnswer | None = PrivateAttr(default=None)
+    _product_style_context: ProductStyleContext | None = PrivateAttr(default=None)
+    _consultation_parent: ConsultationParent | None = PrivateAttr(default=None)
+    _parent_trace: list[dict] = PrivateAttr(default_factory=list)
+    _proposed_next_tasks: list[TaskContinuation] = PrivateAttr(default_factory=list)
+    _proposed_next_tasks: list[TaskContinuation] = PrivateAttr(default_factory=list)
+    _task_results: list[ConsultationTaskResult] = PrivateAttr(default_factory=list)
+    _preserve_parent_context: bool = PrivateAttr(default=False)
+    owned_look_options: OwnedLookOptionDisplay | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    _owned_look_context: OwnedLookContext | None = PrivateAttr(default=None)
+    _owned_look_outcome: OwnedLookOutcome | None = PrivateAttr(default=None)
+    _owned_look_interpretation: dict | None = PrivateAttr(default=None)
+
+    compound: CompoundDisplay | None = Field(default=None, exclude_if=lambda v: v is None)
+    conversation: ConversationMetadata | None = Field(default=None, exclude_if=lambda v: v is None)
+    memory_proposal: MemoryProposal | None = Field(default=None, exclude_if=lambda v: v is None)
+    applied_memories: list[
+        AppliedMemory | AppliedSkinTypeMemory | AppliedColorMemory | AppliedOwnedProductMemory
+    ] = Field(default_factory=list, exclude_if=lambda v: not v)
+    style_candidates: list[StyleCandidate] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    style_conditions: list[StyleCondition] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    knowledge: KnowledgeReply | None = Field(default=None, exclude_if=lambda v: v is None)
+    option_search: OptionSearchResponse | None = Field(default=None, exclude_if=lambda v: v is None)
+    pending_clarification: PendingClarification | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     style_status: Literal["ready", "clarification", "not_found", "error", "unsupported"] | None = (
         Field(default=None, exclude_if=lambda v: v is None)
     )
@@ -239,7 +625,13 @@ class ChatResponse(ApiModel):
         Field(default=None, exclude_if=lambda v: v is None)
     )
     evidence: list[ProductEvidence] | None = Field(default=None, exclude_if=lambda v: v is None)
-    ingredient_results: list[CatalogIngredients] | None = Field(
+    ingredient_results: list[ChatIngredientResult] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    ingredient_comparison: IngredientComparison | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    fragrance_search_summary: FragranceSearchSummary | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
     session_status: Literal["stored", "unchanged", "unavailable"] | None = Field(
@@ -263,6 +655,14 @@ class ChatResponse(ApiModel):
 class ChatSessionState(ArModel):
     """Redis-only snapshot and one TTL-bound retry response, never a transcript archive."""
 
+    conversation_id: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
+    pending_clarification: PendingClarification | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    memory_epoch: int | None = Field(default=None, exclude_if=lambda v: v is None, ge=0)
+    memory_generation: str | None = Field(
+        default=None, exclude_if=lambda v: v is None, max_length=64
+    )
     session_id: UUID
     owner: str
     owner_kind: Literal["user", "guest"]
@@ -270,7 +670,7 @@ class ChatSessionState(ArModel):
     result_set_id: UUID
     state_version: Annotated[int, Field(strict=True, ge=1, le=2**53 - 1)]
     context: BeautyContext
-    evidence_refs: list[dict[str, str]] = Field(default_factory=list, max_length=6)
+    evidence_refs: list[dict[str, str | None]] = Field(default_factory=list, max_length=6)
     created_at: int
     result_created_at: int
     expires_at: int

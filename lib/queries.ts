@@ -1,11 +1,13 @@
-import type { SkincareRequest, SkincareResponse } from '@/types/skincare';
-import { keepPreviousData, useQuery } from '@tanstack/react-query';
+import type { HybridResponse, SkincareProfileRequest } from '@/types/skincare';
+import { keepPreviousData, useQueries, useQuery, type UseQueryResult } from '@tanstack/react-query';
 import type {
   CelebLook,
   CelebrityVideo,
   IdolLook,
   MeResponse,
   Product,
+  ProductOption,
+  ProductDiscoveryOrder,
   ProductOffers,
   ProductQuery,
   ProductVideo,
@@ -22,6 +24,8 @@ import {
   devCatalogProducts,
   withDevTryOnFallback,
 } from '@/lib/devCatalog';
+import { DEMO_CELEBRITY_VIDEOS, DEMO_STYLE_LOOKS } from '@/lib/demoLookBundle';
+import { hasAccountDeletionFence } from './account';
 import { ApiError, apiGet, apiPost } from './api';
 
 /** Run only after the user confirms the concerns; keep responses out of the shared product cache. */
@@ -40,13 +44,13 @@ export const meQueryKey = (userId?: string) => ['me', userId] as const;
 export function useMe(userId: string | undefined) {
   return useQuery({
     queryKey: meQueryKey(userId),
-    queryFn: () => apiGet<MeResponse>('/api/me'),
+    queryFn: () => apiGet<MeResponse>('/api/me', { expectedUserId: userId }),
     enabled: !!userId,
-    retry: 1,
+    retry: (failureCount, error) => !hasAccountDeletionFence(error) && failureCount < 1,
   });
 }
 
-export function useProducts(params: ProductQuery = {}) {
+export function useProducts(params: ProductQuery = {}, enabled = true) {
   const search = new URLSearchParams();
   if (params.q) search.set('q', params.q);
   if (params.category) search.set('category', params.category);
@@ -54,6 +58,7 @@ export function useProducts(params: ProductQuery = {}) {
   if (concerns) search.set('concerns', concerns);
   const qs = search.toString();
   return useQuery({
+    enabled,
     queryKey: ['products', params.q ?? '', params.category ?? 'all', concerns],
     queryFn: async () => {
       try {
@@ -68,6 +73,14 @@ export function useProducts(params: ProductQuery = {}) {
     },
     select: (d) => d.products,
     placeholderData: keepPreviousData,
+  });
+}
+
+export function useProductDiscoveryOrder(preview = false, enabled = true) {
+  return useQuery({
+    enabled,
+    queryKey: ['product-discovery-order', preview],
+    queryFn: () => apiGet<ProductDiscoveryOrder>(`/api/discovery/product-order${preview ? '?preview=true' : ''}`),
   });
 }
 
@@ -167,14 +180,19 @@ export function useSimilarShades(productId: string | undefined, shadeId: string 
   });
 }
 
+/** Look lists answer within 10 s even when the server sleeps or hangs (the six demo looks must always open). */
+const LOOK_LIST_TIMEOUT_MS = 8000;
+
 export function useStyleLooks() {
   return useQuery({
     queryKey: ['style-looks'],
     queryFn: async () => {
       try {
-        return await apiGet<{ looks: StyleLook[] }>('/api/style-looks');
+        return await apiGet<{ looks: StyleLook[] }>('/api/style-looks', { timeoutMs: LOOK_LIST_TIMEOUT_MS });
       } catch (error) {
-        if (!__DEV__ || !(error instanceof ApiError) || (error.status !== 404 && error.status !== 0)) throw error;
+        if (!(error instanceof ApiError) || (error.status !== 404 && error.status !== 0)) throw error;
+        // No answer: development shows the local copy of every look, every build keeps the six demo looks.
+        if (!__DEV__) return { looks: DEMO_STYLE_LOOKS };
         const looks = require('./devCatalog/styleLooks.json') as StyleLook[];
         return { looks };
       }
@@ -188,9 +206,11 @@ export function useCelebrityVideos() {
     queryKey: ['celebrity-videos'],
     queryFn: async () => {
       try {
-        return await apiGet<{ videos: CelebrityVideo[] }>('/api/celebrity-videos');
+        return await apiGet<{ videos: CelebrityVideo[] }>('/api/celebrity-videos', { timeoutMs: LOOK_LIST_TIMEOUT_MS });
       } catch (error) {
-        if (!__DEV__ || !(error instanceof ApiError) || (error.status !== 404 && error.status !== 0)) throw error;
+        if (!(error instanceof ApiError) || (error.status !== 404 && error.status !== 0)) throw error;
+        // No answer: development shows the local copy of every video, every build keeps the six demo looks.
+        if (!__DEV__) return { videos: DEMO_CELEBRITY_VIDEOS };
         return { videos: require('./devCatalog/celebrityVideos.json') as CelebrityVideo[] };
       }
     },
@@ -261,8 +281,36 @@ export function useTutorials(query: string | undefined, max = 6) {
   });
 }
 
-export function useSkincareRecommendations(request: SkincareRequest | undefined) {
-  return useQuery({ queryKey: ['skincare-recommendations', request],
-    queryFn: () => apiPost<SkincareResponse>('/api/recommendations/skincare', request!),
-    enabled: request !== undefined, gcTime: 0, staleTime: 0 });
+export function useSkincareRecommendations(
+  request: SkincareProfileRequest | undefined, owner: string | undefined,
+  sessionId: string | undefined, authReady: boolean,
+) {
+  const path = '/api/recommendations/skincare/v4';
+  return useQuery({
+    queryKey: ['skincare-recommendations', 'v4', owner, sessionId, request],
+    queryFn: () => owner && sessionId
+      ? apiPost<HybridResponse>(`${path}/recorded`, { sessionId, input: request! }, { expectedUserId: owner })
+      : apiPost<HybridResponse>(path, request!),
+    enabled: authReady && request !== undefined, gcTime: 0, staleTime: 0,
+  });
+}
+
+function productOptionQuery(productId?: string, optionId?: string) {
+  return {
+    queryKey: ['product-option', productId, optionId],
+    queryFn: () => apiGet<ProductOption>(`/api/products/${encodeURIComponent(productId!)}/options/${encodeURIComponent(optionId!)}`),
+    enabled: !!productId && !!optionId,
+    retry: false,
+    staleTime: 0,
+  };
+}
+export function useProductOption(productId?: string, optionId?: string) {
+  return useQuery(productOptionQuery(productId, optionId));
+}
+export function useProductOptions(items: { productId: string; optionId: string }[]) {
+  return useQueries({ queries: items.map(item => productOptionQuery(item.productId, item.optionId)), combine: combineProductOptions });
+}
+
+function combineProductOptions(results: UseQueryResult<ProductOption>[]) {
+  return { data: results.flatMap(q => q.data && !q.isError ? [q.data] : []), isPending: results.some(q => q.isPending) };
 }

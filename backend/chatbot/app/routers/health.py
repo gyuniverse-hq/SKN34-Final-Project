@@ -1,8 +1,7 @@
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 
-from app.core.graph import ping_graph
-from app.core.ratelimit import ping_redis
+from app.services.chatbot_health_service import chatbot_readiness
 
 router = APIRouter(tags=["health"], include_in_schema=False)
 
@@ -15,8 +14,6 @@ async def healthz() -> dict[str, bool]:
 
 @router.get("/readyz")
 async def readyz() -> JSONResponse:
-    """Readiness: take the pod out of the Service until Neo4j (and Redis, if set) respond."""
-    graph = await ping_graph()
-    redis = await ping_redis()
-    ok = graph and redis is not False
-    return JSONResponse({"ok": ok, "graph": graph, "redis": redis}, status_code=200 if ok else 503)
+    """Check the configured Redis and Catalog API; report LLM configuration without a model call."""
+    status = await chatbot_readiness()
+    return JSONResponse(status, status_code=200 if status["ok"] else 503)
