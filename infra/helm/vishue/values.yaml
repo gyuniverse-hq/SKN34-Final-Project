@@ -3,6 +3,19 @@ mlflow:
   enabled: false
   image: ghcr.io/mlflow/mlflow:v3.17.2-full
   storageSize: 5Gi
+  # v3.17 full image OOMs under 1Gi during startup on EKS (observed Exit 137).
+  resources:
+    requests:
+      cpu: 100m
+      memory: 512Mi
+    limits:
+      memory: 2Gi
+  readiness:
+    initialDelaySeconds: 20
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 18
+
 env: production
 admin:
   enabled: false
