@@ -74,7 +74,7 @@ class SkinSubscriptionCheckoutService:
         if checkout.activated_until is not None or checkout.expires_at <= datetime.now(UTC):
             raise ApiError(404, "Checkout has closed", "not_found")
         return checkout_page(
-            client_key=self._settings.skin_subscription_test_client_key or "",
+            client_key=self._settings.toss_client_key or "",
             order_id=checkout.id,
             order_name="VISHUE 멤버십 30일",
             amount=checkout.amount_krw,
@@ -131,7 +131,6 @@ def get_skin_subscription_checkout_service(
     session: AsyncSession = Depends(get_session),
 ) -> SkinSubscriptionCheckoutService:
     settings = get_settings()
-    secret = settings.skin_subscription_test_secret_key
     return SkinSubscriptionCheckoutService(
         SkinSubscriptionCheckoutRepository(
             session,
@@ -139,9 +138,7 @@ def get_skin_subscription_checkout_service(
             or settings.g7_account_deletion_enabled,
         ),
         TossPaymentsClient(
-            secret.get_secret_value()
-            if settings.skin_subscription_mode == "test_checkout" and secret
-            else None
+            settings.toss_secret_key if settings.skin_subscription_mode == "test_checkout" else None
         ),
         settings,
     )

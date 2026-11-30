@@ -71,8 +71,6 @@ class Settings(BaseSettings):
     cors_origins: list[str] = []
     toss_client_key: str | None = None
     toss_secret_key: str | None = None
-    skin_subscription_test_client_key: str | None = None
-    skin_subscription_test_secret_key: SecretStr | None = None
     payment_web_base_url: str | None = None
     payment_return_url: str = "kbeautyar://payment-result"
     # OpenAI-compatible vision LLM for admin lip naturalness (Astra). Keys stay server-only.
@@ -99,9 +97,8 @@ class Settings(BaseSettings):
     @property
     def skin_subscription_mode(self) -> Literal["test_checkout", "dev_grant", "unavailable"]:
         if (
-            (self.skin_subscription_test_client_key or "").startswith("test_gck_")
-            and self.skin_subscription_test_secret_key
-            and self.skin_subscription_test_secret_key.get_secret_value().startswith("test_gsk_")
+            (self.toss_client_key or "").startswith("test_gck_")
+            and (self.toss_secret_key or "").startswith("test_gsk_")
             and (self.payment_web_base_url or "").startswith(("https://", "http://"))
         ):
             return "test_checkout"
