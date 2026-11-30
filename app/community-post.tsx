@@ -11,8 +11,9 @@ import { Button } from '@/components/ui/Button';
 import { InlineState } from '@/components/ui/InlineState';
 import { ProductImage } from '@/components/ui/ProductImage';
 import { theme } from '@/constants/theme';
-import { ApiError, apiGet, apiPost } from '@/lib/api';
+import { ApiError, apiDelete, apiGet, apiPost } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
+import { confirmAction } from '@/lib/confirm';
 import { useI18n } from '@/lib/i18n';
 import { communityFeedHref, communityWriteHref, LOOK_COMMUNITY, lookPhoto, type LookPost } from '@/lib/lookCommunity';
 import { useProductsByIds } from '@/lib/queries';
@@ -90,6 +91,25 @@ export default function CommunityPost() {
     }
   }
 
+  function remove() {
+    if (!user || !detail || pending.current) return;
+    confirmAction(t('community.deleteConfirm'), t('community.delete'), t('common.cancel'), () => {
+      pending.current = true;
+      setBusy(true);
+      setFeedback(undefined);
+      void apiDelete(`${LOOK_COMMUNITY}/${detail.id}`, { expectedUserId: user.id })
+        .then(() => {
+          void cache.invalidateQueries({ queryKey: ['look-community'] });
+          router.dismissTo(communityFeedHref);
+        })
+        .catch(() => setFeedback('community.error'))
+        .finally(() => {
+          pending.current = false;
+          setBusy(false);
+        });
+    });
+  }
+
   return (
     <SafeAreaView style={styles.screen} edges={['bottom']}>
       <Stack.Screen options={{
@@ -151,8 +171,14 @@ export default function CommunityPost() {
           <View style={styles.engagement}>
             <LookPostVotes count={detail.votes} />
             {owned ? (
-              <Button label={t('community.edit')} icon="create-outline" variant="secondary" multiline
-                style={styles.primaryAction} onPress={() => router.push(communityWriteHref({ id: detail.id }))} />
+              <View style={styles.ownerActions}>
+                <Button label={t('community.edit')} icon="create-outline" variant="secondary" multiline
+                  style={styles.primaryAction} disabled={actionDisabled}
+                  onPress={() => router.push(communityWriteHref({ id: detail.id }))} />
+                <Button label={t('community.delete')} icon="trash-outline" variant="ghost" multiline
+                  style={styles.deleteAction} loading={busy && !reporting} disabled={actionDisabled}
+                  onPress={remove} />
+              </View>
             ) : (
               <Button label={t(recommended ? 'community.recommended' : 'community.recommend')}
                 icon={recommended ? 'heart' : 'heart-outline'} variant={recommended ? 'secondary' : 'primary'} multiline
@@ -194,7 +220,9 @@ const styles = StyleSheet.create({
   footer: { backgroundColor: theme.colors.card, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.border },
   footerContent: { width: '100%', maxWidth: 600, alignSelf: 'center', paddingHorizontal: 20, paddingVertical: 10, gap: 8 },
   engagement: { flexDirection: 'row', alignItems: 'center', gap: 16 },
+  ownerActions: { flex: 1, minWidth: 0, flexDirection: 'row', gap: 8 },
   primaryAction: { flex: 1, minWidth: 0, borderRadius: theme.radius.pill },
+  deleteAction: { flexShrink: 0, borderRadius: theme.radius.pill },
   recommended: { opacity: 1, backgroundColor: theme.colors.roseSoft },
   feedback: { color: theme.colors.inkMuted, fontSize: theme.font.small },
   error: { color: theme.colors.danger, fontSize: theme.font.small },

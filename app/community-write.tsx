@@ -149,8 +149,12 @@ function Editor({ owner, post, initialTitle, initialProducts }: {
         setPhotoIssue(code === 'look_photo_too_large' ? 'community.photoSize' : 'community.photoError');
         setApproved(false);
         setPreview(false);
+      } else if (code === 'look_member_required' || code === 'unauthorized' || code === 'ar_owner_unavailable') {
+        setError(t('community.memberRequired'));
+      } else if (code === 'network') {
+        setError(t('common.networkError'));
       } else {
-        setError(t(code === 'look_member_required' ? 'community.memberRequired' : 'community.error'));
+        setError(t('community.error'));
       }
     } finally {
       saving.current = false;
