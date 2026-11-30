@@ -54,14 +54,15 @@ describe('validated look profiles', () => {
 describe('the Sullyoon video look finish', () => {
   it('paints the look colours, shapes and look-mode effects on a render copy only', () => {
     const rendered = videoLookMakeup(makeup, options);
-    expect(rendered.lip).toMatchObject({ hex: '#B0686B', texture: 'glossy', geometry: { centerHighlight: 0.2, overlip: 0.025 } });
-    expect(rendered.lip?.applicationProfile).toMatchObject({ material: { roughness: 0.03, specular: 1.9 } });
-    expect(rendered.lip?.applicationProfile).toMatchObject({ coverageMultiplier: 0.3, lipColor: 0.2, lipGradient: 0.45, lipGloss: 2 });
+    expect(rendered.lip).toMatchObject({ hex: '#B85D68', texture: 'glossy', geometry: { centerHighlight: 0.14, overlip: 0.025 } });
+    expect(rendered.lip?.applicationProfile).toMatchObject({ material: { roughness: 0.14, specular: 1.35 } });
+    expect(rendered.lip?.applicationProfile).toMatchObject({ coverageMultiplier: 0.42, lipColor: 0.62, lipGradient: 0.65, lipGloss: 1.45 });
     expect(rendered.blush).toMatchObject({
-      hex: '#E46F8C', geometry: { blushPlacement: 'side' }, applicationProfile: { softLight: 2, blushColor: 0.8, coverageMultiplier: 0.5 },
+      hex: '#C3597D', geometry: { blushPlacement: 'side' }, applicationProfile: { softLight: 2.2, blushColor: 1.05, coverageMultiplier: 0.85 },
     });
-    expect(rendered.foundation?.applicationProfile).toMatchObject({ skinEven: 1, skin: { tint: '#EFC9D2', tone: 0.1, clean: 0.3 } });
-    expect(rendered.foundation?.hex).toBe('#F5DCCA');
+    expect(rendered.foundation?.applicationProfile).toMatchObject({ skinEven: 1, skin: { tint: '#E8CDD4', tone: 0.2, clean: 0.3 } });
+    expect(rendered.foundation?.hex).toBe('#C5ADB4');
+    expect(makeup.foundation?.hex).toBe('#F5DCCA');
     expect(makeup.lip).toEqual({ hex: '#E77671', intensity: 0.65, texture: 'glossy' });
     expect(makeup.blush?.applicationProfile).toBeUndefined();
   });
@@ -75,7 +76,7 @@ describe('the Sullyoon video look finish', () => {
     ]) expect(videoLookMakeup(makeup, { ...options, ...disabled })).toBe(makeup);
     const changed = videoLookMakeup(makeup, { ...options, modified: ['lip'] });
     expect(changed.lip).toBe(makeup.lip);
-    expect(changed.blush?.hex).toBe('#E46F8C');
+    expect(changed.blush?.hex).toBe('#C3597D');
     expect(videoLookMakeup({ ...makeup, lip: null }, options).lip).toBeNull();
   });
 
@@ -199,16 +200,16 @@ describe('the Sullyoon video look finish', () => {
     const soft = videoLookMakeup(makeup, { ...options, strength: 0.5 });
     const bold = videoLookMakeup(makeup, { ...options, strength: 1.5 });
     expect(videoLookMakeup(makeup, { ...options, strength: 1 })).toEqual(videoLookMakeup(makeup, options));
-    expect(soft.blush?.applicationProfile?.coverageMultiplier).toBeCloseTo(0.25);
-    expect(soft.blush?.applicationProfile).toMatchObject({ softLight: 1, blushColor: 0.4 });
-    expect(bold.blush?.applicationProfile?.coverageMultiplier).toBeCloseTo(0.75);
-    expect(bold.blush?.applicationProfile).toMatchObject({ softLight: 3 });
-    expect(bold.blush?.applicationProfile?.blushColor).toBeCloseTo(1.2);
-    expect(bold.lip?.applicationProfile?.lipColor).toBeCloseTo(0.3);
-    expect(bold.foundation?.applicationProfile?.skin?.tone).toBeCloseTo(0.15);
+    expect(soft.blush?.applicationProfile?.coverageMultiplier).toBeCloseTo(0.425);
+    expect(soft.blush?.applicationProfile).toMatchObject({ softLight: 1.1, blushColor: 0.525 });
+    expect(bold.blush?.applicationProfile?.coverageMultiplier).toBeCloseTo(1.275);
+    expect(bold.blush?.applicationProfile?.softLight).toBeCloseTo(3.3);
+    expect(bold.blush?.applicationProfile?.blushColor).toBeCloseTo(1.575);
+    expect(bold.lip?.applicationProfile?.lipColor).toBeCloseTo(0.93);
+    expect(bold.foundation?.applicationProfile?.skin?.tone).toBeCloseTo(0.3);
     expect(bold.foundation?.applicationProfile?.skin?.clean).toBeCloseTo(0.45);
-    expect(bold.lip?.applicationProfile?.lipGradient).toBe(0.45);
-    expect(bold.lip?.hex).toBe('#B0686B');
+    expect(bold.lip?.applicationProfile?.lipGradient).toBe(0.65);
+    expect(bold.lip?.hex).toBe('#B85D68');
     expect(bold.blush?.geometry).toEqual(soft.blush?.geometry);
     // out-of-range and invalid values clamp to the slider range
     expect(scaleLookOverrides({ coverageMultiplier: 1, lipColor: 0.9 }, 99)).toEqual({ coverageMultiplier: 1.7, lipColor: 1 });
