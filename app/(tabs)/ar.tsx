@@ -1454,22 +1454,25 @@ function ArTryOn({ routeProductId, routeShadeId, fromVideo, lookMode, comparePar
               ))}
             </View>
           ) : null}
-          {!isFullscreenAR ? <Pressable accessibilityRole="button" accessibilityLabel={t('cart.title')} style={styles.topIcon} onPress={() => router.push('/cart')}>
-            <View style={styles.topIconVisual}><Ionicons name="bag-outline" size={20} color="#FFFFFF" /></View>
-            {cartCount > 0 ? <Text style={styles.cartBadge}>{cartCount > 99 ? '99+' : cartCount}</Text> : null}
-          </Pressable> : null}
+          {!isFullscreenAR ? (
+            <View style={styles.topEnd}>
+              {lookMode && activeLook && !fit && !practicing ? (
+                <Pressable accessibilityRole="button" accessibilityLabel={t('community.share')} style={styles.topIcon}
+                  onPress={() => router.push(communityWriteHref({
+                    title: lookDisplayTitle,
+                    products: JSON.stringify(selectionItems.flatMap(item => item ? [{ productId: item.productId, shadeId: item.shadeId }] : [])),
+                  }))}>
+                  <View style={styles.topIconVisual}><Ionicons name="share-social-outline" size={18} color="#FFFFFF" /></View>
+                </Pressable>
+              ) : null}
+              <Pressable accessibilityRole="button" accessibilityLabel={t('cart.title')} style={styles.topIcon} onPress={() => router.push('/cart')}>
+                <View style={styles.topIconVisual}><Ionicons name="bag-outline" size={20} color="#FFFFFF" /></View>
+                {cartCount > 0 ? <Text style={styles.cartBadge}>{cartCount > 99 ? '99+' : cartCount}</Text> : null}
+              </Pressable>
+            </View>
+          ) : null}
         </View>
         {!isFullscreenAR ? notices : null}
-        {lookMode && activeLook && !isFullscreenAR && !fit && !practicing ? (
-          <Pressable accessibilityRole="button" style={styles.shareLook}
-            onPress={() => router.push(communityWriteHref({
-              title: lookDisplayTitle,
-              products: JSON.stringify(selectionItems.flatMap(item => item ? [{ productId: item.productId, shadeId: item.shadeId }] : [])),
-            }))}>
-            <Ionicons name="share-social-outline" size={17} color={theme.colors.roseDark} />
-            <Text style={styles.shareLookText}>{t('community.share')}</Text>
-          </Pressable>
-        ) : null}
         {!lookMode && !isFullscreenAR && !fit && !practicing && mode === 'direct' ? (
           <View pointerEvents="box-none" style={[styles.railArea, {
             top: insets.top + 64, bottom: dockBottom + AR_DOCK_BODY_HEIGHT + AR_PRODUCT_ROW_HEIGHT + 8,
@@ -1997,6 +2000,7 @@ function ArTryOn({ routeProductId, routeShadeId, fromVideo, lookMode, comparePar
 const styles = StyleSheet.create({
   overlayScreen: { flex: 1 },
   topbar: { paddingHorizontal: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', minHeight: 52, zIndex: 8 },
+  topEnd: { flexDirection: 'row', alignItems: 'center' },
   topIcon: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
   topIconVisual: { width: 32, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(30,22,27,0.46)' },
   cartBadge: { position: 'absolute', top: 1, right: 0, minWidth: 16, paddingHorizontal: 3, borderRadius: 8, backgroundColor: theme.colors.rose, color: '#FFFFFF', fontSize: 9, textAlign: 'center' },
@@ -2082,8 +2086,6 @@ const styles = StyleSheet.create({
   overlayText: { color: theme.colors.white, fontSize: theme.font.small, fontWeight: '600' },
   noFace: { position: 'absolute', top: 120, left: 16, right: 16, alignItems: 'center', gap: 8, backgroundColor: theme.colors.overlay, padding: 12, borderRadius: theme.radius.md },
   noFaceActions: { flexDirection: 'row', gap: 8 },
-  shareLook: { alignSelf: 'center', flexDirection: 'row', alignItems: 'center', gap: 7, borderRadius: 24, paddingHorizontal: 14, minHeight: 44, marginTop: 6, backgroundColor: theme.colors.card },
-  shareLookText: { color: theme.colors.roseDark, fontWeight: '700' },
   pillBtn: { minHeight: 36, paddingHorizontal: 14, justifyContent: 'center', borderRadius: theme.radius.pill, backgroundColor: 'rgba(255,255,255,0.18)' },
   pillBtnText: { color: theme.colors.white, fontSize: theme.font.small, fontWeight: '700' },
   hintPill: { position: 'absolute', top: 112, alignSelf: 'center', backgroundColor: theme.colors.overlay, paddingHorizontal: 14, paddingVertical: 8, borderRadius: theme.radius.pill },
