@@ -57,7 +57,7 @@ from app.models.makeup_troubleshooting import (
     MakeupTroubleshootingSituationRow,
     MakeupTroubleshootingSourceRow,
 )
-from app.models.member import MemberRow
+from app.models.member import MemberRow, SkinSubscriptionCheckoutRow
 from app.models.order import OrderLineRow, OrderRow
 from app.models.oy_catalog_category_rule import OyCatalogCategoryRuleRow
 from app.models.oy_mfds_ingredient_map import OyMfdsIngredientMapRow
@@ -164,6 +164,7 @@ __all__ = [
     "MakeupTroubleshootingSituationRow",
     "MakeupTroubleshootingSourceRow",
     "MemberRow",
+    "SkinSubscriptionCheckoutRow",
     "OrderLineRow",
     "OrderRow",
     "OyCatalogCategoryRuleRow",

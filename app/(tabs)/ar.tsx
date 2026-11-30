@@ -39,6 +39,7 @@ import { NearbyExplorer } from '@/components/ar/NearbyExplorer';
 import { PracticePanel } from '@/components/ar/PracticePanel';
 import type { ArStatus } from '@/components/ar/faceTrackerHtml';
 import { SwatchFallback } from '@/components/ar/SwatchFallback';
+import { BottomSheet } from '@/components/ui/BottomSheet';
 import { Button } from '@/components/ui/Button';
 import { Chip } from '@/components/ui/Chip';
 import { ProductImage } from '@/components/ui/ProductImage';
@@ -176,7 +177,7 @@ function ArTryOn({ routeProductId, routeShadeId, fromVideo, lookMode, comparePar
 }) {
   const router = useRouter();
   const navigation = useNavigation();
-  const exitAr = useFirstArExit();
+  const { exitAr, skinInviteVisible, respondToSkinInvite } = useFirstArExit();
   const insets = useSafeAreaInsets();
   const useArMakeupStore = lookMode ? useLookMakeupStore : useMakeupStore;
   const { t, language } = useI18n();
@@ -1656,7 +1657,20 @@ function ArTryOn({ routeProductId, routeShadeId, fromVideo, lookMode, comparePar
           </View>
         )}
       </SafeAreaView>
-      {!isFullscreenAR && sheet ? (
+      {skinInviteVisible && (
+        <BottomSheet
+          title={t('skinAccess.arInviteTitle')}
+          closeLabel={t('skinAccess.later')}
+          bottomInset={insets.bottom}
+          onClose={() => respondToSkinInvite(false)}>
+          <View style={styles.skinInvite}>
+            <Text style={styles.skinInviteBody}>{t('skinAccess.arInvite')}</Text>
+            <Button label={t('skinAccess.analyze')} onPress={() => respondToSkinInvite(true)} />
+            <Button label={t('skinAccess.later')} variant="ghost" onPress={() => respondToSkinInvite(false)} />
+          </View>
+        </BottomSheet>
+      )}
+      {!skinInviteVisible && !isFullscreenAR && sheet ? (
         <ArSheet compact={sheet === 'tools'} title={t(sheet === 'tools' ? 'ar.arc.tools' : sheet === 'product' ? 'ar.openProduct' : 'ar.arc.info')} closeLabel={t('common.cancel')} bottomInset={insets.bottom} onClose={() => setSheet(null)}>
           {sheet === 'tools' ? (
             <ScrollView style={{ maxHeight: windowHeight * 0.55 }} contentContainerStyle={styles.moreModes}>
@@ -2042,6 +2056,8 @@ const styles = StyleSheet.create({
   finishOptions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   moreModes: { padding: 16, gap: 8 },
   sheetContent: { gap: 14, paddingVertical: 16, paddingHorizontal: 4 },
+  skinInvite: { gap: theme.spacing.sm, paddingHorizontal: theme.spacing.xl, paddingVertical: theme.spacing.md },
+  skinInviteBody: { color: theme.colors.inkMuted, fontSize: theme.font.body, lineHeight: 23, marginBottom: theme.spacing.md },
   screen: { flex: 1, backgroundColor: theme.colors.ink },
   mirrorExpandBtn: {
     position: 'absolute',

@@ -8,6 +8,7 @@ from app.schemas.member import (
     CompleteAnalysisRequest,
     MeResponse,
     SkinAccess,
+    SkinAccessStatus,
     TermsStatus,
 )
 from app.schemas.reward import RewardWallet
@@ -55,7 +56,7 @@ async def first_ar_visit(
 async def skin_access(
     user: AuthUser = Depends(require_user),
     service: MemberService = Depends(get_member_service),
-) -> SkinAccess:
+) -> SkinAccessStatus:
     return await service.skin_access(user)
 
 

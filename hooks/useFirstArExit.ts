@@ -1,11 +1,9 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useFocusEffect, useRouter } from 'expo-router';
-import { useCallback, useRef } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { apiPost } from '@/lib/api';
 import { getCurrentUserId } from '@/lib/auth';
 import { readSkinProfile } from '@/lib/skinProfile';
-import { offerAction } from '@/lib/confirm';
-import { useI18n } from '@/lib/i18n';
 import { skinAnalysisSupported } from '@/lib/skinAnalysis';
 import { STORAGE_KEYS } from '@/lib/storage';
 
@@ -21,27 +19,50 @@ async function firstVisit() {
 }
 
 export function useFirstArExit() {
-  const { t } = useI18n();
   const router = useRouter();
   const pending = useRef(false);
   const visit = useRef<ReturnType<typeof firstVisit> | null>(null);
+  const leaveAfterInvite = useRef<(() => void) | null>(null);
+  const [skinInviteVisible, setSkinInviteVisible] = useState(false);
+
   useFocusEffect(useCallback(() => {
     if (skinAnalysisSupported) visit.current = firstVisit().catch(() => null);
-    return () => { visit.current = null; };
+    return () => {
+      visit.current = null;
+      if (leaveAfterInvite.current) {
+        leaveAfterInvite.current = null;
+        pending.current = false;
+        setSkinInviteVisible(false);
+      }
+    };
   }, []));
-  return useCallback(async (leave: () => void) => {
+
+  const exitAr = useCallback(async (leave: () => void) => {
     if (pending.current) return;
     if (!skinAnalysisSupported) { leave(); return; }
     pending.current = true;
-    const finish = (action: () => void) => { pending.current = false; action(); };
-    try {
-      const current = visit.current;
-      const eligible = await current;
-      if (visit.current !== current) { pending.current = false; return; }
-      if (!eligible || await getCurrentUserId() !== eligible.owner) { finish(leave); return; }
-      visit.current = null;
-      offerAction(t('skinAccess.arInvite'), t('skinAccess.analyze'), t('skinAccess.later'),
-        () => finish(() => router.replace('/skin-consent')), () => finish(leave));
-    } catch { finish(leave); }
-  }, [router, t]);
+    const current = visit.current;
+    const eligible = await current;
+    const sameOwner = eligible && (await getCurrentUserId().catch(() => undefined)) === eligible.owner;
+    if (visit.current !== current || !sameOwner) {
+      pending.current = false;
+      if (visit.current === current) leave();
+      return;
+    }
+    visit.current = null;
+    leaveAfterInvite.current = leave;
+    setSkinInviteVisible(true);
+  }, []);
+
+  const respondToSkinInvite = useCallback((openAnalysis: boolean) => {
+    const leave = leaveAfterInvite.current;
+    if (!leave) return;
+    leaveAfterInvite.current = null;
+    pending.current = false;
+    setSkinInviteVisible(false);
+    if (openAnalysis) router.replace('/skin-consent');
+    else leave();
+  }, [router]);
+
+  return { exitAr, skinInviteVisible, respondToSkinInvite };
 }

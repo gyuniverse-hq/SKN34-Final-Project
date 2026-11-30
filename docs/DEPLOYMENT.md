@@ -336,6 +336,13 @@ pwsh -File infra/scripts/bootstrap-platform.ps1
 | `vishue/production/api` | `DATABASE_URL`, `REDIS_URL`은 Terraform이 채워 둠. `NAVER_*`, `YOUTUBE_API_KEY`만 입력 |
 | `vishue/production/chatbot` | `LLM_API_KEY`, 선택 `LANGFUSE_PUBLIC_KEY` 및 `LANGFUSE_SECRET_KEY` ([챗봇 운영 관측](#챗봇-운영-관측)) |
 
+멤버십 테스트 결제를 활성화할 배포에는 API 서버 설정에 같은 세트의 Toss 결제위젯 테스트 키
+(`SKIN_SUBSCRIPTION_TEST_CLIENT_KEY`는 `test_gck_`, `SKIN_SUBSCRIPTION_TEST_SECRET_KEY`는
+`test_gsk_`)와 앱에서 접속할 수 있는 결제 페이지 기준 주소(`PAYMENT_WEB_BASE_URL`)를 설정합니다.
+로컬 Compose는 루트 `.env`에서 읽고, AWS는 해당 값들을 `vishue/production/api` Secret에 넣습니다.
+API 배포 시 마이그레이션 `0045`가 적용되어야 합니다. Toss 테스트 결제가 승인되면 로그인한 회원에게
+30일 구독을 부여하며 실제 청구 금액은 0원입니다.
+
 **4. values와 GitHub 설정**
 
 - `values-prod.yaml`에서 "set before first deploy" 표시가 붙은 값을 채워 PR로 올립니다. 대상은 Supabase 공개 값, `LLM_MODEL`, `gateway.hostname`입니다.

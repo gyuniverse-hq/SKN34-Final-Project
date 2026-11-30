@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -18,6 +19,14 @@ class SkinAccess(ApiModel):
     expires_at: datetime | None
     subscribed: bool
     trial_used: bool
+
+
+class SkinAccessStatus(SkinAccess):
+    subscription_mode: Literal["test_checkout", "dev_grant", "unavailable"]
+
+
+class SkinSubscriptionCheckout(ApiModel):
+    checkout_url: str
 
 
 class CompleteAnalysisRequest(ApiModel):
