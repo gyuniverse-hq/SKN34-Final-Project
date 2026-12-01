@@ -60,7 +60,7 @@ export function useFirstArExit() {
     leaveAfterInvite.current = null;
     pending.current = false;
     setSkinInviteVisible(false);
-    if (openAnalysis) router.replace('/skin-consent');
+    if (openAnalysis) router.replace('/skin-analysis');
     else leave();
   }, [router]);
 

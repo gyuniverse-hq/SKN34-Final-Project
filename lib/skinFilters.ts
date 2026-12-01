@@ -5,10 +5,7 @@ import { SKIN_CONCERNS } from './routes';
 import { summarizeSkinResult } from './skinResult';
 import { resolveSkinType } from './skinType';
 
-/**
- * Filter suggestions from the on-device profile. The user edits them before anything is sent;
- * only the chosen concern codes reach the API, never grades, answers or images.
- */
+/** Derives catalog concern filters from the on-device profile. */
 export function suggestConcerns(profile: SkinProfile | null | undefined): SkinConcern[] {
   if (!profile) return [];
   const found = new Set<SkinConcern>();
@@ -54,9 +51,4 @@ export const CONCERN_TO_TAGS: Record<SkinConcern, readonly CareTag[]> = {
 
 export function careTagsOf(tags: readonly string[]): CareTag[] {
   return CARE_TAGS.filter((tag) => tags.includes(tag));
-}
-
-export function toggleConcern(concerns: readonly SkinConcern[], concern: SkinConcern): SkinConcern[] {
-  const next = concerns.includes(concern) ? concerns.filter((c) => c !== concern) : [...concerns, concern];
-  return SKIN_CONCERNS.filter((c) => next.includes(c));
 }

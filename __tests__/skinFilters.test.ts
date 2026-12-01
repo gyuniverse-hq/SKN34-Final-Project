@@ -1,4 +1,4 @@
-import { careTagsOf, suggestConcerns, toggleConcern } from '@/lib/skinFilters';
+import { careTagsOf, suggestConcerns } from '@/lib/skinFilters';
 import { buildSkinRecommendationRequest } from '@/lib/skinRecommendations';
 import type { SkinAnalysisResult, SkinProfile, SkinQuestionnaire } from '@/types/skin';
 
@@ -58,11 +58,6 @@ describe('skin concern suggestions', () => {
     const p = profile({});
     p.analysis.skinType = { label: 'dry', probabilities: [.6, .3, .1], roiCount: 3, scoreType: 'mean_uncalibrated_softmax' };
     expect(buildSkinRecommendationRequest(p).concerns).toEqual([]);
-  });
-
-  it('lets the user toggle concerns while keeping canonical order', () => {
-    expect(toggleConcern(['pores'], 'dryness')).toEqual(['dryness', 'pores']);
-    expect(toggleConcern(['dryness', 'pores'], 'dryness')).toEqual(['pores']);
   });
 
   it('keeps only known care tags in display order', () => {
