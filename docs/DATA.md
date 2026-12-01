@@ -168,6 +168,7 @@ uv run --group data python ../../scripts/data/rds_sync/sync.py apply
 - `apply`: 확인 문자열을 입력하면 RDS 스냅샷을 만든 뒤 반영·독립 감사·API 캐시 삭제·최종 비교까지 진행합니다.
 - 회원·주문 등 운영 중 생기는 데이터는 반영·비교에서 제외되어 그대로 보존됩니다. 삭제와 기본키 변경은 반영하지 않습니다.
 - 새 마이그레이션으로 테이블이 추가되면 `scripts/data/rds_sync/table_policy.json`에 분류(공통/운영/시스템)를 추가해야 도구가 진행됩니다.
+- 관리자 화면에서 바꾸는 룩 공개 여부·순서(`makeup_looks.is_catalog_published`, `catalog_position`)는 운영 값이 기준입니다. 로컬과 다르면 도구가 멈추므로 로컬 값을 운영에 맞춘 뒤 다시 실행합니다.
 - 자세한 안전장치와 단계별 명령은 [`scripts/data/rds_sync/README.md`](../scripts/data/rds_sync/README.md)를 참고하세요.
 
 ## 4. 하지 말 것

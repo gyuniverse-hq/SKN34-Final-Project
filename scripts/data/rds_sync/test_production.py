@@ -20,6 +20,8 @@ from production import (
     build_target_job,
     clear_caches,
     extract_proof,
+    package_admin_conflicts,
+    plan_admin_conflicts,
     preview_proof,
     proof_log,
     split_state,
@@ -135,6 +137,39 @@ class PartialStateTests(unittest.TestCase):
                 live[change] = ["0047"]
             with self.assertRaises(ValueError):
                 assert_partial(live, state(), ["public.products"], TINY_POLICY_MAP, OWNERS, "after")
+
+
+class AdminManagedColumnTests(unittest.TestCase):
+    def test_plan_with_admin_column_change_is_flagged(self):
+        plan = {
+            "tables": {
+                "public.makeup_looks": {
+                    "update_candidates": [
+                        {"changed_columns": ["catalog_title"]},
+                        {"changed_columns": ["is_catalog_published", "catalog_title"]},
+                    ]
+                },
+                "public.products": {
+                    "update_candidates": [{"changed_columns": ["catalog_position"]}]
+                },
+            }
+        }
+        self.assertEqual(plan_admin_conflicts(plan), ["public.makeup_looks.is_catalog_published"])
+
+    def test_inserts_and_other_columns_are_allowed(self):
+        body = {
+            "operations": {
+                "public.makeup_looks": [
+                    {"operation": "insert", "values": {"id": "x", "is_catalog_published": "false"}},
+                    {"operation": "update", "values": {"catalog_title": "new"}},
+                ]
+            }
+        }
+        self.assertEqual(package_admin_conflicts(body), [])
+        body["operations"]["public.makeup_looks"].append(
+            {"operation": "update", "values": {"catalog_position": "3"}}
+        )
+        self.assertEqual(package_admin_conflicts(body), ["public.makeup_looks.catalog_position"])
 
 
 class ProofTests(unittest.TestCase):

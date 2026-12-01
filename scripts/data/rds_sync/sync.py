@@ -36,6 +36,7 @@ from production import (
     build_target_job,
     export_local,
     extract_proof,
+    plan_admin_conflicts,
     validate_preview_proof,
 )
 from row_inventory import build_row_job, extract_inventory
@@ -270,6 +271,13 @@ def cmd_plan(a, cluster):
         print("  BLOCKER:", b)
     print(f"Total {time.perf_counter() - total:.0f}s; round {r.state['run_id']} in {r.folder}")
     if plan["status"] != "REVIEW_REQUIRED":
+        return 2
+    conflicts = plan_admin_conflicts(plan)
+    if conflicts:
+        r.state["result"] = "ADMIN_VALUE_CONFLICT"
+        r.save()
+        print("  BLOCKER: admin console values differ:", ", ".join(conflicts))
+        print("  AWS holds the admin's choice; align the local value first, then plan again.")
         return 2
     print("Review the plan above, then run: sync.py preview")
     return 0

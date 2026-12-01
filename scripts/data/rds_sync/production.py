@@ -56,6 +56,11 @@ ADVISORY_LOCK = 7284731
 # Same prefixes the API clears after its own catalog writes (catalog/admin/idol-look services).
 CACHE_PREFIXES = ("products:", "looks", "idol-looks")
 REDIS_KEY_PREFIX = "vishue:api:"
+# Columns the deployed admin console edits on AWS (#331, look catalog publish/position).
+# A sync must never overwrite them with local values; a difference is resolved by hand.
+ADMIN_MANAGED_COLUMNS = {
+    "public.makeup_looks": frozenset({"is_catalog_published", "catalog_position"}),
+}
 CONFIRM_APPLY = "apply-reviewed-package-to-production-rds"
 SNAPSHOT_ID = re.compile(r"[a-z][a-z0-9-]{0,62}\Z")
 BEGIN = "RDS_SYNC_PRODUCTION_PROOF_V1_BEGIN"
@@ -297,6 +302,7 @@ async def export_rows(conn, scope, policy, local_inv, aws_inv, environment, actu
     )
     plan = build_plan(scope, policy, local_inv, aws_inv)
     require(plan["status"] == "REVIEW_REQUIRED", f"Plan is not exportable: {plan['status']}")
+    require_no_admin_conflicts(plan_admin_conflicts(plan))
     policy_map = flatten_policy(policy)
     owners = await sequence_owners(conn)
     current = await capture_db_state(conn, actual_db, scope["local_manifest"]["database"])
@@ -330,6 +336,41 @@ async def export_rows(conn, scope, policy, local_inv, aws_inv, environment, actu
         }
     return build_change_package(
         scope, policy, local_inv, aws_inv, contracts, rows, environment=environment
+    )
+
+
+def admin_managed_conflicts(updates):
+    """{table: [changed column sets]} -> sorted 'table.column' a sync would overwrite."""
+    found = set()
+    for table, column_sets in updates.items():
+        protected = ADMIN_MANAGED_COLUMNS.get(table, frozenset())
+        for columns in column_sets:
+            found |= {f"{table}.{c}" for c in set(columns) & protected}
+    return sorted(found)
+
+
+def plan_admin_conflicts(plan):
+    tables = plan["tables"]
+    return admin_managed_conflicts(
+        {t: [e["changed_columns"] for e in m["update_candidates"]] for t, m in tables.items()}
+    )
+
+
+def package_admin_conflicts(body):
+    return admin_managed_conflicts(
+        {
+            t: [op["values"] for op in ops if op["operation"] == "update"]
+            for t, ops in body["operations"].items()
+        }
+    )
+
+
+def require_no_admin_conflicts(conflicts):
+    require(
+        not conflicts,
+        "Admin-managed values differ between local and AWS ("
+        + ", ".join(conflicts)
+        + "); AWS holds the admin's choice. Align the local value first, then plan again",
     )
 
 
@@ -402,6 +443,7 @@ def validate_standalone(package, scope, policy, environment):
         and body["after"] == expected_after(scope, seq_plan),
         "Unexpected expected state",
     )
+    require_no_admin_conflicts(package_admin_conflicts(body))
     return body
 
 
