@@ -30,6 +30,7 @@ export function scaleLookOverrides(o: ApplicationProfileOverrides, strength: num
   set('lipGloss', cap(o.lipGloss, s, 3));
   set('lipColor', cap(o.lipColor, s, 1));
   set('underEyePearl', cap(o.underEyePearl, s, 1));
+  set('noseFlush', cap(o.noseFlush, s, 1));
   set('skinEven', cap(o.skinEven, s, 1));
   set('lightAdapt', cap(o.lightAdapt, s, 1));
   set('toneMap', cap(o.toneMap, s, 1));

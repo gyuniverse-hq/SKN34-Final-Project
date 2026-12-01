@@ -281,6 +281,8 @@ export interface ApplicationProfileOverrides {
   skinWide?: number;
   /** Video look only: softly feathered pearl band just below the lower lash line (0..1). */
   underEyePearl?: number;
+  /** Video look only (blush with a placement): flush on the nose tip in the blush colour (0..1, 0 = off). */
+  noseFlush?: number;
   /** Video look only (foundation): frequency-separated tone evening, fine texture kept (0..1). */
   skinEven?: number;
   /** Video look only: colour-blend gain of the blush hue on its coverage (0..8), and of the lip hue on the inner lip (0..1). */

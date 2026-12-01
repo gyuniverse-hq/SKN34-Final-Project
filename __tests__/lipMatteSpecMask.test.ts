@@ -97,6 +97,7 @@ describe('lashes and liner that sit on the eye (11-16)', () => {
   it('fits the lash line for a mascara-only look and starts roots inside it', () => {
     expect(html).toContain('if (liner || mascara) {');
     expect(html).toContain('lashRootInset: 0.006,');
+    expect(html).toContain('lashRootInsetZone: [0.014, 0.026, 0.018],');
     expect(html).toContain('const widthShrink = clamp(lashSpacePx / (2.2 * lashRootPx), 0.85, 1);');
   });
   it('keeps volume with a back row and a dense root, and softens the roots and liner edges', () => {

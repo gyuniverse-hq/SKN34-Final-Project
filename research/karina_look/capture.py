@@ -12,8 +12,10 @@ from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "research" / "data" / "karina_look"
+# Other video looks (12-01, AR_SPEC 1-13 video look capture exception): research/data/look_capture/<videoId>/.
+CAPTURE = ROOT / "research" / "data" / "look_capture"
 CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
-VIDEO_URL = "https://www.youtube.com/watch?v=n5otfjJSSQc"
+KARINA = "n5otfjJSSQc"
 
 
 def stop_if_blocked(page) -> None:
@@ -31,6 +33,7 @@ def main() -> None:
     parser.add_argument("--end", type=float, required=True)
     parser.add_argument("--step", type=float, default=0.25)
     parser.add_argument("--folder", required=True)
+    parser.add_argument("--video", default=KARINA, help="YouTube video ID (default: the Karina Met Gala look)")
     args = parser.parse_args()
     if not re.fullmatch(r"[a-z0-9_]+", args.folder):
         parser.error("folder must contain only lowercase ASCII letters, digits, and underscores")
@@ -41,8 +44,11 @@ def main() -> None:
     count = math.floor((args.end - args.start) / args.step + 1e-8) + 1
     if count > 200:
         parser.error("capture at most 200 frames per run")
-    out = (DATA / args.folder).resolve()
-    if not out.is_relative_to(DATA.resolve()):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", args.video):
+        parser.error("video must be an 11-character YouTube video ID")
+    base = DATA if args.video == KARINA else CAPTURE / args.video
+    out = (base / args.folder).resolve()
+    if not out.is_relative_to(base.resolve()):
         parser.error("output must stay inside the ignored research data directory")
     out.mkdir(parents=True, exist_ok=True)
 
@@ -52,7 +58,7 @@ def main() -> None:
         )
         try:
             page = browser.new_page(viewport={"width": 1440, "height": 900}, device_scale_factor=2)
-            page.goto(f"{VIDEO_URL}&t={int(args.start)}s", wait_until="domcontentloaded", timeout=30000)
+            page.goto(f"https://www.youtube.com/watch?v={args.video}&t={int(args.start)}s", wait_until="domcontentloaded", timeout=30000)
             page.wait_for_timeout(5000)
             stop_if_blocked(page)
             # Do not skip advertisements; wait for playback to finish naturally.
@@ -72,7 +78,7 @@ def main() -> None:
             quality, _ = max(candidates)
             # The main menu can briefly remain visible while the quality menu
             # animates. Select by label, not its transient list index.
-            options.filter(has_text=re.compile(rf"^\s*{quality}p\b", re.IGNORECASE)).first.click()
+            options.filter(has_text=re.compile(rf"^\s*{quality}p(\d+)?\b", re.IGNORECASE)).first.click()
             page.wait_for_timeout(3000)
             page.add_style_tag(content=(
                 ".ytp-chrome-top,.ytp-chrome-bottom,.ytp-gradient-top,.ytp-gradient-bottom,"

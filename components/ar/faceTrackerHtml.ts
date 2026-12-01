@@ -173,6 +173,11 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     lipUpperGrow: [0, 0, 0.03, 0.05, 0.05, 0.05, 0.03, 0, 0],
     lipUpperGrowStart: 0.1,     // every upper point when a face is first found; each settles to lipUpperGrow (below)
     lipUpperGrowSettleS: 1.5,   // seconds to settle where the camera edge rays around that point are confident (4x elsewhere)
+    // 12-01 (user: in the look AR the lip reflection stayed put when the head moved; the product shine follows the light). The
+    // look's wet band (applicationProfile.lipGloss) moves over the lower lip the way a highlight on a round lip does: opposite to
+    // the mouth's turn from the pose it had when the face was found (that pose keeps the tuned spot). Lip-local units (band
+    // half width / lip depth) per unit of mouth-normal change, capped, smoothed per frame.
+    lookGlossFollow: { x: 0.9, y: 0.6, max: [0.45, 0.2], smooth: 0.3, baseFrames: 15 },
     lipCornerGrow: 0.025,
     // On-lip colour (onLipAlbedo below): k = how much of the product's hue, kL = how much of its lightness against the bare
     // lip, dark = film darkening. null = the hex as before.
@@ -400,7 +405,9 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
       // was a lid fold or the shadow's edge (user capture: d +0.03, skin gap between the line and the eye). The line now
       // stays on the points unless the camera shows the lash line, and may rise only a little.
       d0: 0,                    // upper line: offset used where the camera shows no edge (the lid points are on the edge)
-      lo: -0.04, hi: 0.015,     // upper offset range (was -0.01 .. 0.05)
+      // 12-01 (user: lashes float above the lid, phone capture with glasses): a lid fold or a rim glint read as the edge
+      // could lift the line by 1.5 %; it may now rise 0.5 % at most.
+      lo: -0.04, hi: 0.005,     // upper offset range (was -0.01 .. 0.05, then -0.04 .. 0.015)
       lowD0: 0.005, lowLo: -0.01, lowHi: 0.03, lowTrust: 0.6, // lower line: same idea, downward, trusted less
       span: 0.06,               // profile read this far each side of a lid point
       samples: 17, tangent: 0.03, // profile samples and the tangent spread averaged per sample
@@ -435,7 +442,9 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     lowerLashAlpha: 0.35,       // (unused since v2: see lower)
     lower: { length: 0.3, width: 0.75, alpha: 0.7, inset: 0.004, rootStage: 0.08 }, // length: the looks' lowerLen (1-3) multiplies it
     lashTotal: 28,              // upper strands per eye a density-1 look aims for (clusters fill up to it) // 11-16 v2 lower lashes, own settings: length share of the upper, root width multiple, opacity, root inset (eye widths)
-    lashRootStage: 0.22,        // share of a strand drawn as the short dark root stage before the curl
+    // 12-01 (user: lashes float above the lid): the straight root stage stood 22 % of the strand above the line before the
+    // curl, a raised band. Seen from the front a lash base is foreshortened, so it is short; the curl and length are kept.
+    lashRootStage: 0.12,        // share of a strand drawn as the short dark root stage before the curl (was 0.22)
     lashZoneCurl: [-12, 14, 36],  // extra outward tip curl in degrees: inner, middle, outer zone
     lashCore: 0.92,             // coverage of a strand's core (the look coverage applies to its faint parts only)       // lower lashes stay barely there (was 0.5)
     // Attached lashes: eye-width share per mm. 11-06: 0.0125 made a 10 mm bunch as long as the mascara-lengthened natural
@@ -445,6 +454,15 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     // 11-16 (user: lashes and liner should sit on the eye, keep the volume, soften the edges). Every value is a share of
     // the eye width unless noted; 0 switches the item off.
     lashRootInset: 0.006,       // strand roots start this far inside the fitted lash line (no skin strip between lash and eye)
+    // 12-01 (user: lashes float above the lid; phone eye ~70 px made 0.006 a 0.4 px inset). Upper strands start inside the
+    // eye opening by zone (inner, middle, outer; eye widths, eased between), the way a curled lash seen from the front
+    // crosses the top of the iris, capped so they never reach the pupil: at most lashRootInsetMax and this share of the
+    // local lid gap (a closing eye pulls them back onto the line).
+    lashRootInsetZone: [0.014, 0.026, 0.018],
+    lashRootInsetMax: 0.03,
+    lashRootInsetGap: 0.2,
+    lashCloseTurn: [0.1, 0.4],  // eye openness where closing upper lashes have turned fully down / still point fully up
+    lashCloseMinLen: 0.35,      // shortest share of a lash's length while it passes the camera
     lashBackLayer: 0.6,         // back-row strands between the main ones: 0.75x width, 0.85x length, this share of the darkness (x1.5 shader gain: paler than the main strands)
     lashRootHold: 0.3,         // share of the strand length that keeps full darkness from the root before it fades
     lashRootBand: 0.35,         // darkness of the soft shadow band under the lash roots (the lashes grow from a dense line)
@@ -2498,6 +2516,29 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     }
   }
   const upperGrow = (j) => (j >= 1 && j <= 9 && lipGrowSm[j] >= 0 ? lipGrowSm[j] : upperGrowTarget(j));
+  // Look lip wet band follow (TUNING.lookGlossFollow): rest mouth normal of this face (mean of its first frames) and the
+  // smoothed shift in lip-local units. Reset when the face is lost.
+  const lookGloss = { bx: 0, by: 0, n: 0, sx: 0, sy: 0 };
+  function lookGlossShift(ax, ay) {
+    const g = TUNING.lookGlossFollow;
+    if (!g) return [0, 0];
+    if (lookGloss.n < g.baseFrames) {
+      lookGloss.n++;
+      lookGloss.bx += (mouthN[0] - lookGloss.bx) / lookGloss.n;
+      lookGloss.by += (mouthN[1] - lookGloss.by) / lookGloss.n;
+    }
+    // A round lip shows its highlight where the surface faces the camera: R (z - n) from the centre, so the spot moves against
+    // the normal's change. mouthN is in the mirrored screen frame (x = -video x, y = -video y), so in video pixels the shift
+    // points along +(mouthN - rest).
+    const vx = mouthN[0] - lookGloss.bx, vy = mouthN[1] - lookGloss.by;
+    let dx = -ay, dy = ax;
+    if (dy < 0) { dx = -dx; dy = -dy; }
+    const tx = clamp((vx * ax + vy * ay) * g.x, -g.max[0], g.max[0]);
+    const ty = clamp((vx * dx + vy * dy) * g.y, -g.max[1], g.max[1]);
+    lookGloss.sx += g.smooth * (tx - lookGloss.sx);
+    lookGloss.sy += g.smooth * (ty - lookGloss.sy);
+    return [lookGloss.sx, lookGloss.sy];
+  }
   function growCorners(ring) {
     const g = TUNING.lipCornerGrow || 0;
     if (!(g > 0)) return ring;
@@ -3034,9 +3075,14 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         const gap = dist(lerp(up[3], up[5], 0.5), lerp(low[3], low[5], 0.5)) / eyeW;
         // 11-08: the lid gap alone cannot tell a squint from a blink; the blendshape can. The smaller of the two wins.
         const openness = Math.min(clamp((gap - 0.06) / 0.18, 0, 1), blinkOpenness(EYE_LINES.indexOf(e)));
-        const lashUp = [nUp[0] * (2 * openness - 1), nUp[1] * (2 * openness - 1)];
-        const lashUpLen = Math.hypot(lashUp[0], lashUp[1]) || 1;
-        const lu = Math.abs(2 * openness - 1) < 0.2 ? [-nUp[0], -nUp[1]] : [lashUp[0] / lashUpLen, lashUp[1] / lashUpLen];
+        // 12-01 (user: lashes should also look right on a slightly closed eye): below openness 0.6 the upper lashes used to
+        // flip straight down, so a narrow or squinting eye (lid gap under ~0.17 eye widths) showed hanging lashes. A closing
+        // lid turns them toward the camera first: they stay up and foreshorten until lashCloseTurn[1], pass the camera
+        // (shortest, lashCloseMinLen) and hang down only below lashCloseTurn[0]. An open eye (>= [1]) is unchanged.
+        const [turnLo, turnHi] = TUNING.lashCloseTurn;
+        const turnC = 2 * smooth01(turnLo, turnHi, openness) - 1;
+        const lu = turnC >= 0 ? nUp : [-nUp[0], -nUp[1]];
+        const closeLenK = Math.max(TUNING.lashCloseMinLen, Math.abs(turnC));
         // ── Lash generator v2 (11-16, after several parameter-only rounds failed). Three structural changes, not value tweaks:
         //  1) two-stage strand: a short, thick, dark ROOT stage that leaves the lid almost head-on (seen from the front a curled
         //     lash's base is foreshortened into a dense dark line on the lid), then the CURL stage that turns up and out and
@@ -3124,6 +3170,15 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
           return [along[0] + across[0] * upStretch + leanDir[0], along[1] + across[1] * upStretch + leanDir[1]];
         };
         const arcUp = arcAt(up.slice().reverse()), arcLow = arcAt(low.slice().reverse());
+        // Upper root inset at u (0 inner .. 1 outer), video px: the zone value eased inner → middle → outer, capped by
+        // lashRootInsetMax and by a share of the lid gap at that point (measured along nUp, 0 for a closed eye).
+        const rootInsetAt = (u) => {
+          const z = TUNING.lashRootInsetZone;
+          const base = u < 0.5 ? z[0] + (z[1] - z[0]) * smooth01(0, 0.5, u) : z[1] + (z[2] - z[1]) * smooth01(0.5, 1, u);
+          const a = arcUp(u), b = arcLow(u);
+          const gapW = Math.max(0, (a[0] - b[0]) * nUp[0] + (a[1] - b[1]) * nUp[1]) / eyeW;
+          return eyeW * Math.min(base, TUNING.lashRootInsetMax, TUNING.lashRootInsetGap * gapW);
+        };
         // Zones (inner 0..0.25, middle, outer 0.75..1): extra outward curl of the tip, degrees.
         const zoneCurl = (u) => (u < 0.25 ? TUNING.lashZoneCurl[0] : u < 0.75 ? TUNING.lashZoneCurl[1] : TUNING.lashZoneCurl[2]) * Math.PI / 180;
         const curlK = 0.5 + 0.5 * lookCurl;
@@ -3140,9 +3195,9 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
           const prof0 = 0.45 + 0.55 * smooth01(0, 0.7, Math.min(1, u)) + (u > 0.75 ? 0.08 : 0);
           const prof = 1 - (1 - prof0) * clamp01(lashJitterK);
           const wisp = seeded(i + 500) > 0.8 ? 1.15 : 1;
-          const L = eyeW * TUNING.lashLength * lengthen * prof * (1 + (0.78 + 0.34 * seeded(i + 100) - 1) * lashJitterK) * (lashJitterK < 0.5 ? 1 : wisp);
-          const r0 = arcUp(u);
-          const root = [r0[0] - nUp[0] * eyeW * TUNING.lashRootInset, r0[1] - nUp[1] * eyeW * TUNING.lashRootInset];
+          const L = eyeW * TUNING.lashLength * lengthen * closeLenK * prof * (1 + (0.78 + 0.34 * seeded(i + 100) - 1) * lashJitterK) * (lashJitterK < 0.5 ? 1 : wisp);
+          const r0 = arcUp(u), rIn = rootInsetAt(u);
+          const root = [r0[0] - nUp[0] * rIn, r0[1] - nUp[1] * rIn];
           const w = eyeW * TUNING.lashWidth * lashWidthK;
           const ownTip = [root[0] + tipDir[0] * L, root[1] + tipDir[1] * L];
           for (let m = 0; m < perAnchor; m++) {
@@ -3191,9 +3246,9 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
               const th = thBase + t * (0.25 - 0.55 * clamp01(cl.converge));
               const base = isLower ? [-nUp[0], -nUp[1]] : lu;
               const dir = lean([base[0] * Math.cos(th) + axis[0] * Math.sin(th), base[1] * Math.cos(th) + axis[1] * Math.sin(th)]);
-              const L = eyeW * TUNING.falseLashMm * bunchLenK * clamp(cl.mm, 3, 16) * (0.94 + 0.12 * seeded(j + 600 + Math.round(cl.u * 100)));
+              const L = eyeW * TUNING.falseLashMm * bunchLenK * (isLower ? 1 : closeLenK) * clamp(cl.mm, 3, 16) * (0.94 + 0.12 * seeded(j + 600 + Math.round(cl.u * 100)));
               const curl = bend([base[0] * clamp(cl.lift, 0, 1.5), base[1] * clamp(cl.lift, 0, 1.5)], uu, isLower ? 0.5 : 1);
-              const rt = arcEdge(uu), ins = isLower ? -0.7 * eyeW * TUNING.lashRootInset : eyeW * TUNING.lashRootInset;
+              const rt = arcEdge(uu), ins = isLower ? -0.7 * eyeW * TUNING.lashRootInset : rootInsetAt(uu);
               strand([rt[0] - nUp[0] * ins, rt[1] - nUp[1] * ins], dir, curl, L, eyeW * TUNING.lashWidth * TUNING.falseLashWidth * lashWidthK * (isLower ? 0.7 : 1), [0, 0]);
             }
           }
@@ -3250,6 +3305,13 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         r: [Math.cos(ang), Math.sin(ang), lid[1]],
       };
     });
+  }
+  // Nose-tip flush (video look noseFlush): an ellipse between the nose tip points 4 and 1, as wide as the nostril wings
+  // (48–278) apart. UV space, so it moves with the face like the cheek ellipses.
+  function noseFlushShape() {
+    const ctr = lerp(UVP(4), UVP(1), 0.5);
+    const noseW = dist(UVP(48), UVP(278));
+    return [ctr[0], ctr[1], noseW * 0.5, noseW * 0.38];
   }
   const mouthN = [0, 0, 1];
   function updateMesh(W, H) {
@@ -4509,6 +4571,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     // Blush from the face points (soft peach coral look): two rotated ellipses in the face's UV space, each
     // clipped to below the eye. Off (0) → the default baked blush mask.
     'uniform float uBlushDyn; uniform vec4 uBlushE0; uniform vec3 uBlushR0; uniform vec4 uBlushE1; uniform vec3 uBlushR1; uniform float uBlushInner;',
+    'uniform vec4 uBlushNose; uniform float uBlushNoseA;',
     'uniform float uPearl;',
     'uniform vec3 uShadowAlbedo; uniform float uShadowCov; uniform float uShadowFlake; uniform float uShadowFlakeScale; uniform float uShadowFlakeDensity; uniform float uShadowSpec;',
     'uniform float uLidSparkle; uniform float uLidGlitter; uniform float uLidGrainRad; uniform float uLidMinGrainPx; uniform float uLidOpen; uniform float uLidGlitterPower; uniform float uLidGlitterGain; uniform float uLidGlitterBase;',
@@ -4977,6 +5040,8 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     '  vec4 m = texture2D(uMask, vUv, uMaskBias);',
     '  m.r = min(m.r * uLipFill, 1.0);',
     '  float blushM = uBlushDyn > 0.5 ? max(blushEll(vUv, uBlushE0, uBlushR0), blushEll(vUv, uBlushE1, uBlushR1)) : m.g;',
+    // Video look only (applicationProfile.noseFlush): a soft flush on the nose tip in the blush colour. 0 = off, same pixels.
+    '  if (uBlushNoseA > 0.0) blushM = max(blushM, uBlushNoseA * (1.0 - smoothstep(uBlushInner, 1.0, length((vUv - uBlushNose.xy) / uBlushNose.zw))));',
     // Matte/velvet (rough ~0.9): lift the falloff so the cheek edge looks powder-spread.
     // Glossy/sheer (rough ~0.16): steepen it so the patch looks creamier and tighter.
     '  float blushPow = mix(1.7, 0.5, clamp((uFaceRough.x - 0.16) / 0.74, 0.0, 1.0));',
@@ -5893,7 +5958,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     const bg = program(BG_VERT, BG_FRAG, ['uVideo']);
     const MESH_UNIFORMS = ['uVideo', 'uMask', 'uViewport', 'uLightColor', 'uLightDir', 'uLightSH', 'uLightModel',
       'uLightStrength', 'uLightConf', 'uExposure', 'uLipMeanLum', 'uSkinMeanLum', 'uLipAlbedo', 'uLipCov', 'uLipGlossCov', 'uLipSheenK',
-      'uLipRough', 'uLipSpec', 'uLipFlake', 'uLipOn', 'uBlushAlbedo', 'uBlushCov', 'uBlushDyn', 'uBlushE0', 'uBlushR0', 'uBlushE1', 'uBlushR1', 'uBlushInner', 'uPearl', 'uShadowAlbedo', 'uShadowCov',
+      'uLipRough', 'uLipSpec', 'uLipFlake', 'uLipOn', 'uBlushAlbedo', 'uBlushCov', 'uBlushDyn', 'uBlushE0', 'uBlushR0', 'uBlushE1', 'uBlushR1', 'uBlushInner', 'uBlushNose', 'uBlushNoseA', 'uPearl', 'uShadowAlbedo', 'uShadowCov',
       'uShadowFlake', 'uShadowFlakeScale', 'uShadowFlakeDensity', 'uShadowSpec',
       'uLidSparkle', 'uLidGlitter', 'uLidGrainRad', 'uLidMinGrainPx', 'uLidOpen', 'uLidGlitterPower', 'uLidGlitterGain', 'uLidGlitterBase',
       'uLidShimmerBase', 'uLidSheen', 'uSpecMax', 'uFlakeDensity', 'uFlakeScale', 'uTexel', 'uLipRed', 'uSkinRed', 'uRefine', 'uLipDetailGain',
@@ -6514,6 +6579,12 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
           gl.uniform3f(u.uBlushR1, sh[1].r[0], sh[1].r[1], sh[1].r[2]);
           gl.uniform1f(u.uBlushInner, 1 - 0.9 * clamp01(blushGeo.blushSoftness == null ? 0.6 : blushGeo.blushSoftness));
         }
+        const noseFlush = blushDyn ? profileGain(blush, 'noseFlush', 1) : 0;
+        gl.uniform1f(u.uBlushNoseA, noseFlush);
+        if (noseFlush > 0) {
+          const nose = noseFlushShape();
+          gl.uniform4f(u.uBlushNose, nose[0], nose[1], nose[2], nose[3]);
+        }
         gl.uniform3f(u.uShadowAlbedo, eyeAlb[0], eyeAlb[1], eyeAlb[2]);
         gl.uniform1f(u.uShadowCov, eye ? clamp01(eye.intensity) * shadowOpacity(eye, eyeFinish) : 0);
         if (eye && eye.applicationProfile) gl.uniform1f(u.uShadowCov, profileCoverage(eye, clamp01(eye.intensity) * eyeFinish.opacity));
@@ -6586,7 +6657,15 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         gl.uniform1f(u.uCenterHalf, TUNING.lipCenterWidth * mLen);
         gl.uniform2f(u.uLookLip, profileGain(lip, 'lipGradient', 0.85), profileGain(lip, 'lipGloss', 3));
         gl.uniform1f(u.uLookLipColor, profileGain(lip, 'lipColor', 1));
-        gl.uniform4f(u.uLookLipLower, (sx[14] + sx[17]) * W * 0.5, (sy[14] + sy[17]) * H * 0.5, mLen * 0.28, Math.max(1, lipThick.low * 0.48));
+        {
+          const rx = mLen * 0.28, ry = Math.max(1, lipThick.low * 0.48), ax = mAx / mLen, ay = mAy / mLen;
+          let dnx = -ay, dny = ax;
+          if (dny < 0) { dnx = -dnx; dny = -dny; }
+          const gs = profileGain(lip, 'lipGloss', 3) > 0 ? lookGlossShift(ax, ay) : [0, 0];
+          gl.uniform4f(u.uLookLipLower,
+            (sx[14] + sx[17]) * W * 0.5 + ax * gs[0] * rx + dnx * gs[1] * ry,
+            (sy[14] + sy[17]) * H * 0.5 + ay * gs[0] * rx + dny * gs[1] * ry, rx, ry);
+        }
         const [dPx0, dPx1] = TUNING.lipDetailMouthPx;
         const dSize = clamp01((mLen - dPx0) / (dPx1 - dPx0));
         gl.uniform1f(u.uLipDetail, TUNING.lipDetail * TUNING.lipDetailTilt * dSize * dSize * (3 - 2 * dSize));
@@ -7041,6 +7120,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
           lipThick.upBase = 0; lipThick.lowBase = 0;
           lipEdge.samples = 0; lipEdge.conf.fill(0);
           lipGrowSm.fill(-1);
+          lookGloss.n = 0; lookGloss.bx = 0; lookGloss.by = 0; lookGloss.sx = 0; lookGloss.sy = 0;
           filterReady = false;
           resetLidFit();
           shownLight.t = 0;
