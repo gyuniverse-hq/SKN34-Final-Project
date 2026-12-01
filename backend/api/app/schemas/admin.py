@@ -176,6 +176,20 @@ class StaffResponse(Contract):
     role: Role
 
 
+class StaffListItem(Contract):
+    user_id: str
+    role: Role
+    created_at: datetime
+
+
+class StaffRoleBody(Contract):
+    role: Role
+
+
+class StaffListResponse(Contract):
+    items: list[StaffListItem]
+
+
 class OrderLineResponse(Contract):
     id: int
     product_id: str
@@ -357,6 +371,95 @@ class OpsRecommendations(Contract):
     ar_palette_experiment: str | None = None
     cart_recommendation_experiment: str | None = None
     counts: OpsRecommendationCounts
+    from_at: datetime | None = None
+    to_at: datetime | None = None
+
+
+class OpsExperiments(Contract):
+    ar_palette_mode: Literal["legacy", "collect", "model", "experiment"]
+    ar_palette_experiment: str = Field(default="", pattern=r"^([a-z0-9-]{1,16})?$")
+    cart_recommendation_experiment: str = Field(default="", pattern=r"^([a-z0-9-]{1,16})?$")
+    source: Literal["env", "override"] = "env"
+    updated_at: datetime | None = None
+
+
+class OpsExperimentsPatch(Contract):
+    ar_palette_mode: Literal["legacy", "collect", "model", "experiment"]
+    ar_palette_experiment: str = Field(default="", pattern=r"^([a-z0-9-]{1,16})?$")
+    cart_recommendation_experiment: str = Field(default="", pattern=r"^([a-z0-9-]{1,16})?$")
+
+
+class LookCatalogItem(Contract):
+    look_id: str
+    youtube_id: str
+    video_title: str | None = None
+    look_type: str | None = None
+    style_group: str | None = None
+    style_tag: str | None = None
+    catalog_title: str | None = None
+    catalog_position: int | None = None
+    catalog_link_status: str | None = None
+    is_catalog_published: bool
+
+
+class LookCatalogPage(Contract):
+    items: list[LookCatalogItem]
+    next_cursor: str | None = None
+
+
+class LookCatalogPatch(Contract):
+    is_catalog_published: bool | None = None
+    catalog_position: int | None = Field(default=None, ge=0, le=1_000_000, strict=True)
+
+    @model_validator(mode="after")
+    def require_field(self):
+        if self.is_catalog_published is None and self.catalog_position is None:
+            raise ValueError("empty patch")
+        return self
+
+
+class SkincareServingSummary(Contract):
+    configured: bool
+    data_version: str | None = None
+    updated_hint: str | None = None
+    payload_keys: list[str] = Field(default_factory=list)
+    payload_bytes: int | None = None
+
+
+class MembersSummary(Contract):
+    members_total: int
+    terms_version: str
+    terms_current: int
+    terms_outdated: int
+    attendance_stamps: int
+    reward_coupons: int
+    skin_trial_run: int
+    skin_subscription_active: int
+
+
+class AccountDeletionSummary(Contract):
+    pending: int
+    in_progress: int
+    retry_required: int
+    done: int
+    recent_errors: list[str] = Field(default_factory=list)
+
+
+class ProductBulkVisibility(Contract):
+    product_ids: list[str] = Field(min_length=1, max_length=100)
+    is_visible: bool
+
+
+class ProductBulkResult(Contract):
+    updated: int
+    skipped: int
+
+
+class ChatbotSmokeResult(Contract):
+    ok: bool
+    status: int | None = None
+    latency_ms: int | None = None
+    detail: str | None = None
 
 
 class OpsProbe(Contract):
@@ -420,3 +523,5 @@ class OpsSystem(Contract):
     llm_configured: bool
     chatbot_base_url: str | None = None
     cors_origin_count: int
+    mlflow_url: str | None = None
+    mlflow_hint: str | None = None

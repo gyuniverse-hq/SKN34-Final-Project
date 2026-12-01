@@ -30,6 +30,19 @@ class StaffRoleRow(Base):
     created_by: Mapped[str | None] = mapped_column(String(64))
 
 
+class AdminRuntimeSettingsRow(Base):
+    """Key/value JSON overrides for admin ops (e.g. experiment flags)."""
+
+    __tablename__ = "admin_runtime_settings"
+    __table_args__ = (
+        CheckConstraint("jsonb_typeof(value_json) = 'object'", name="ck_admin_runtime_json"),
+    )
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value_json: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_by: Mapped[str | None] = mapped_column(String(64))
+
+
 class AdminAuditLogRow(Base):
     __tablename__ = "admin_audit_log"
     __table_args__ = (Index("ix_admin_audit_target", "target_type", "target_id", "created_at"),)

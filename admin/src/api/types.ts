@@ -180,11 +180,74 @@ export interface OpsRecommendations {
   arPaletteMode: string;
   arPaletteExperiment: string | null;
   cartRecommendationExperiment: string | null;
+  fromAt?: string | null;
+  toAt?: string | null;
   counts: {
     recommendationImpressions: number;
     skincareEvents: number;
     cartRecommendationVisits: number;
   };
+}
+
+export interface OpsExperiments {
+  arPaletteMode: "legacy" | "collect" | "model" | "experiment";
+  arPaletteExperiment: string;
+  cartRecommendationExperiment: string;
+  source: "env" | "override";
+  updatedAt: string | null;
+}
+
+export interface StaffListItem {
+  userId: string;
+  role: Role;
+  createdAt: string;
+}
+
+export interface LookCatalogItem {
+  lookId: string;
+  youtubeId: string;
+  videoTitle: string | null;
+  lookType: string | null;
+  styleGroup: string | null;
+  styleTag: string | null;
+  catalogTitle: string | null;
+  catalogPosition: number | null;
+  catalogLinkStatus: string | null;
+  isCatalogPublished: boolean;
+}
+
+export interface SkincareServingSummary {
+  configured: boolean;
+  dataVersion: string | null;
+  updatedHint: string | null;
+  payloadKeys: string[];
+  payloadBytes: number | null;
+}
+
+export interface MembersSummary {
+  membersTotal: number;
+  termsVersion: string;
+  termsCurrent: number;
+  termsOutdated: number;
+  attendanceStamps: number;
+  rewardCoupons: number;
+  skinTrialRun: number;
+  skinSubscriptionActive: number;
+}
+
+export interface AccountDeletionSummary {
+  pending: number;
+  inProgress: number;
+  retryRequired: number;
+  done: number;
+  recentErrors: string[];
+}
+
+export interface ChatbotSmokeResult {
+  ok: boolean;
+  status: number | null;
+  latencyMs: number | null;
+  detail: string | null;
 }
 
 interface OpsProbe {
@@ -225,4 +288,6 @@ export interface OpsSystem {
   llmConfigured: boolean;
   chatbotBaseUrl: string | null;
   corsOriginCount: number;
+  mlflowUrl: string | null;
+  mlflowHint: string | null;
 }
