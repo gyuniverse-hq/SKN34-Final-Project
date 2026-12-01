@@ -1,6 +1,6 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { useRouter } from 'expo-router';
-import { useCallback, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { FlatList, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { ProductCard } from '@/components/ui/ProductCard';
@@ -10,6 +10,7 @@ import { homeLayout, homeType, tabTitle } from '@/constants/homeLayout';
 import { EmptyState, ErrorState, LoadingState } from '@/components/ui/StateViews';
 import { theme } from '@/constants/theme';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
+import { collapseDuplicateCatalogListings } from '@/lib/catalog';
 import { useI18n, type TranslationKey } from '@/lib/i18n';
 import { useProducts } from '@/lib/queries';
 import { PRODUCT_CATEGORIES, productHref } from '@/lib/routes';
@@ -24,6 +25,7 @@ export default function ShopScreen() {
   const debouncedQuery = useDebouncedValue(query.trim(), 300);
   const compareCount = useCompareStore((s) => s.items.length);
   const products = useProducts({ q: debouncedQuery || undefined, category });
+  const items = useMemo(() => collapseDuplicateCatalogListings(products.data ?? []), [products.data]);
   const filtered = !!debouncedQuery || !!category;
 
   const renderItem = useCallback(
@@ -82,8 +84,8 @@ export default function ShopScreen() {
           </Pressable>
         ) : null}
       </View>
-      {!products.isPending && !products.isError && products.data.length > 0 ? (
-        <Text style={styles.count}>{t('search.count', { count: products.data.length })}</Text>
+      {!products.isPending && !products.isError && items.length > 0 ? (
+        <Text style={styles.count}>{t('search.count', { count: items.length })}</Text>
       ) : null}
     </View>
   );
@@ -92,7 +94,7 @@ export default function ShopScreen() {
     <SafeAreaView style={styles.screen} edges={['top']}>
       <FlatList
         style={styles.catalog}
-        data={products.data ?? []}
+        data={items}
         keyExtractor={(item) => item.id}
         numColumns={2}
         renderItem={renderItem}

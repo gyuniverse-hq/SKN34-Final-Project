@@ -10,6 +10,7 @@ import { Notice } from '@/components/ui/Notice';
 import { EmptyState, ErrorState, LoadingState } from '@/components/ui/StateViews';
 import { theme } from '@/constants/theme';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
+import { collapseDuplicateCatalogListings } from '@/lib/catalog';
 import { orderCatalogProducts } from '@/lib/discovery';
 import { useI18n, type TranslationKey } from '@/lib/i18n';
 import { useProductDiscoveryOrder, useProducts } from '@/lib/queries';
@@ -39,7 +40,7 @@ export default function SearchScreen() {
   const newArrivals = paramValue(params.collection) === 'new';
   const discoveryOrder = useProductDiscoveryOrder(false, newArrivals);
   const items = useMemo(() => {
-    if (!newArrivals) return products.data;
+    if (!newArrivals) return collapseDuplicateCatalogListings(products.data ?? []);
     const productsById = new Map(products.data?.map(product => [product.id, product]));
     return orderCatalogProducts(discoveryOrder.data?.newArrivals ?? [], productsById).map(entry => entry.product);
   }, [newArrivals, products.data, discoveryOrder.data]);

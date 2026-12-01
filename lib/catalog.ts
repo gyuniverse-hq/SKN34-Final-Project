@@ -1,6 +1,17 @@
 import type { Product, Shade } from '@/types';
 import type { CatalogAvailability } from '@/types/view';
 
+/** Both Olive Young listings are Physiogel DMT Facial Cream 150 ml. */
+export function collapseDuplicateCatalogListings(products: Product[]): Product[] {
+  const primary = products.find(({ id }) => id === 'oy-a000000012881');
+  if (!primary) return products;
+
+  return products.filter((product) => !(
+    product.id === 'oy-a000000232185' && product.name === primary.name &&
+    product.volume === primary.volume && product.priceKRW === primary.priceKRW
+  ));
+}
+
 /** Resolves a saved product + shade against live catalog data. */
 export function resolveShade(
   product: Product | undefined,
