@@ -604,7 +604,10 @@ describe('face tracker page', () => {
     expect(fitCode).toContain('let num = L.priorWeight * prior, den = L.priorWeight;');
     // 11-08 2.5D: roots at a fixed share of the lid spline's arc length; a turned head leans and shortens the strands.
     expect(script).toContain('const arcAt = (pts) => {');
-    expect(script).toContain('const root = [r0[0] - nUp[0] * eyeW * TUNING.lashRootInset, r0[1] - nUp[1] * eyeW * TUNING.lashRootInset];');
+    // 12-01: roots start inside the eye opening by zone, capped by a share of the local lid gap (never on the pupil).
+    expect(script).toContain('const root = [r0[0] - nUp[0] * rIn, r0[1] - nUp[1] * rIn];');
+    expect(script).toContain('return eyeW * Math.min(base, TUNING.lashRootInsetMax, TUNING.lashRootInsetGap * gapW);');
+    expect(script).toContain('lashRootStage: 0.12,');
     // 11-08 phone capture: strands were straight parallel sticks; they now bend toward the outer corner.
     expect(script).toContain('const tipDir = unit(lean(bend(rot(lu, th + zoneCurl(u) * curlK), u, 0.6 * curlK)));');
     expect(script).toContain('lashSweep: 0.6,');
@@ -620,9 +623,9 @@ describe('face tracker page', () => {
     expect(script).toContain("n === 'eyeBlinkLeft'");
     expect(script).toContain('blinkOpenness(EYE_LINES.indexOf(e))');
     expect(script).toContain('return Number.isNaN(b) ? 1 :');
-    // 11-07: no upward bias: the line stays on the lid points unless the lash line is read, and rises at most 1.5%.
+    // 11-07: no upward bias: the line stays on the lid points unless the lash line is read; 12-01: it rises at most 0.5%.
     expect(script).toContain('d0: 0,');
-    expect(script).toContain('lo: -0.04, hi: 0.015,');
+    expect(script).toContain('lo: -0.04, hi: 0.005,');
     expect(script).toContain('if (side.ready && side.measured && side.offS < L.holdS) { side.active = false; side.conf.fill(0); return side.x; }');
     expect(script).toContain('lowD0: 0.005, lowLo: -0.01, lowHi: 0.03');
     // Face lost: the offsets are dropped, so nobody inherits the last person's lash line.
@@ -718,6 +721,11 @@ describe('face tracker page', () => {
     expect(script).toContain('const openness = Math.min(clamp((gap - 0.06) / 0.18, 0, 1), blinkOpenness(EYE_LINES.indexOf(e)));');
     expect(script).toContain('function seeded(i)');
     expect(script).not.toMatch(/Math\.random\(/);
+    // 12-01: a narrow or closing eye no longer flips its upper lashes down at openness 0.6; they foreshorten toward the camera.
+    expect(script).toContain('lashCloseTurn: [0.1, 0.4],');
+    expect(script).toContain('const turnC = 2 * smooth01(turnLo, turnHi, openness) - 1;');
+    expect(script).toContain('const closeLenK = Math.max(TUNING.lashCloseMinLen, Math.abs(turnC));');
+    expect(script).not.toContain('Math.abs(2 * openness - 1) < 0.2');
     // The far eye of a turned head fades; eye-opening triangles carry lashes only.
     expect(script).toContain('const fade = clamp((meshNrm[e.center * 3 + 2] - 0.15) / 0.35, 0, 1);');
     expect(script).toContain('if (uEyeHole > 0.5) { blushA = 0.0; shadowA = 0.0; lipZone = 0.0; hlA = 0.0; contourA = 0.0; linerA = 0.0; darkA = 0.0; innerA = 0.0; foundA = 0.0; browA = 0.0; }');
@@ -843,7 +851,7 @@ describe('face tracker page', () => {
     expect(script).toContain('lashMinPx: 1.3,');
     expect(script).toContain("c.fillStyle = 'rgb(0,' + Math.round(255 * clamp01(dark) * (1 - TUNING.lashTipFade * tm)) + ',0)';");
     expect(script).toContain('const pullK = clamp01(lashClumpK * clamp01(mascara.intensity) * 2);');
-    expect(script).toContain('const L = eyeW * TUNING.lashLength * lengthen * prof * (1 + (0.78 + 0.34 * seeded(i + 100) - 1) * lashJitterK) * (lashJitterK < 0.5 ? 1 : wisp);');
+    expect(script).toContain('const L = eyeW * TUNING.lashLength * lengthen * closeLenK * prof * (1 + (0.78 + 0.34 * seeded(i + 100) - 1) * lashJitterK) * (lashJitterK < 0.5 ? 1 : wisp);');
     expect(script).toContain('c.lineWidth = Math.max(0.6, TUNING.lashLineWidth * eyeW * k);');
     expect(script).not.toContain('0.035 * eyeW * k');
     expect(script).not.toContain('smoothstep(0.05, 0.45, lashG)');
@@ -1475,5 +1483,20 @@ describe('turning head: makeup follows (11-11 phone, fps 16)', () => {
     expect(script).not.toContain('texture2D(uFoundSkin, suv)');
     expect(script).toContain('if (hasFace) snapSegPos(); else segWarpReady = false;');
     expect(script).toContain('gl.uniform1f(u.uSegWarp, TUNING.foundSegWarp && segWarpReady && foundSkinReady ? 1 : 0);');
+  });
+});
+
+describe('closing-eye lash turn (12-01)', () => {
+  // Same mapping as drawEyes: up and full length on an open eye, down and full length when closed, short in between.
+  const smooth01 = (a: number, b: number, x: number) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+  const turn = (o: number) => { const c = 2 * smooth01(0.1, 0.4, o) - 1; return { up: c >= 0, len: Math.max(0.35, Math.abs(c)) }; };
+  it('keeps an open eye unchanged and a narrow eye (openness 0.4-0.6) pointing up', () => {
+    for (const o of [1, 0.8, 0.6, 0.5, 0.4]) expect(turn(o)).toEqual({ up: true, len: 1 });
+  });
+  it('turns through the camera instead of flipping, then hangs down', () => {
+    expect(turn(0.25).len).toBeLessThan(0.5);
+    expect(turn(0.05)).toEqual({ up: false, len: 1 });
+    let prev = turn(0.4).len;
+    for (let o = 0.39; o > 0.25; o -= 0.01) { const t = turn(o); expect(t.len).toBeLessThanOrEqual(prev + 1e-9); prev = t.len; }
   });
 });

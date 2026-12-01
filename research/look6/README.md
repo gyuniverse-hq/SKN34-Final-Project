@@ -4,6 +4,24 @@
 
 ## 진행 기록
 
+- 2026-12-01 설윤 뿌까 영상 캡처 맞춤: `capture.py --video <id>`로 다른 영상 룩도 `research/data/look_capture/<id>/`에 캡처한다(카리나 기본값은 그대로). 1,200초 이후 구간은 탐색 시간 초과로 캡처하지 못했다. 크리에이터 맨얼굴 202.5초(`bare/0005.png`)에 렌더하고 인트로 11·12초 분할 화면 좌우 4장(`final_0011L/R`, `final_0012L/R`) 각각과 측정해 평균을 비교했다. 핵심 ΔE 5.03→4.52.
+  ```bash
+  PY=research/data/makeup_gen/.venv/Scripts/python.exe
+  $PY -B research/karina_look/capture.py --video e1gSkUdG6Bo --start 0 --end 12 --step 1 --folder intro
+  $PY -B research/karina_look/capture.py --video e1gSkUdG6Bo --start 190 --end 215 --step 2.5 --folder bare
+  LOOK6_VIDEO_IDS=e1gSkUdG6Bo LOOK6_EXPORT_ROOT=$PWD/research/data/look_fit node node_modules/jest/bin/jest.js --runInBand --roots research/look6 --runTestsByPath research/look6/extractMakeup.test.ts
+  $PY -B research/look6/pair_fit.py --video e1gSkUdG6Bo --data research/data/look_fit --bare research/data/look_capture/e1gSkUdG6Bo/bare/0005.png --final research/data/look_capture/e1gSkUdG6Bo/final_0011R.png --tag base
+  ```
+- 2026-12-01 카리나 멧갈라 영상 캡처 맞춤: 사진 쌍이 지워져 `pair_fit.py`를 다시 썼다(이전 파일은 커밋된 적 없음). 재생 화면만 캡처하고(`research/karina_look/capture.py`), 렌더·측정에 필요한 MediaPipe 번들과 모델은 `research/data/mediapipe-web`, `research/data/models`에 두어 렌더 중 네트워크 요청을 모두 막는다. 파이썬은 `research/data/makeup_gen/.venv`(+playwright). 재현:
+  ```bash
+  PY=research/data/makeup_gen/.venv/Scripts/python.exe
+  $PY -B research/karina_look/capture.py --start 8 --end 10 --step 0.5 --folder whole_before
+  $PY -B research/karina_look/capture.py --start 250 --end 268 --step 2 --folder whole_after
+  node research/ar_repro/build_page.mjs components/ar/faceTrackerHtml.ts components/ar/faceUV.ts research/data/karina_fit/page.html
+  LOOK6_VIDEO_IDS=n5otfjJSSQc LOOK6_EXPORT_ROOT=$PWD/research/data/karina_fit node node_modules/jest/bin/jest.js --runInBand --roots research/look6 --runTestsByPath research/look6/extractMakeup.test.ts
+  $PY -B research/look6/pair_fit.py --video n5otfjJSSQc --bare research/data/karina_look/whole_before/0003.png --final research/data/karina_look/whole_after/0002.png --tag base
+  ```
+  결과: 얼굴 ΔE 7.16→6.45. 눈 부위(lid, lash_line)는 영상의 렌즈와 눈 뜸 차이로 정렬이 깨져 수치를 쓰지 않고 그림으로 판단했다. 피부결 지표는 두 프레임 선명도가 달라 쓰지 않는다.
 - 2026-11-17 윈터 또렷 청초 전후 맞춤: 사용자 맨얼굴·완성 PNG를 `manual/fDqBPI1SaWY_*`에 두고 `pair_fit.py --video fDqBPI1SaWY --tag w4`. 얼굴점 평균 오프셋은 보고되지 않음(정면 쌍). 카탈로그 렌더 얼굴 ΔE 8.97→w4b 5.96(맨얼굴→완성 4.94). 채택값: 쿨 틴트 `#F0D0D6`·skinWide 0.45, 블러셔 `#E87090` apple 1.45, 섀도 `#E8A8B0`→`#B87880`·underEyePearl 0.45·글리터 끔, 라인 얇고 짧은 윙, 속눈썹 22가닥 가늘게, 립 `#A8586A` 그라데이션·글로스 2.6(hex 채도가 높으면 형광 코랄이 되어 채도 낮은 로즈로). 렌즈 없음.
 - 2026-11-17 품질 우선 2차 맞춤(`pair_fit.py --cands`, 한 번에 한 렌더): 카리나 r4 채택(얼굴 ΔE 7.30→7.18, 피부결 1.27→1.20; 완성 1.06) — `skinWide` 0.45·clean 0.4, 블러셔 크기 1.4, 라인 0.25·속눈썹 0.35(완성의 속눈썹 라인이 맨얼굴보다 밝음), 립 `#CB8C96`·색 1·광택 1.5. 딸기 토끼상(`ZAozXs-ZZik_0_bare`/`_1_final`, 얼굴점 오프셋 22px라 부위 수치는 참고) s8 채택: 10.71→8.06. 연말 수상템(`4QR0tre9yBI_0005_bare`/`_1380_final`, 오프셋 12.7px) y3b 채택: 립 렌더가 hex 채도를 그대로 끌어와 `#D24A64`·`#C03C6E`는 형광 코랄/핑크가 되어 채도 낮은 `#B85A6C`로. 앞머리 가닥이 눈썹 색을 받아 눈썹 0.2. 딸기 맞춤 중 눈썹 꼬리 옆 노란·회녹 얼룩을 분리 렌더(skinWide 끔/컨투어 끔/눈썹 끔/피부 보정 끔)로 추적: 파운데이션 마스크의 `browCut`이 랜드마크 눈썹 다각형 전체를 잘라 그 안의 맨피부에 룩 피부 보정이 안 들어감 → 셰이더에서 룩 피부 보정이 켜졌을 때 `browZone`의 털 아닌 피부에 파운데이션 복원. 설윤 3.25(이전 3.27).
 - 2026-11-17 카리나 멧갈라 전후 맞춤: 사용자 맨얼굴·완성 PNG를 `manual/n5otfjJSSQc_*`와 `n5otfjJSSQc/pair/`에 두고 `pair_fit.py --video n5otfjJSSQc --tag base2`로 측정. 얼굴점 평균 오프셋 3.6px. 제품 폴백 대비 룩 마감 얼굴 ΔE 9.39→7.30(맨얼굴→완성 8.33), 볼·눈밑 볼 a* 보강. 채택값(`lib/videoLookStyles.ts` `n5otfjJSSQc`): 창백 균일 피부·쿨핑크 apple 블러셔·짧은 업턴 브라운 윙·가는 속눈썹·애쉬 브로우·밀키핑크 글래스 립. 렌즈·얼굴 왜곡 없음. 맨얼굴 사진에 미블렌드 컨실러·쿠션이 있어 눈밑·턱 지표는 제한적. Expo Go 미검증.
