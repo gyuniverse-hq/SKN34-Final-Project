@@ -41,11 +41,7 @@ def merge(
     base = from_settings(settings)
     if not override:
         return base
-    mode = (
-        override.get("arPaletteMode")
-        or override.get("ar_palette_mode")
-        or base.ar_palette_mode
-    )
+    mode = override.get("arPaletteMode") or override.get("ar_palette_mode") or base.ar_palette_mode
     if mode not in {"legacy", "collect", "model", "experiment"}:
         mode = base.ar_palette_mode
     ar_exp = override.get(

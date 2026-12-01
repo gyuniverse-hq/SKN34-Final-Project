@@ -139,13 +139,9 @@ class AdminOpsService:
         writer.writerow(["metric", "count", "fromAt", "toAt"])
         counts = data["counts"]
         fr, to = from_at or "", to_at or ""
-        writer.writerow(
-            ["recommendationImpressions", counts["recommendationImpressions"], fr, to]
-        )
+        writer.writerow(["recommendationImpressions", counts["recommendationImpressions"], fr, to])
         writer.writerow(["skincareEvents", counts["skincareEvents"], fr, to])
-        writer.writerow(
-            ["cartRecommendationVisits", counts["cartRecommendationVisits"], fr, to]
-        )
+        writer.writerow(["cartRecommendationVisits", counts["cartRecommendationVisits"], fr, to])
         return buf.getvalue()
 
     async def experiments(self) -> OpsExperiments:
@@ -213,7 +209,9 @@ class AdminOpsService:
         )
         trial = int(
             await self.session.scalar(
-                select(func.count()).select_from(MemberRow).where(MemberRow.skin_trial_run.is_not(None))
+                select(func.count())
+                .select_from(MemberRow)
+                .where(MemberRow.skin_trial_run.is_not(None))
             )
             or 0
         )

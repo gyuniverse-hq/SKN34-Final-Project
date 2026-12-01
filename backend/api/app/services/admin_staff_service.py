@@ -24,11 +24,7 @@ class AdminStaffService:
         ]
 
     async def set_role(self, user_id: str, role: Role | None, actor: dict) -> StaffListItem | None:
-        if (
-            user_id == actor["userId"]
-            and role != "admin"
-            and await self.repo.count_admins() <= 1
-        ):
+        if user_id == actor["userId"] and role != "admin" and await self.repo.count_admins() <= 1:
             raise ApiError(409, "Cannot remove the last admin", "last_admin")
         async with self.repo.transaction():
             await self.repo.catalog_lock()
