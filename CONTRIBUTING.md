@@ -12,6 +12,7 @@
 ## 1. 기본 원칙
 
 - `main`은 **운영·배포 기준**, `develop`은 **개발 통합 및 배포 전 검증** 브랜치로 사용합니다.
+- `develop`·`main` 삭제 방지와 Vercel production=`main` 고정은 [docs/ops/vercel-and-develop-protection.md](docs/ops/vercel-and-develop-protection.md)를 따릅니다.
 - 기능 개발과 오류 수정은 **작업별 브랜치**에서 진행합니다.
 - **브랜치명에 번호를 붙이지 않습니다.** GitHub Issue 번호도 브랜치 이름에는 포함하지 않습니다.
 - 커밋 메시지는 **`<type>: <description>`** 형식으로 작성하고, **Scope(괄호)는 사용하지 않습니다.**
