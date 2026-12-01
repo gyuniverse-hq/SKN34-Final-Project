@@ -1,6 +1,6 @@
 # Data quality — read-only catalog gate (phase 1 draft)
 
-품질 검증과 적재를 분리한다. 이 작업본은 명시적으로 준비된 상품·색상 변경 데이터와 입력 baseline 파일을 비교하고, 기존 VISHUE API/카탈로그 import 규칙을 재사용해 예상 변경 결과를 검사한다. 검증 자체는 DB에 접속하지 않는다. 별도 로컬 읽기 전용 기준 수집만 지원하며 AWS 접속, DB 수정, 승인 및 실제 적재 기능은 없다.
+품질 검증과 적재를 분리한다. 이 작업본은 명시적으로 준비된 상품·색상 변경 데이터와 입력 baseline 파일을 비교하고, 기존 VISHUE API/카탈로그 import 규칙을 재사용해 예상 변경 결과를 검사한다. 검증 자체는 DB에 접속하지 않는다. 공식 로컬 DB 적재는 아래 `ingest.py`가 담당하며, AWS 반영은 `scripts/data/rds_sync/sync.py`로 한다.
 
 - baseline: JSON 객체, format_version=1, tables.products 및 tables.shades의 완전한 평면 DB 행 목록. 로컬 read-only capture는 revision, 시각, PK/컬럼/제약 메타데이터도 포함한다. 파일의 진위 또는 현재 DB와의 동일성을 이후에도 보증하는 것은 아니다.
 - batch: format_version=1, baseline_sha256, changes. 각 change는 table, operation(insert/update), key(PK 객체), values(컬럼 객체), evidence(null 또는 reference/note 객체)로 구성한다.
@@ -18,7 +18,7 @@
 uv run python -B -m unittest discover -s ../../scripts/data/data_quality -v
 ```
 
-기존 repo validation import가 가능한 환경을 사용한다. 실제 입력 파일 생성과 승인·로컬 적재, 타 데이터군 지원은 다음 단계이다.
+기존 repo validation import가 가능한 환경을 사용한다.
 
 ### 격리된 합성 입력 확인
 
@@ -123,3 +123,28 @@ uv run python -B ../../scripts/data/data_quality/combined_quality_gate.py --base
 ```
 
 세 도메인의 기준 데이터를 하나의 로컬 읽기 전용 트랜잭션으로 수집하고 공통 상품·호수 참조를 대조한다. 기존 변경 입력 형식으로 여러 도메인 변경을 제출하며, 상품·호수 예상 변경 결과를 영상 참조 검증에 연결한다. 예: 신규 서빙 상품과 원본/언급/매핑을 같은 회차에 검증. 불량 카탈로그가 포함되면 참조 검증을 승인하지 않는다. 이 경로는 품질 보고서이며 영상/해결책의 전체 행 적재 기능은 아니다.
+
+## 로컬 공식 DB 적재 (`ingest.py`)
+
+`backend/api`에서 실행한다. `RLT`는 레포 밖 작업 폴더이고, 회차별 파일과 단계별 시간은 `%RLT%\ingest-runs\<회차>\`에 남는다.
+
+```cmd
+set PYTHONPATH=.
+uv run --group data python -B ../../scripts/data/data_quality/ingest.py check --batch "%RLT%\changes.json"
+uv run --group data python -B ../../scripts/data/data_quality/ingest.py preview
+uv run --group data python -B ../../scripts/data/data_quality/ingest.py apply
+```
+
+- 입력: `format_version`과 `changes`만 쓴다. `baseline_sha256`은 `check`가 같은 읽기 전용 트랜잭션에서 수집한 기준으로 채운다.
+- 범위: `products`/`shades`는 INSERT·UPDATE(파생 `search_text` 포함). 영상 매핑·룩·태그·문제 해결 표는 품질 투영 컬럼의 UPDATE와 `NOTE_COLUMNS`(현재 `yt_oy_product_match.match_reason`·`rule_version`)만 허용한다. 이 표들의 INSERT, 원본(`raw_*`)·운영·시스템 표, 삭제, PK 변경은 막는다.
+- `check`: 통합 품질 게이트 실행. ERROR, `legacy_issue`, `search_projection_order_ambiguous`가 있으면 중단. REVIEW 항목과 메모 변경마다 근거를 적는 `review.json`을 만든다.
+- `preview`: 검토표·보고서·입력 해시를 확인한 뒤 한 트랜잭션에서 앱 카탈로그 잠금(advisory lock 7284732, 시드 재적재·관리자 재고 변경과 공유)과 대상 표 잠금, 트리거·rule·연쇄 FK 차단, 수집 이후 변경 여부 확인, 쓰기, 쓴 값 대조, 상품·호수 투영 결과 대조, 대상 외 표·시퀀스·스키마 불변 확인 후 롤백하고 독립 확인한다.
+- `apply`: 같은 내용의 미리보기 증빙과 확인 문자열이 필요하다. 바뀌기 전 행을 `before-rows.json`에 저장한 뒤 커밋하고 독립 감사한다. 건드린 상품·호수와 `seed/catalog.json`의 차이를 보고만 하며 seed는 PR로 맞춘다.
+- `table_policy.json`의 `preserve` 표(회원·주문 등)는 비교에서 제외하므로 로컬 백엔드가 켜져 있어도 된다. 새 표가 생기면 분류를 추가해야 진행된다.
+- 적재 후 AWS 반영은 `scripts/data/rds_sync/sync.py plan → preview → apply`.
+
+```cmd
+uv run --group data python -B ../../scripts/data/data_quality/verify_ingest_pg.py --output "%RLT%\ingest-fixture-proof.json"
+```
+
+빈 전용 fixture DB에서 같은 쓰기 코드로 미리보기 롤백, 변경 감지 차단, 동시 실행 차단, 중간 실패 전체 롤백, 운영 데이터 변화 중 적재·이전 값 저장·독립 감사, 재실행 차단을 확인한다.
