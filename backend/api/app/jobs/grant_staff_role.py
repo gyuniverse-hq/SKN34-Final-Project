@@ -1,4 +1,4 @@
-"""Operator only. Never exposed as an API."""
+"""CLI fallback for staff roles. Prefer PUT/DELETE /api/admin/staff/{userId}."""
 
 import argparse
 import asyncio
