@@ -138,7 +138,7 @@ uv run --group data python -B ../../scripts/data/data_quality/ingest.py apply
 - 입력: `format_version`과 `changes`만 쓴다. `baseline_sha256`은 `check`가 같은 읽기 전용 트랜잭션에서 수집한 기준으로 채운다.
 - 범위: `products`/`shades`는 INSERT·UPDATE(파생 `search_text` 포함). 영상 매핑·룩·태그·문제 해결 표는 품질 투영 컬럼의 UPDATE와 `NOTE_COLUMNS`(현재 `yt_oy_product_match.match_reason`·`rule_version`)만 허용한다. 이 표들의 INSERT, 원본(`raw_*`)·운영·시스템 표, 삭제, PK 변경은 막는다.
 - `check`: 통합 품질 게이트 실행. ERROR, `legacy_issue`, `search_projection_order_ambiguous`가 있으면 중단. REVIEW 항목과 메모 변경마다 근거를 적는 `review.json`을 만든다.
-- `preview`: 검토표·보고서·입력 해시를 확인한 뒤 한 트랜잭션에서 advisory lock(7284732)과 대상 표 잠금, 트리거·rule·연쇄 FK 차단, 수집 이후 변경 여부 확인, 쓰기, 쓴 값 대조, 상품·호수 투영 결과 대조, 대상 외 표·시퀀스·스키마 불변 확인 후 롤백하고 독립 확인한다.
+- `preview`: 검토표·보고서·입력 해시를 확인한 뒤 한 트랜잭션에서 앱 카탈로그 잠금(advisory lock 7284732, 시드 재적재·관리자 재고 변경과 공유)과 대상 표 잠금, 트리거·rule·연쇄 FK 차단, 수집 이후 변경 여부 확인, 쓰기, 쓴 값 대조, 상품·호수 투영 결과 대조, 대상 외 표·시퀀스·스키마 불변 확인 후 롤백하고 독립 확인한다.
 - `apply`: 같은 내용의 미리보기 증빙과 확인 문자열이 필요하다. 바뀌기 전 행을 `before-rows.json`에 저장한 뒤 커밋하고 독립 감사한다. 건드린 상품·호수와 `seed/catalog.json`의 차이를 보고만 하며 seed는 PR로 맞춘다.
 - `table_policy.json`의 `preserve` 표(회원·주문 등)는 비교에서 제외하므로 로컬 백엔드가 켜져 있어도 된다. 새 표가 생기면 분류를 추가해야 진행된다.
 - 적재 후 AWS 반영은 `scripts/data/rds_sync/sync.py plan → preview → apply`.

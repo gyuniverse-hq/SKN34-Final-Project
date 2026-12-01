@@ -154,12 +154,12 @@ async def run(a):
             await holder.fetchval("SELECT pg_advisory_lock($1)", ADVISORY_LOCK)
             await expect_failure(
                 apply_operations(conn, ops, start, policy, commit=True, **kwargs),
-                "Another local ingest",
+                "Another catalog writer",
             )
             await holder.fetchval("SELECT pg_advisory_unlock($1)", ADVISORY_LOCK)
         finally:
             await holder.close()
-        print("PASS: a concurrent ingest is blocked by the advisory lock")
+        print("PASS: a concurrent catalog writer blocks the ingest")
 
         broken = copy.deepcopy(ops)
         broken[-1]["row"]["oy_option_id"] = None

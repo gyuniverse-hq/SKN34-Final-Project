@@ -67,7 +67,9 @@ UPDATE_ONLY = {
 # Free-text notes the gates do not check; each note change becomes its own review item.
 NOTE_COLUMNS = {"yt_oy_product_match": frozenset({"match_reason", "rule_version"})}
 BLOCKING_CODES = {"legacy_issue", "search_projection_order_ambiguous"}
-ADVISORY_LOCK = 7284732  # the AWS sync uses 7284731
+# The app's catalog lock (seed_catalog, admin catalog/stock writes): never write products
+# while a seed reload or admin catalog change is running, and the reverse.
+ADVISORY_LOCK = 7284732
 CONFIRM = "apply-reviewed-changes-to-local-db"
 CODEBOOK = Path("seed/look_tag_codebook_v3.json")
 SEED = Path("seed/catalog.json")
@@ -390,7 +392,7 @@ async def apply_operations(
         await conn.execute("SET LOCAL lock_timeout = '5s'")
         require(
             await conn.fetchval("SELECT pg_try_advisory_xact_lock($1)", ADVISORY_LOCK),
-            "Another local ingest is running",
+            "Another catalog writer (ingest, seed or admin) is running",
         )
         await conn.execute(f"LOCK TABLE {', '.join(targets)} IN SHARE ROW EXCLUSIVE MODE NOWAIT")
         await guard_side_effects(conn, body)

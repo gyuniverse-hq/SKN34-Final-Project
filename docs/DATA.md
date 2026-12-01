@@ -162,6 +162,7 @@ uv run python -m app.jobs.seed_catalog fixtures/demo_catalog.json
 변경 파일(`format_version`, `changes`; 각 변경은 `table`·`operation`·`key`·`values`·`evidence`)을 만들어 품질 검사 후 적재합니다. `RLT`는 레포 밖 작업 폴더입니다.
 
 ```cmd
+set PYTHONPATH=.
 uv run --group data python ../../scripts/data/data_quality/ingest.py check --batch <변경 파일>
 uv run --group data python ../../scripts/data/data_quality/ingest.py preview
 uv run --group data python ../../scripts/data/data_quality/ingest.py apply
