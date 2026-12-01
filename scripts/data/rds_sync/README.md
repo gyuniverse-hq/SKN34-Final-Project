@@ -1,10 +1,10 @@
-# RDS Sync — 읽기 전용 1·2단계 및 격리 적재 3·4단계
+# RDS Sync — 정합성 점검·변경 계획·격리 시험·운영 반영
 
-로컬 공식 Catalog DB와 AWS 운영 RDS의 데이터 지문을 비교하고 기존 PK 기준 추가·수정 후보와 변경 컬럼을 식별하는 독립 도구다. 0045 기준 분류표는 팀 검토용 초안이며, 이 도구는 **공식 DB에 데이터를 반영하지 않는다**.
+로컬 공식 Catalog DB와 AWS 운영 RDS의 데이터 지문을 비교하고 기존 PK 기준 추가·수정 후보와 변경 컬럼을 식별하는 독립 도구다. 0046 기준 분류표는 팀 검토용 초안이다. 1~5단계는 공식 DB에 쓰지 않으며, 운영 반영은 6단계(`production.py`)의 미리보기 증빙·RDS 스냅샷·명시적 확인을 거친 경우에만 가능하다.
 
 ## 범위 및 안전장치
 
-- `table_policy.json`: 0045의 106개 테이블을 명시적으로 분류. `candidate`는 비교 후보일 뿐 쓰기 승인 아님. `manual_review`는 혼합 소유권·이용 범위 등을 별도 확인해야 하는 데이터, `preserve`는 운영 데이터(결제 이력 `skin_subscription_checkouts` 포함), `check_only`는 시스템/이관 보관본이다.
+- `table_policy.json`: 0046의 107개 테이블을 명시적으로 분류. `candidate`는 비교 후보일 뿐 쓰기 승인 아님. `manual_review`는 혼합 소유권·이용 범위 등을 별도 확인해야 하는 데이터, `preserve`는 운영 데이터(결제 이력 `skin_subscription_checkouts`, 운영 설정 `admin_runtime_settings` 포함), `check_only`는 시스템/이관 보관본이다.
 - `snapshot.py`: 공식 로컬 DB 읽기 전용 지문 캡처, AWS 읽기 전용 Job 정의 **생성만**, 기존 Job 로그에서 manifest 추출. 실제 Job 실행·권한 확인은 담당자가 결정한다.
 - `db_cutover_manifest.py`: 기존 검증된 읽기 전용 수집기 재사용. 기존 지문 계산·비교 방식 유지, UTC 수집 시각(`captured_at`) 기록. PostgreSQL 내부 관계 종류(`relkind`)의 문자열 변환으로 드라이버 타입 오인 방지. 정렬한 행 SHA-256, 스키마, 시퀀스와 점검 메타데이터만 기록. 원문·개인 행 데이터·DB 비밀번호 출력/파일 저장 없음.
 - `compare_manifests.py`: 데이터·운영·시스템 차이를 분리 보고. 미분류/누락 테이블, 분류표 검토 revision 불일치, 스키마·버전·확장 차이를 차단한다. 시퀀스 차이는 별도 검토로 표시한다.
@@ -187,8 +187,59 @@ uv run --group data python -B ../../scripts/data/rds_sync/verify_match_identity_
 - 명시 ID INSERT를 사용하고, 양쪽 시퀀스의 다음 값 및 신규 ID를 바탕으로 목표 다음 값을 산출한다. 기존 시퀀스보다 낮추지 않고, 반영 후 최대 ID보다 크지 않으면 중단한다. 필요한 경우 트랜잭션 내 `ALTER SEQUENCE ... RESTART WITH`만 사용하며 미리보기·실반영에서 nextval/setval은 호출하지 않는다.
 - 시험 DB는 다른 사용자/직접 시퀀스 소비자가 없는 격리 환경이어야 한다. 롤백 후 기존 상태, 실반영 후 목표 다음 값과 다른 모든 시퀀스 보존을 확인한다. 운영 시퀀스 락·권한·캐시 및 실제 타입 계약 검증은 별도이며 이 실험을 운영에 사용하지 않는다.
 
+## 한 번에 실행: `sync.py` (권장)
+
+아래 1~6단계를 명령 3개로 실행한다. 작업 폴더(`RLT`, 레포 밖)의 `rds-sync-runs/<회차 ID>/`에 회차의 모든 파일과 단계별 시간(`run.json`)을 남긴다. 로컬 DB 비밀번호는 명령마다 한 번만 묻고 프로세스 안에서만 사용한다.
+
+```cmd
+uv run --group data python ../../scripts/data/rds_sync/sync.py plan
+uv run --group data python ../../scripts/data/rds_sync/sync.py preview
+uv run --group data python ../../scripts/data/rds_sync/sync.py apply
+```
+
+| 명령 | 자동으로 하는 일 | 사람이 하는 일 |
+|---|---|---|
+| `plan` | 운영 API 이미지 digest 확인, 로컬 지문, AWS 지문 Job, 비교·scope, 로컬·AWS 행 지문, 변경 계획 | 계획(테이블별 추가·수정 건수, 바뀐 컬럼) 확인 |
+| `preview` | 공식 로컬 DB에서 패키지 생성, AWS 미리보기 Job(롤백), 증빙 검증 | 결과 확인 |
+| `apply` | RDS 스냅샷 생성·완료 대기, 적용 Job(커밋·독립 감사·캐시 삭제), 최종 로컬·AWS 재비교 | 확인 문자열 입력 |
+
+Job은 생성 → 성공/실패까지 대기 → 로그 저장 → 해당 회차 ConfigMap 삭제 순으로 처리한다(Job은 24시간 TTL). `apply`가 만드는 RDS 스냅샷(`vishue-before-sync-<회차>`, 태그 `created-by=vishue-rds-sync`)은 72시간이 지나면 다음 `plan` 실행 때 자동 삭제된다. 바로 정리하려면 `sync.py cleanup`을 실행한다. 이 도구가 만든 이름의 수동 스냅샷만 대상이며, RDS 자동 백업(7일)은 건드리지 않는다. 공통 데이터 차이가 없으면 `plan`이 `NO_DATA_CHANGES`로 끝나고, 운영 API 이미지가 계획 이후 바뀌면 `preview`/`apply`가 중단된다. kubectl·kubeconfig 기본 경로는 `%USERPROFILE%\Downloads\kubectl-vishue.exe`, `%USERPROFILE%\.kube\vishue-shared-config`이며 옵션으로 바꿀 수 있다.
+
+## 6단계: 운영 반영 (`production.py`)
+
+1~5단계의 계획·패키지·적용 로직을 공식 로컬 DB와 AWS RDS에 연결한다. AWS 자원은 이 도구가 만들지 않으며 담당자가 생성된 Job을 확인하고 `kubectl`로 실행한다.
+
+| 순서 | 명령 | 쓰기 |
+|---|---|---|
+| 1 | `snapshot.py local` / `aws-job` → `compare_manifests.py` | 없음 |
+| 2 | `row_plan.py scope` → `row_inventory.py local` / `aws-job` → `row_plan.py compare` | 없음 |
+| 3 | `production.py export-local` (공식 로컬 DB 읽기 전용, 계획된 행만 추출) | 없음 |
+| 4 | `production.py job --mode preview` → Job 실행 → `production.py extract` | 항상 롤백 |
+| 5 | RDS 수동 스냅샷 (`aws rds create-db-snapshot`, 상태 `available` 확인) | 백업 |
+| 6 | `production.py job --mode apply --preview-proof ... --rds-snapshot ... --confirm ...` → Job 실행 → `extract` | 커밋 |
+| 7 | 1번 재실행 → `DATA_PARITY` 확인 | 없음 |
+
+운영 전용 안전장치:
+
+- **운영 데이터 제외 비교**: 회원·주문 등 `preserve` 테이블과 그 소유 시퀀스는 운영 중 계속 바뀌므로 반영 전후 비교에서 제외한다. 대신 같은 트랜잭션 안에서 반영 전후 지문이 같음(이번 반영이 건드리지 않음)을 확인한다. 그 외 공통·시스템 데이터, 스키마, 마이그레이션, 확장, 시퀀스는 계획 시점과 정확히 같아야 한다.
+- **검사 범위**: 쓰기 전에는 전체 지문(공통·시스템 데이터, 스키마, 확장, 시퀀스)을 한 번 확인한다. 쓰기 후와 롤백·커밋 후 감사는 반영 대상 테이블과 운영 테이블, 스키마·버전·확장·시퀀스만 다시 계산한다. 대상 테이블의 트리거·rewrite rule·수정 컬럼을 참조하는 연쇄(ON UPDATE CASCADE/SET) FK가 있으면 시작 전에 중단하므로 다른 테이블은 이 트랜잭션으로 바뀔 수 없고, `sync.py apply` 마지막의 전체 로컬·AWS 비교가 한 번 더 확인한다.
+- **관리자 화면이 고치는 값 보호**: 운영 관리자 화면(#331)은 AWS에서 `makeup_looks.is_catalog_published`·`catalog_position`(룩 공개 여부·순서)을 직접 수정한다. 이 두 컬럼이 로컬과 다르면 `plan`·패키지·Job 모두 중단하고, 관리자 값을 로컬에 먼저 맞추도록 안내한다(로컬 값으로 덮어쓰지 않음). 같은 행의 다른 컬럼 수정과 새 룩 추가는 그대로 반영된다.
+- **잠금**: advisory lock으로 동시 실행을 막고, 반영 대상 테이블만 `SHARE ROW EXCLUSIVE NOWAIT`(쓰기만 차단, 앱 조회는 유지, `lock_timeout` 5초)로 잠근다. 대상 테이블의 사용자 트리거는 차단한다.
+- **패키지 고정**: Job은 패키지 SHA-256을 환경변수로 고정하고, 패키지·scope·분류표를 다시 검증한다. 전체 계획 재계산(행 지문 포함)은 패키지 생성과 Job 생성 시 수행한다.
+- **적용 조건**: 같은 패키지의 성공한 미리보기 증빙, RDS 스냅샷 ID, 명시적 확인 문자열이 모두 있어야 apply Job을 만들 수 있다. 커밋 결과가 불확실하거나 사후 감사가 실패하면 재실행하지 않고 확인하도록 보고한다.
+- **캐시**: 커밋·독립 감사 후 API와 같은 방식으로 Redis의 `products:`, `looks`, `idol-looks` 캐시를 지운다. 실패하면 데이터는 유지하고 결과에 표시한다(최대 TTL 후 자연 갱신).
+- **비밀값**: `vishue-api` Secret의 `DATABASE_URL`·`REDIS_URL`만 참조하고 출력하지 않는다. RDS 호스트·DB 이름 검증, RDS CA `verify-full`, ServiceAccount 토큰 미마운트.
+
+운영 로직 격리 시험(공식 DB·AWS 미접속):
+
+```cmd
+uv run --group data python -B ../../scripts/data/rds_sync/verify_production_pg.py --output "%RLT%\fixture-production-proof.json"
+```
+
+AWS Job과 같은 `run_target`/`export_rows` 코드를 두 전용 시험 DB에서 실행해 미리보기 롤백, 공통 데이터 drift 차단, advisory lock 차단, 스냅샷 ID 없는 적용 거부, 운영 데이터 추가 중 적용 성공, 독립 감사, 캐시 삭제, 재실행 차단을 확인한다.
+
 ## 후속 작업
 
 - 분류표는 코드에서 확인한 저장 경로와 운영 주체의 리뷰가 필요하다. 새 Alembic revision이 추가되면 기존 테이블의 컬럼/소유권 변경도 검토한 뒤 분류표의 `reviewed_revision`을 갱신한다.
 - AI-Hub 원본·발췌·임베딩은 이용/공유 범위가 확인되기 전까지 원문 추출 및 자동 반영을 하지 않는다.
-- 3·4단계는 합성 DB용 package/preview/apply 경로이다. 실제 운영 테이블/컬럼의 export 승인, 작은 실제 변경분의 안전한 운영 preview/apply, FK·생성 컬럼·identity/sequence 및 운영 참조·동시성/캐시 검토는 후속 단계의 필수 선행 작업이다. 승인된 합성 시퀀스 RESTART 이외의 시퀀스 보정은 하지 않는다.
+- 운영 반영(6단계)은 반영 대상이 `candidate` 공통 데이터이고 삭제·PK 변경·지원하지 않는 타입·트리거가 없는 변경에 한한다. 그 외는 계속 중단된다. 시퀀스 보정은 검토된 `yt_oy_product_match` 하나만 허용한다.

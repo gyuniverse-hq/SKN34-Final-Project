@@ -171,9 +171,10 @@ class ComparisonTests(unittest.TestCase):
     def test_proposed_policy_explicit(self):
         policy = load(Path(__file__).with_name("table_policy.json"))
         classification = flatten_policy(policy)
-        self.assertEqual(len(classification), 106)
+        self.assertEqual(len(classification), 107)
         for name in (
             "public.members",
+            "public.admin_runtime_settings",
             "public.reward_attendance",
             "public.product_admin_state",
             "public.look_posts",
