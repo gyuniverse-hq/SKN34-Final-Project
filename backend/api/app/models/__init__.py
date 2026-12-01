@@ -1,6 +1,7 @@
 from app.models.account_deletion import AccountDeletionJobRow
 from app.models.admin import (
     AdminAuditLogRow,
+    AdminRuntimeSettingsRow,
     EvalRunRow,
     LipEvalProductRow,
     LipEvalSlotRow,
@@ -124,6 +125,7 @@ __all__ = [
     "LipEvalSlotRow",
     "ProductAdminStateRow",
     "StaffRoleRow",
+    "AdminRuntimeSettingsRow",
     "AihubClaimReviewRow",
     "AihubDatasetReleaseRow",
     "AihubDocumentBlockRow",

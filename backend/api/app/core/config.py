@@ -85,6 +85,8 @@ class Settings(BaseSettings):
     chatbot_base_url: str | None = None
     chatbot_ops_token: SecretStr | None = None
     admin_langfuse_project_url: str | None = None
+    # Optional browser-reachable MLflow URL for admin Ops. Empty = show port-forward hint only.
+    admin_mlflow_url: str | None = None
 
     @property
     def g5_local_mode(self) -> bool:
