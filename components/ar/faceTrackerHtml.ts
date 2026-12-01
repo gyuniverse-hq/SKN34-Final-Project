@@ -5885,6 +5885,11 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     '      formAdd = formAdd * (1.0 + 0.25 * uLookLip.y * lowerPeak) + 0.65 * uLookLip.y * wetBand * surfaceBreak * glossCov * core;',
     '    }',
     '    if (uGlossKnee > 0.0) formAdd = uGlossKnee * (1.0 - exp(-formAdd / uGlossKnee));',
+    // Video look lip only (12-01, user: the lower-lip shine read as white dots laid on the lip). The added shine saturates softly
+    // (knee 0.42) instead of running to white, and where the camera already shows a highlight (camSpec) less is added, so the
+    // real gloss and the shader's are not stacked. Headless phone-size lips: brightest added shine 11.4 -> 8.6 (Karina look),
+    // 10.3 -> 6.9 (Sullyoon). Product lips (uLookLip.y 0) are unchanged.
+    '    if (uLookLip.y > 0.001) { formAdd = 0.42 * (1.0 - exp(-formAdd / 0.42)); spec = 0.42 * (1.0 - exp(-spec / 0.42)); float camHot = smoothstep(0.04, 0.16, camSpec); formAdd *= 1.0 - 0.6 * camHot; spec *= 1.0 - 0.5 * camHot; }',
     // Shine colour: the product colour for every finish (uLipSheenK 1). A lip oil / balm sends tint × 0.5, so a packaging-colour
     // chip (blue, yellow) never colours its reflection and a tinted one only a little (11-10 headless: a blue chip turned the shine lilac).
     // The wet shine of a clear product is the lip's own colour made brighter (a clear gloss deepens a lip, it does not whiten it).

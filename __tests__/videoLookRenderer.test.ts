@@ -191,3 +191,15 @@ describe('look lip wet band follows the mouth (12-01)', () => {
     expect(html).toContain('lookGloss.n = 0; lookGloss.bx = 0; lookGloss.by = 0; lookGloss.sx = 0; lookGloss.sy = 0;');
   });
 });
+
+describe('look lip shine is compressed and not stacked on the camera highlight (12-01)', () => {
+  it('softens the added shine for look lips only', () => {
+    const html = FACE_TRACKER_HTML;
+    expect(html).toContain("'    if (uLookLip.y > 0.001) { formAdd = 0.42 * (1.0 - exp(-formAdd / 0.42)); spec = 0.42 * (1.0 - exp(-spec / 0.42));");
+    expect(html).toContain('float camHot = smoothstep(0.04, 0.16, camSpec); formAdd *= 1.0 - 0.6 * camHot; spec *= 1.0 - 0.5 * camHot; }');
+    // Placed after the shine terms are complete and before they are added to the colour.
+    const at = html.indexOf('float camHot = smoothstep(0.04, 0.16, camSpec)');
+    expect(at).toBeGreaterThan(html.indexOf("'    float formAdd = formSpec * glossCov;',"));
+    expect(at).toBeLessThan(html.indexOf("'    col += layered + vec3(hl * keepHl * specMask) - cam + specTint * spec"));
+  });
+});
