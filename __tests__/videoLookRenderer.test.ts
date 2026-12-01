@@ -26,7 +26,7 @@ describe('video look finish in the renderer', () => {
     expect(h.profileGain({ texture: 'cream' }, 'softLight', 8)).toBe(0);
     expect(h.profileGain({ applicationProfile: { coverageMultiplier: 0.5 } }, 'glow', 4)).toBe(0);
     expect(h.profileGain({ applicationProfile: { softLight: NaN } }, 'softLight', 8)).toBe(0);
-    for (const key of ['lipGradient', 'lipGloss', 'linerTaper', 'lashCurl', 'skinWide', 'underEyePearl', 'skinAdapt', 'lightAdapt']) {
+    for (const key of ['lipGradient', 'lipGloss', 'linerTaper', 'lashCurl', 'skinWide', 'underEyePearl', 'skinAdapt', 'lightAdapt', 'noseFlush']) {
       for (const value of [undefined, NaN, Infinity, '1', null, -1]) {
         expect(h.profileGain({ applicationProfile: { [key]: value } }, key, 3)).toBe(0);
       }
@@ -131,5 +131,75 @@ describe('video look finish in the renderer', () => {
     expect(html).toContain("gl.uniform1f(u.uSkinWide, profileGain(foundZ, 'skinWide', 1) * lookWideGate);");
     expect(html).toContain("const lookPearl = profileGain(shadow, 'underEyePearl', 1);");
     expect(html).toContain('if (lookPearl > 0.001 && ip) {');
+  });
+
+  it('draws the nose-tip flush only for a look blush that sets noseFlush', () => {
+    const html = FACE_TRACKER_HTML;
+    expect(html).toContain("const noseFlush = blushDyn ? profileGain(blush, 'noseFlush', 1) : 0;");
+    expect(html).toContain('gl.uniform1f(u.uBlushNoseA, noseFlush);');
+    expect(html).toContain("'  if (uBlushNoseA > 0.0) blushM = max(blushM,");
+    for (const name of ['uBlushNose', 'uBlushNoseA']) expect(html).toContain(`'${name}'`);
+  });
+});
+
+describe('look lip wet band follows the mouth (12-01)', () => {
+  function follow() {
+    const html = FACE_TRACKER_HTML;
+    const tun = html.slice(html.indexOf('lookGlossFollow: {'), html.indexOf('},', html.indexOf('lookGlossFollow: {')) + 1);
+    const start = html.indexOf('  const lookGloss = {');
+    const end = html.indexOf('  function growCorners(', start);
+    return new Function(`
+      const mouthN = [0, 0, 1];
+      const TUNING = { ${tun} };
+      function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+      ${html.slice(start, end)}
+      return { mouthN, lookGloss, lookGlossShift, TUNING };
+    `)() as {
+      mouthN: number[]; lookGloss: { n: number }; lookGlossShift(ax: number, ay: number): number[];
+      TUNING: { lookGlossFollow: { max: number[]; baseFrames: number } };
+    };
+  }
+
+  it('keeps the tuned spot at the pose the face was found in', () => {
+    const f = follow();
+    f.mouthN[0] = 0.1; f.mouthN[1] = -0.2;
+    let s = [0, 0];
+    for (let i = 0; i < 40; i++) s = f.lookGlossShift(1, 0);
+    expect(Math.abs(s[0])).toBeLessThan(1e-9);
+    expect(Math.abs(s[1])).toBeLessThan(1e-9);
+  });
+
+  it('moves along the mouth when the mouth turns, eases in, and stays on the lower lip', () => {
+    const f = follow();
+    for (let i = 0; i < f.TUNING.lookGlossFollow.baseFrames; i++) f.lookGlossShift(1, 0);
+    f.mouthN[0] = 0.3;
+    const first = f.lookGlossShift(1, 0)[0];
+    let s = [0, 0];
+    for (let i = 0; i < 40; i++) s = f.lookGlossShift(1, 0);
+    expect(first).toBeGreaterThan(0);
+    expect(first).toBeLessThan(s[0]);
+    expect(s[0]).toBeCloseTo(0.27, 2);
+    f.mouthN[0] = 3; f.mouthN[1] = 3;
+    for (let i = 0; i < 80; i++) s = f.lookGlossShift(1, 0);
+    expect(s[0]).toBeCloseTo(f.TUNING.lookGlossFollow.max[0], 3);
+    expect(s[1]).toBeLessThanOrEqual(f.TUNING.lookGlossFollow.max[1] + 1e-9);
+  });
+
+  it('is used only for a look lip with gloss, and resets with the face', () => {
+    const html = FACE_TRACKER_HTML;
+    expect(html).toContain("const gs = profileGain(lip, 'lipGloss', 3) > 0 ? lookGlossShift(ax, ay) : [0, 0];");
+    expect(html).toContain('lookGloss.n = 0; lookGloss.bx = 0; lookGloss.by = 0; lookGloss.sx = 0; lookGloss.sy = 0;');
+  });
+});
+
+describe('look lip shine is compressed and not stacked on the camera highlight (12-01)', () => {
+  it('softens the added shine for look lips only', () => {
+    const html = FACE_TRACKER_HTML;
+    expect(html).toContain("'    if (uLookLip.y > 0.001) { formAdd = 0.42 * (1.0 - exp(-formAdd / 0.42)); spec = 0.42 * (1.0 - exp(-spec / 0.42));");
+    expect(html).toContain('float camHot = smoothstep(0.04, 0.16, camSpec); formAdd *= 1.0 - 0.6 * camHot; spec *= 1.0 - 0.5 * camHot; }');
+    // Placed after the shine terms are complete and before they are added to the colour.
+    const at = html.indexOf('float camHot = smoothstep(0.04, 0.16, camSpec)');
+    expect(at).toBeGreaterThan(html.indexOf("'    float formAdd = formSpec * glossCov;',"));
+    expect(at).toBeLessThan(html.indexOf("'    col += layered + vec3(hl * keepHl * specMask) - cam + specTint * spec"));
   });
 });

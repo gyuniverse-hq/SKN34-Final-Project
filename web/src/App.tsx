@@ -25,6 +25,7 @@ import { cartTotal, loadCart, saveCart } from "./cart";
 import { LoginPage } from "./Login";
 import { SignupPage } from "./Signup";
 import { LookBanner } from "./LookBanner";
+const Intro = lazy(() => import("./Intro").then((module) => ({ default: module.Intro })));
 const StaffApp = lazy(() => import("./StaffApp").then((module) => ({ default: module.StaffApp })));
 
 function money(n: number) {
@@ -706,6 +707,16 @@ function CartPage({
 }
 
 export function App() {
+  const location = useLocation();
+  const isEntry = location.pathname === "/" && !location.search && !location.hash;
+  const [showIntro, setShowIntro] = useState(isEntry);
+  const focusShop = useRef(false);
+  useEffect(() => {
+    if (focusShop.current) {
+      document.getElementById("shop-hero-title")?.focus({ preventScroll: true });
+      focusShop.current = false;
+    }
+  }, [showIntro]);
   const [lines, setLinesState] = useState<CartLine[]>(() => loadCart());
   const [auth, setAuth] = useState({
     ready: false,
@@ -769,6 +780,17 @@ export function App() {
 
   const checkingAccount = !auth.ready || !roleReady;
   const accountStatus = <p className="boot-status" role="status">계정을 확인하고 있습니다…</p>;
+
+  if (isEntry && showIntro) {
+    return (
+      <Suspense fallback={<p className="boot-status" role="status">VISHUE를 준비하고 있습니다…</p>}>
+        <Intro onShop={() => {
+          focusShop.current = true;
+          setShowIntro(false);
+        }} />
+      </Suspense>
+    );
+  }
 
   return (
     <Routes>

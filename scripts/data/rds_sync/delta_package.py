@@ -45,6 +45,12 @@ MAX_PACKAGE_BYTES = 512_000
 MATCH_TABLE = "public.yt_oy_product_match"
 MATCH_PK = "match_id"
 MATCH_SEQ = "public.yt_oy_product_match_match_id_seq"
+# Package environments. Production packages are built only by production.py after
+# a fresh plan; fixture packages remain restricted to the dedicated test DBs.
+ENVIRONMENTS = {
+    "fixture": {"mode": "fixture_only", "source": SOURCE_DB, "target": TARGET_DB},
+    "production": {"mode": "production", "source": "vishue_db", "target": "vishue"},
+}
 STATE_FIELDS = (
     "schemas",
     "application_schema_candidates",
@@ -342,7 +348,8 @@ def validate_values(values, required, pk=()):
     require(all(values[c] is not None for c in pk), "NULL primary key")
 
 
-def build_package(scope, policy, local_inv, aws_inv, contracts, source_rows):
+def build_package(scope, policy, local_inv, aws_inv, contracts, source_rows, environment="fixture"):
+    env = ENVIRONMENTS[environment]
     plan = require_candidate_plan(scope, policy, local_inv, aws_inv)
     require(
         set(contracts) == set(source_rows) == set(plan["tables"]), "Unexpected package table scope"
@@ -384,13 +391,13 @@ def build_package(scope, policy, local_inv, aws_inv, contracts, source_rows):
     seq_plan = sequence_plan(scope, contracts, operations)
     body = {
         "package_version": 2,
-        "mode": "fixture_only",
+        "mode": env["mode"],
         "scope_sha256": digest(scope),
         "policy_sha256": digest(policy),
         "plan_sha256": digest(plan),
         "counts": plan["counts"],
-        "source_fixture": SOURCE_DB,
-        "target_fixture": TARGET_DB,
+        "source_fixture": env["source"],
+        "target_fixture": env["target"],
         "before": scope["aws_manifest"],
         "after": expected_after(scope, seq_plan),
         "sequence_plan": seq_plan,
@@ -399,11 +406,12 @@ def build_package(scope, policy, local_inv, aws_inv, contracts, source_rows):
         "operations": operations,
     }
     package = {"body": body, "sha256": digest(body)}
-    validate_package(package, scope, policy, local_inv, aws_inv)
+    validate_package(package, scope, policy, local_inv, aws_inv, environment)
     return package
 
 
-def validate_package(package, scope, policy, local_inv, aws_inv):
+def validate_package(package, scope, policy, local_inv, aws_inv, environment="fixture"):
+    env = ENVIRONMENTS[environment]
     require(
         set(package) == {"body", "sha256"} and digest(package["body"]) == package["sha256"],
         "Package checksum mismatch",
@@ -437,9 +445,9 @@ def validate_package(package, scope, policy, local_inv, aws_inv):
     )
     require(
         body["package_version"] == 2
-        and body["mode"] == "fixture_only"
-        and body["source_fixture"] == SOURCE_DB
-        and body["target_fixture"] == TARGET_DB,
+        and body["mode"] == env["mode"]
+        and body["source_fixture"] == env["source"]
+        and body["target_fixture"] == env["target"],
         "Unsupported package environment",
     )
     require(
@@ -568,8 +576,11 @@ def bind_cast(n, name, meta):
     return f"CAST(${n}::text AS pg_catalog.{typ})"
 
 
-async def run_operation(conn, table, contract, op):
-    await require_fixture(conn, "aws")
+async def run_operation(conn, table, contract, op, require_target=None):
+    if require_target is None:
+        await require_fixture(conn, "aws")
+    else:
+        await require_target(conn)
     require(
         await conn.fetchval("SHOW transaction_read_only") == "off",
         "Preview write transaction required",
@@ -632,7 +643,12 @@ async def execute_fixture_operations(conn, body, label):
     for t in body["execution_order"]:
         for op in body["operations"][t]:
             await run_operation(conn, t, body["contracts"][t], op)
-    seq_plan = body["sequence_plan"]
+    await apply_sequence_plan(conn, body["sequence_plan"])
+    assert_state(await capture_state(conn, "aws"), body["after"], label)
+
+
+async def apply_sequence_plan(conn, seq_plan):
+    """Shared transactional RESTART for the single reviewed identity sequence."""
     if seq_plan is not None:
         require(
             await conn.fetchval("SELECT max(match_id) FROM public.yt_oy_product_match")
@@ -655,7 +671,6 @@ async def execute_fixture_operations(conn, body, label):
             await conn.execute(
                 f"ALTER SEQUENCE public.yt_oy_product_match_match_id_seq RESTART WITH {value}"
             )
-    assert_state(await capture_state(conn, "aws"), body["after"], label)
 
 
 async def preview_fixture(conn, package, scope, policy, local_inv, aws_inv):

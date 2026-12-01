@@ -220,7 +220,7 @@ async def capture(scope, policy, side):
             "port": 15432,
             "database": SIDES[side],
             "user": "vishue",
-            "password": getpass.getpass("PostgreSQL password: "),
+            "password": os.environ.get("PGPASSWORD") or getpass.getpass("PostgreSQL password: "),
             "ssl": "disable",
         }
     else:
