@@ -1,6 +1,6 @@
-# RDS Sync — 읽기 전용 1·2단계 및 격리 적재 3·4단계
+# RDS Sync — 정합성 점검·변경 계획·격리 시험·운영 반영
 
-로컬 공식 Catalog DB와 AWS 운영 RDS의 데이터 지문을 비교하고 기존 PK 기준 추가·수정 후보와 변경 컬럼을 식별하는 독립 도구다. 0045 기준 분류표는 팀 검토용 초안이며, 이 도구는 **공식 DB에 데이터를 반영하지 않는다**.
+로컬 공식 Catalog DB와 AWS 운영 RDS의 데이터 지문을 비교하고 기존 PK 기준 추가·수정 후보와 변경 컬럼을 식별하는 독립 도구다. 0045 기준 분류표는 팀 검토용 초안이다. 1~5단계는 공식 DB에 쓰지 않으며, 운영 반영은 6단계(`production.py`)의 미리보기 증빙·RDS 스냅샷·명시적 확인을 거친 경우에만 가능하다.
 
 ## 범위 및 안전장치
 
@@ -187,8 +187,39 @@ uv run --group data python -B ../../scripts/data/rds_sync/verify_match_identity_
 - 명시 ID INSERT를 사용하고, 양쪽 시퀀스의 다음 값 및 신규 ID를 바탕으로 목표 다음 값을 산출한다. 기존 시퀀스보다 낮추지 않고, 반영 후 최대 ID보다 크지 않으면 중단한다. 필요한 경우 트랜잭션 내 `ALTER SEQUENCE ... RESTART WITH`만 사용하며 미리보기·실반영에서 nextval/setval은 호출하지 않는다.
 - 시험 DB는 다른 사용자/직접 시퀀스 소비자가 없는 격리 환경이어야 한다. 롤백 후 기존 상태, 실반영 후 목표 다음 값과 다른 모든 시퀀스 보존을 확인한다. 운영 시퀀스 락·권한·캐시 및 실제 타입 계약 검증은 별도이며 이 실험을 운영에 사용하지 않는다.
 
+## 6단계: 운영 반영 (`production.py`)
+
+1~5단계의 계획·패키지·적용 로직을 공식 로컬 DB와 AWS RDS에 연결한다. AWS 자원은 이 도구가 만들지 않으며 담당자가 생성된 Job을 확인하고 `kubectl`로 실행한다.
+
+| 순서 | 명령 | 쓰기 |
+|---|---|---|
+| 1 | `snapshot.py local` / `aws-job` → `compare_manifests.py` | 없음 |
+| 2 | `row_plan.py scope` → `row_inventory.py local` / `aws-job` → `row_plan.py compare` | 없음 |
+| 3 | `production.py export-local` (공식 로컬 DB 읽기 전용, 계획된 행만 추출) | 없음 |
+| 4 | `production.py job --mode preview` → Job 실행 → `production.py extract` | 항상 롤백 |
+| 5 | RDS 수동 스냅샷 (`aws rds create-db-snapshot`, 상태 `available` 확인) | 백업 |
+| 6 | `production.py job --mode apply --preview-proof ... --rds-snapshot ... --confirm ...` → Job 실행 → `extract` | 커밋 |
+| 7 | 1번 재실행 → `DATA_PARITY` 확인 | 없음 |
+
+운영 전용 안전장치:
+
+- **운영 데이터 제외 비교**: 회원·주문 등 `preserve` 테이블과 그 소유 시퀀스는 운영 중 계속 바뀌므로 반영 전후 비교에서 제외한다. 대신 같은 트랜잭션 안에서 반영 전후 지문이 같음(이번 반영이 건드리지 않음)을 확인한다. 그 외 공통·시스템 데이터, 스키마, 마이그레이션, 확장, 시퀀스는 계획 시점과 정확히 같아야 한다.
+- **잠금**: advisory lock으로 동시 실행을 막고, 반영 대상 테이블만 `SHARE ROW EXCLUSIVE NOWAIT`(쓰기만 차단, 앱 조회는 유지, `lock_timeout` 5초)로 잠근다. 대상 테이블의 사용자 트리거는 차단한다.
+- **패키지 고정**: Job은 패키지 SHA-256을 환경변수로 고정하고, 패키지·scope·분류표를 다시 검증한다. 전체 계획 재계산(행 지문 포함)은 패키지 생성과 Job 생성 시 수행한다.
+- **적용 조건**: 같은 패키지의 성공한 미리보기 증빙, RDS 스냅샷 ID, 명시적 확인 문자열이 모두 있어야 apply Job을 만들 수 있다. 커밋 결과가 불확실하거나 사후 감사가 실패하면 재실행하지 않고 확인하도록 보고한다.
+- **캐시**: 커밋·독립 감사 후 API와 같은 방식으로 Redis의 `products:`, `looks`, `idol-looks` 캐시를 지운다. 실패하면 데이터는 유지하고 결과에 표시한다(최대 TTL 후 자연 갱신).
+- **비밀값**: `vishue-api` Secret의 `DATABASE_URL`·`REDIS_URL`만 참조하고 출력하지 않는다. RDS 호스트·DB 이름 검증, RDS CA `verify-full`, ServiceAccount 토큰 미마운트.
+
+운영 로직 격리 시험(공식 DB·AWS 미접속):
+
+```cmd
+uv run --group data python -B ../../scripts/data/rds_sync/verify_production_pg.py --output "%RLT%\fixture-production-proof.json"
+```
+
+AWS Job과 같은 `run_target`/`export_rows` 코드를 두 전용 시험 DB에서 실행해 미리보기 롤백, 공통 데이터 drift 차단, advisory lock 차단, 스냅샷 ID 없는 적용 거부, 운영 데이터 추가 중 적용 성공, 독립 감사, 캐시 삭제, 재실행 차단을 확인한다.
+
 ## 후속 작업
 
 - 분류표는 코드에서 확인한 저장 경로와 운영 주체의 리뷰가 필요하다. 새 Alembic revision이 추가되면 기존 테이블의 컬럼/소유권 변경도 검토한 뒤 분류표의 `reviewed_revision`을 갱신한다.
 - AI-Hub 원본·발췌·임베딩은 이용/공유 범위가 확인되기 전까지 원문 추출 및 자동 반영을 하지 않는다.
-- 3·4단계는 합성 DB용 package/preview/apply 경로이다. 실제 운영 테이블/컬럼의 export 승인, 작은 실제 변경분의 안전한 운영 preview/apply, FK·생성 컬럼·identity/sequence 및 운영 참조·동시성/캐시 검토는 후속 단계의 필수 선행 작업이다. 승인된 합성 시퀀스 RESTART 이외의 시퀀스 보정은 하지 않는다.
+- 운영 반영(6단계)은 반영 대상이 `candidate` 공통 데이터이고 삭제·PK 변경·지원하지 않는 타입·트리거가 없는 변경에 한한다. 그 외는 계속 중단된다. 시퀀스 보정은 검토된 `yt_oy_product_match` 하나만 허용한다.
