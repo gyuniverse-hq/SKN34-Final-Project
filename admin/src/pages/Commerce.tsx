@@ -4,6 +4,7 @@ import { Link, Route, Routes, useLocation, useParams, useSearchParams } from "re
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
 import type { Audit, Order, Page, Product, Staff, Status } from "../api/types";
+import { statusChangeLabel } from "../lib/koreanParticle";
 export const statusLabels: Record<Status, string> = {
   pending: "결제 대기",
   paid: "결제 완료",
@@ -160,7 +161,7 @@ export function OrderActions({
           key={s}
           onClick={() => (s === "canceled" ? setCancel(true) : onChange(s, ""))}
         >
-          {statusLabels[s]}로 변경
+          {statusChangeLabel(statusLabels[s])}
         </button>
       ))}
       {cancel && (
