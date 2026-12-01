@@ -491,7 +491,7 @@ cd backend/api && uv run ruff check . && uv run lint-imports && uv run pytest
 | **이홍규** | Planning · LLM Engineer | 기획·사용자 여정, 챗봇 Supervisor, 상품·성분 상담, AR 명령·ACK, LLM 평가 체계 | [@4hglee-ops](https://github.com/4hglee-ops) |
 | **황호순** | ML Engineer | 피부 분석 모델 학습·실험(NIA), ONNX 변환, 기기 내 추론, 피부 리포트·케어 추천 | [@Amber8800](https://github.com/Amber8800) |
 | **김현지** | Data Engineer | 올리브영·식약처·AI-Hub 수집·적재, 성분 매칭·검수, 카탈로그 서빙 | [@HJK013](https://github.com/HJK013) |
-| **전진영** | AR Engineer | AR 렌더러(9개 부위), 제형·조명·가림 처리, 오프라인 평가 하네스, 경쟁 AR 조사 | — |
+| **전진영** | AR Engineer | AR 렌더러(9개 부위), 제형·조명·가림 처리, 오프라인 평가 하네스, 경쟁 AR 조사 | [@msi67811-jpg](https://github.com/msi67811-jpg) |
 
 ### 📂 Repository & Documents
 

@@ -54,13 +54,14 @@ describe('validated look profiles', () => {
 describe('the Sullyoon video look finish', () => {
   it('paints the look colours, shapes and look-mode effects on a render copy only', () => {
     const rendered = videoLookMakeup(makeup, options);
-    expect(rendered.lip).toMatchObject({ hex: '#B85D68', texture: 'glossy', geometry: { centerHighlight: 0.14, overlip: 0.025 } });
+    expect(rendered.lip).toMatchObject({ hex: '#B46068', texture: 'glossy', geometry: { centerHighlight: 0.14 } });
+    expect(rendered.lip?.geometry?.overlip).toBeUndefined();
     expect(rendered.lip?.applicationProfile).toMatchObject({ material: { roughness: 0.14, specular: 1.35 } });
-    expect(rendered.lip?.applicationProfile).toMatchObject({ coverageMultiplier: 0.42, lipColor: 0.62, lipGradient: 0.65, lipGloss: 1.45 });
+    expect(rendered.lip?.applicationProfile).toMatchObject({ coverageMultiplier: 0.42, lipColor: 0.55, lipGradient: 0.65, lipGloss: 1.45 });
     expect(rendered.blush).toMatchObject({
-      hex: '#C3597D', geometry: { blushPlacement: 'side' }, applicationProfile: { softLight: 2.2, blushColor: 1.05, coverageMultiplier: 0.85 },
+      hex: '#C3597D', geometry: { blushPlacement: 'side' }, applicationProfile: { softLight: 1.8, blushColor: 0.8, coverageMultiplier: 0.6 },
     });
-    expect(rendered.foundation?.applicationProfile).toMatchObject({ skinEven: 1, skin: { tint: '#E8CDD4', tone: 0.2, clean: 0.3 } });
+    expect(rendered.foundation?.applicationProfile).toMatchObject({ skinEven: 1, skin: { tint: '#E2CACB', tone: 0.2, clean: 0.3 } });
     expect(rendered.foundation?.hex).toBe('#C5ADB4');
     expect(makeup.foundation?.hex).toBe('#F5DCCA');
     expect(makeup.lip).toEqual({ hex: '#E77671', intensity: 0.65, texture: 'glossy' });
@@ -156,17 +157,19 @@ describe('the Sullyoon video look finish', () => {
     const before = JSON.parse(JSON.stringify(full));
     const rendered = videoLookMakeup(full, { ...options, lookId: 'celebrity-n5otfjJSSQc' });
     expect(rendered.lip).toMatchObject({
-      hex: '#B87884',
-      geometry: { centerHighlight: 0.08, overlip: 0.03 },
-      applicationProfile: { lipGloss: 1, lipColor: 1, coverageMultiplier: 0.35 },
+      hex: '#C8868E',
+      geometry: { centerHighlight: 0.22 },
+      applicationProfile: { lipGloss: 1.5, lipColor: 1, coverageMultiplier: 0.35 },
     });
     expect(rendered.blush).toMatchObject({
-      hex: '#E06890',
-      geometry: { blushPlacement: 'apple', blushSize: 1.4 },
-      applicationProfile: { softLight: 3.3, blushColor: 1.1 },
+      hex: '#E8789A',
+      geometry: { blushPlacement: 'apple', blushSize: 1.9 },
+      applicationProfile: { softLight: 3.3, blushColor: 1.1, noseFlush: 0.7 },
     });
-    expect(rendered.eyeliner?.geometry).toMatchObject({ length: 0.14, angle: 8, linerLower: false });
-    expect(rendered.foundation?.applicationProfile).toMatchObject({ skinEven: 1, skinWide: 0.45, coverageMultiplier: 0.4 });
+    expect(rendered.eyeliner?.geometry).toMatchObject({ length: 0.14, angle: 8, linerLower: true });
+    expect(rendered.foundation?.applicationProfile).toMatchObject({
+      skinEven: 1, skinWide: 0.45, coverageMultiplier: 0.2, skin: { tint: '#F4D0DC' },
+    });
     expect(full).toEqual(before);
   });
 
@@ -200,16 +203,16 @@ describe('the Sullyoon video look finish', () => {
     const soft = videoLookMakeup(makeup, { ...options, strength: 0.5 });
     const bold = videoLookMakeup(makeup, { ...options, strength: 1.5 });
     expect(videoLookMakeup(makeup, { ...options, strength: 1 })).toEqual(videoLookMakeup(makeup, options));
-    expect(soft.blush?.applicationProfile?.coverageMultiplier).toBeCloseTo(0.425);
-    expect(soft.blush?.applicationProfile).toMatchObject({ softLight: 1.1, blushColor: 0.525 });
-    expect(bold.blush?.applicationProfile?.coverageMultiplier).toBeCloseTo(1.275);
-    expect(bold.blush?.applicationProfile?.softLight).toBeCloseTo(3.3);
-    expect(bold.blush?.applicationProfile?.blushColor).toBeCloseTo(1.575);
-    expect(bold.lip?.applicationProfile?.lipColor).toBeCloseTo(0.93);
+    expect(soft.blush?.applicationProfile?.coverageMultiplier).toBeCloseTo(0.3);
+    expect(soft.blush?.applicationProfile).toMatchObject({ softLight: 0.9, blushColor: 0.4 });
+    expect(bold.blush?.applicationProfile?.coverageMultiplier).toBeCloseTo(0.9);
+    expect(bold.blush?.applicationProfile?.softLight).toBeCloseTo(2.7);
+    expect(bold.blush?.applicationProfile?.blushColor).toBeCloseTo(1.2);
+    expect(bold.lip?.applicationProfile?.lipColor).toBeCloseTo(0.825);
     expect(bold.foundation?.applicationProfile?.skin?.tone).toBeCloseTo(0.3);
     expect(bold.foundation?.applicationProfile?.skin?.clean).toBeCloseTo(0.45);
     expect(bold.lip?.applicationProfile?.lipGradient).toBe(0.65);
-    expect(bold.lip?.hex).toBe('#B85D68');
+    expect(bold.lip?.hex).toBe('#B46068');
     expect(bold.blush?.geometry).toEqual(soft.blush?.geometry);
     // out-of-range and invalid values clamp to the slider range
     expect(scaleLookOverrides({ coverageMultiplier: 1, lipColor: 0.9 }, 99)).toEqual({ coverageMultiplier: 1.7, lipColor: 1 });
@@ -227,7 +230,7 @@ describe('the Sullyoon video look finish', () => {
         if (o?.softLight !== undefined) expect(o.softLight).toBeLessThanOrEqual(8);
         if (o?.glow !== undefined) expect(o.glow).toBeLessThanOrEqual(4);
         if (o?.coverageMultiplier !== undefined) expect(o.coverageMultiplier).toBeLessThanOrEqual(2);
-        for (const key of ['lipGradient', 'lashCurl', 'linerTaper', 'skinWide', 'underEyePearl', 'skinAdapt', 'skinWarmth', 'lightAdapt', 'toneMap'] as const) {
+        for (const key of ['lipGradient', 'lashCurl', 'linerTaper', 'skinWide', 'underEyePearl', 'skinAdapt', 'skinWarmth', 'lightAdapt', 'toneMap', 'noseFlush'] as const) {
           if (o?.[key] !== undefined) {
             expect(o[key]).toBeGreaterThanOrEqual(0);
             expect(o[key]).toBeLessThanOrEqual(1);
@@ -247,6 +250,15 @@ describe('the Sullyoon video look finish', () => {
         expect(o?.lightAdapt).toBeUndefined();
         expect(o?.toneMap).toBeUndefined();
       }
+    }
+  });
+});
+
+describe('video look lips settle onto the lip line (12-01)', () => {
+  it('no look style draws a fixed overlip', () => {
+    for (const look of Object.values(styles.VIDEO_LOOK_STYLES)) {
+      expect(look.lip?.geometry?.overlip).toBeUndefined();
+      expect(look.lip?.geometry?.peakOverdraw).toBeUndefined();
     }
   });
 });
