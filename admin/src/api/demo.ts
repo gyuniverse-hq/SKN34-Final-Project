@@ -75,12 +75,39 @@ export function demoResponse(path: string): unknown {
       arPaletteMode: "legacy",
       arPaletteExperiment: null,
       cartRecommendationExperiment: null,
+      fromAt: null,
+      toAt: null,
       counts: {
         recommendationImpressions: 12,
         skincareEvents: 4,
         cartRecommendationVisits: 2,
       },
     };
+  if (url.pathname === "/ops/experiments")
+    return {
+      arPaletteMode: "legacy",
+      arPaletteExperiment: "",
+      cartRecommendationExperiment: "",
+      source: "env",
+      updatedAt: null,
+    };
+  if (url.pathname === "/ops/skincare-serving")
+    return { configured: false, dataVersion: null, updatedHint: null, payloadKeys: [], payloadBytes: null };
+  if (url.pathname === "/ops/members-summary")
+    return {
+      membersTotal: 3,
+      termsVersion: "2026-11-27",
+      termsCurrent: 3,
+      termsOutdated: 0,
+      attendanceStamps: 1,
+      rewardCoupons: 0,
+      skinTrialRun: 1,
+      skinSubscriptionActive: 0,
+    };
+  if (url.pathname === "/ops/account-deletions")
+    return { pending: 0, inProgress: 0, retryRequired: 0, done: 0, recentErrors: [] };
+  if (url.pathname === "/staff") return { items: [] };
+  if (url.pathname === "/look-catalog") return { items: [], nextCursor: null };
   if (url.pathname === "/look-community") return [];
   if (url.pathname === "/ops/chatbot/model-usage") return { status: "unconfigured", usage: null };
   if (url.pathname === "/ops/chatbot")
@@ -100,12 +127,14 @@ export function demoResponse(path: string): unknown {
     return {
       env: "demo",
       adminEnabled: true,
-      alembicHead: "0036",
+      alembicHead: "0046",
       lipEvalDir: "runtime/lip-eval",
       lipEvalDirExists: false,
       llmConfigured: false,
       chatbotBaseUrl: null,
       corsOriginCount: 0,
+      mlflowUrl: null,
+      mlflowHint: "데모에서는 MLflow 링크가 없습니다.",
     };
   if (url.pathname === "/lip-eval/naturalness-criteria")
     return {

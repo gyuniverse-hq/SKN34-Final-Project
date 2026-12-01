@@ -11,6 +11,8 @@ const Chatbot = lazy(() => import("./pages/Ops").then(({ OpsChatbotPage }) => ({
 const System = lazy(() => import("./pages/Ops").then(({ OpsSystemPage }) => ({ default: OpsSystemPage })));
 const Dashboard = lazy(() => import("./pages/Dashboard"));
 const LookCommunity = lazy(() => import("./pages/LookCommunity"));
+const StaffPage = lazy(() => import("./pages/Staff"));
+const LookCatalog = lazy(() => import("./pages/LookCatalog"));
 
 const navigation = [
   { label: "운영 홈", links: [["", "대시보드"]] },
@@ -27,8 +29,16 @@ export function AdminWorkspace({ staff, basePath = "", shopPath, onSignOut }: {
 }) {
   const home = basePath || "/";
   const groups = staff.role === "admin"
-    ? [...navigation, { label: "변경 이력", links: [["audit", "감사 로그"]] }]
-    : navigation;
+    ? [
+        ...navigation,
+        { label: "콘텐츠", links: [["look-catalog", "룩 카탈로그"]] as [string, string][] },
+        { label: "권한", links: [["staff", "직원"]] as [string, string][] },
+        { label: "변경 이력", links: [["audit", "감사 로그"]] as [string, string][] },
+      ]
+    : [
+        ...navigation,
+        { label: "콘텐츠", links: [["look-catalog", "룩 카탈로그"]] as [string, string][] },
+      ];
   const [signOutBusy, setSignOutBusy] = useState(false);
   const [signOutFailed, setSignOutFailed] = useState(false);
 
@@ -86,6 +96,8 @@ export function AdminWorkspace({ staff, basePath = "", shopPath, onSignOut }: {
               <Route path="ops/recommendations" element={<Recommendations />} />
               <Route path="ops/chatbot" element={<Chatbot />} />
               <Route path="ops/system" element={<System />} />
+              <Route path="look-catalog" element={<LookCatalog />} />
+              {staff.role === "admin" && <Route path="staff" element={<StaffPage />} />}
               {staff.role === "admin" && <Route path="audit" element={<AuditLog />} />}
               {staff.role === "admin" && <Route path="look-community" element={<LookCommunity />} />}
               <Route path="*" element={<Navigate to={home} replace />} />

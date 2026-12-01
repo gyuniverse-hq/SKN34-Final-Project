@@ -128,3 +128,11 @@ export async function apiBlob(path: string): Promise<string> {
   const blob = await response.blob();
   return URL.createObjectURL(blob);
 }
+
+/** Authenticated text/CSV download. */
+export async function apiText(path: string): Promise<string> {
+  if (isDemo) {
+    return "metric,count,fromAt,toAt\nrecommendationImpressions,12,,\n";
+  }
+  return (await requestAdmin(path)).text();
+}
