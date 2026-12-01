@@ -42,6 +42,26 @@ async def model_usage(token: str) -> ModelUsage | None:
         raise ApiError(503, "Langfuse metrics unavailable", "metrics_unavailable") from None
 
 
+async def record_smoke(token: str) -> dict:
+    """Record one smoke traffic sample without calling the LLM."""
+    if not _token_matches(token.encode()):
+        raise ApiError(404, "Not found", "not_found")
+    try:
+        if (redis := get_redis()) is not None:
+            async with asyncio.timeout(1):
+                await record_chat_request(
+                    redis,
+                    minute=int(time.time() // 60),
+                    kind="smoke",
+                    status=200,
+                    latency_ms=1,
+                )
+            return {"ok": True}
+    except (RedisError, TimeoutError, ValueError, KeyError, RuntimeError):
+        pass
+    raise ApiError(503, "Chatbot metrics unavailable", "chatbot_metrics_unavailable")
+
+
 class ChatOpsMiddleware:
     def __init__(self, app: ASGIApp):
         self.app = app

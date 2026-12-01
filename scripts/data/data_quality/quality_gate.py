@@ -235,7 +235,7 @@ def check_evidence(evidence):
     )
 
 
-def review_changes(baseline, batch, validator=validate_product):
+def review_changes(baseline, batch, validator=validate_product, *, return_projection=False):
     """Project exact changes onto read-only input and inspect affected product aggregates."""
     index = index_baseline(baseline)
     require(
@@ -256,6 +256,7 @@ def review_changes(baseline, batch, validator=validate_product):
     findings = []
     planned = []
     affected = set()
+    search_affected = set()
     seen = set()
 
     def issue(severity, code, table, key, message, field=None):
@@ -314,6 +315,13 @@ def review_changes(baseline, batch, validator=validate_product):
                 continue
         expected[table][key] = row
         affected.add(key[0])
+        search_inputs = (
+            {"brand", "name", "name_ko", "description", "tags"}
+            if table == "products"
+            else {"name", "position"}
+        )
+        if operation == "insert" or fields & search_inputs:
+            search_affected.add(key[0])
         planned.append(
             {
                 "table": table,
@@ -375,7 +383,29 @@ def review_changes(baseline, batch, validator=validate_product):
                 problem["message"],
                 problem.get("field"),
             )
+        if not problems and pid in search_affected:
+            positions = [r["position"] for r in sorted_shades]
+            if len(positions) != len(set(positions)):
+                issue(
+                    "REVIEW",
+                    "search_projection_order_ambiguous",
+                    "products",
+                    key,
+                    "Shade positions are tied; do not invent a search ordering",
+                    "search_text",
+                )
+                continue
         if not problems and search_text is not None and search_text != product["search_text"]:
+            if pid not in search_affected:
+                issue(
+                    "REVIEW",
+                    "existing_search_projection_drift",
+                    "products",
+                    key,
+                    "Preexisting search projection differs; unrelated change will not fix it",
+                    "search_text",
+                )
+                continue
             derived.append(
                 {
                     "table": "products",
@@ -386,8 +416,9 @@ def review_changes(baseline, batch, validator=validate_product):
                     "note": "Expected existing catalog search projection; no write",
                 }
             )
+            expected["products"][key] = {**product, "search_text": search_text}
     counts = {s: sum(f["severity"] == s for f in findings) for s in ("ERROR", "REVIEW", "INFO")}
-    return {
+    report = {
         "version": VERSION,
         "ruleset": RULESET,
         "read_only": True,
@@ -411,6 +442,10 @@ def review_changes(baseline, batch, validator=validate_product):
         "findings": findings,
         "note": "Input-file validation only; not live DB evidence or approval to load.",
     }
+    if return_projection:
+        projected = {table: [rows[k] for k in sorted(rows)] for table, rows in expected.items()}
+        return report, {"format_version": VERSION, "tables": projected}
+    return report
 
 
 def main():
@@ -422,7 +457,7 @@ def main():
     require(not args.output.exists(), "Use a fresh output path")
     try:
         report = review_changes(load(args.baseline), load(args.batch))
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, TypeError, KeyError) as exc:
         report = {
             "version": VERSION,
             "ruleset": RULESET,
