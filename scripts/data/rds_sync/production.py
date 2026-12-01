@@ -654,7 +654,7 @@ async def export_local(a):
         port=15432,
         database=LOCAL_DB,
         user="vishue",
-        password=getpass.getpass("PostgreSQL password: "),
+        password=os.environ.get("PGPASSWORD") or getpass.getpass("PostgreSQL password: "),
         ssl="disable",
         server_settings=READ_SETTINGS,
         timeout=20,

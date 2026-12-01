@@ -187,6 +187,24 @@ uv run --group data python -B ../../scripts/data/rds_sync/verify_match_identity_
 - 명시 ID INSERT를 사용하고, 양쪽 시퀀스의 다음 값 및 신규 ID를 바탕으로 목표 다음 값을 산출한다. 기존 시퀀스보다 낮추지 않고, 반영 후 최대 ID보다 크지 않으면 중단한다. 필요한 경우 트랜잭션 내 `ALTER SEQUENCE ... RESTART WITH`만 사용하며 미리보기·실반영에서 nextval/setval은 호출하지 않는다.
 - 시험 DB는 다른 사용자/직접 시퀀스 소비자가 없는 격리 환경이어야 한다. 롤백 후 기존 상태, 실반영 후 목표 다음 값과 다른 모든 시퀀스 보존을 확인한다. 운영 시퀀스 락·권한·캐시 및 실제 타입 계약 검증은 별도이며 이 실험을 운영에 사용하지 않는다.
 
+## 한 번에 실행: `sync.py` (권장)
+
+아래 1~6단계를 명령 3개로 실행한다. 작업 폴더(`RLT`, 레포 밖)의 `rds-sync-runs/<회차 ID>/`에 회차의 모든 파일과 단계별 시간(`run.json`)을 남긴다. 로컬 DB 비밀번호는 명령마다 한 번만 묻고 프로세스 안에서만 사용한다.
+
+```cmd
+uv run --group data python ../../scripts/data/rds_sync/sync.py plan
+uv run --group data python ../../scripts/data/rds_sync/sync.py preview
+uv run --group data python ../../scripts/data/rds_sync/sync.py apply
+```
+
+| 명령 | 자동으로 하는 일 | 사람이 하는 일 |
+|---|---|---|
+| `plan` | 운영 API 이미지 digest 확인, 로컬 지문, AWS 지문 Job, 비교·scope, 로컬·AWS 행 지문, 변경 계획 | 계획(테이블별 추가·수정 건수, 바뀐 컬럼) 확인 |
+| `preview` | 공식 로컬 DB에서 패키지 생성, AWS 미리보기 Job(롤백), 증빙 검증 | 결과 확인 |
+| `apply` | RDS 스냅샷 생성·완료 대기, 적용 Job(커밋·독립 감사·캐시 삭제), 최종 로컬·AWS 재비교 | 확인 문자열 입력 |
+
+Job은 생성 → 성공/실패까지 대기 → 로그 저장 → 해당 회차 ConfigMap 삭제 순으로 처리한다(Job은 24시간 TTL). 공통 데이터 차이가 없으면 `plan`이 `NO_DATA_CHANGES`로 끝나고, 운영 API 이미지가 계획 이후 바뀌면 `preview`/`apply`가 중단된다. kubectl·kubeconfig 기본 경로는 `%USERPROFILE%\Downloads\kubectl-vishue.exe`, `%USERPROFILE%\.kube\vishue-shared-config`이며 옵션으로 바꿀 수 있다.
+
 ## 6단계: 운영 반영 (`production.py`)
 
 1~5단계의 계획·패키지·적용 로직을 공식 로컬 DB와 AWS RDS에 연결한다. AWS 자원은 이 도구가 만들지 않으며 담당자가 생성된 Job을 확인하고 `kubectl`로 실행한다.
