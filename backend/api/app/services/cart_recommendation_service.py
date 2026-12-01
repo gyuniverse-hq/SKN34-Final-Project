@@ -36,15 +36,21 @@ class CartRecommendationService:
         self.history = history
         self.settings = settings
 
+    async def _experiments(self):
+        from app.services.runtime_experiments import load_effective
+
+        return await load_effective(self.repo.db, self.settings)
+
     async def _enabled(self, owner):
-        return bool(
-            self.settings.cart_recommendation_experiment
-        ) and await self.history.recommended(owner)
+        effective = await self._experiments()
+        return bool(effective.cart_recommendation_experiment) and await self.history.recommended(
+            owner
+        )
 
     async def visit(self, owner, body):
         if not await self._enabled(owner):
             return None
-        experiment = self.settings.cart_recommendation_experiment
+        experiment = (await self._experiments()).cart_recommendation_experiment
         existing = await self.repo.lock_visit(body.cart_visit_id)
         if existing is not None:
             if existing.member_id != owner or existing.experiment != experiment:
@@ -142,7 +148,15 @@ class CartRecommendationService:
                 return matches[:5]
         _, ratings, activity = await ar.ranking_inputs(owner, zone, now)
         rows, personalized = score_inputs(zone, sorted(eligible), catalog, ratings, activity)
-        scores, _, policy = await score_palette(self.settings, owner, rows, personalized)
+        effective = await self._experiments()
+        scores, _, policy = await score_palette(
+            self.settings,
+            owner,
+            rows,
+            personalized,
+            mode=effective.ar_palette_mode,
+            experiment=effective.ar_palette_experiment or None,
+        )
         result = []
         for rank, key in enumerate(ranked_products(rows, scores, excluded), start):
             result.append((zone, key, rank, policy, None))
@@ -156,11 +170,13 @@ class CartRecommendationService:
 
     async def impression(self, owner, body):
         await self._require_enabled(owner)
-        return await self.repo.impression(owner, self.settings.cart_recommendation_experiment, body)
+        experiment = (await self._experiments()).cart_recommendation_experiment
+        return await self.repo.impression(owner, experiment, body)
 
     async def cart_add(self, owner, body):
         await self._require_enabled(owner)
-        await self.repo.cart_add(owner, self.settings.cart_recommendation_experiment, body)
+        experiment = (await self._experiments()).cart_recommendation_experiment
+        await self.repo.cart_add(owner, experiment, body)
 
 
 def get_cart_recommendations(session: AsyncSession = Depends(get_session)):

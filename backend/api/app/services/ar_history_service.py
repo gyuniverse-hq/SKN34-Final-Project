@@ -33,12 +33,14 @@ class ArHistoryService:
             raise ApiError(403, "Subscription required", "ar_recommendation_disabled")
         return await self.repo.palette_inputs(owner, zone)
 
-    @staticmethod
-    def ranking_enabled():
-        return get_settings().ar_palette_mode != "legacy"
+    async def ranking_enabled(self):
+        from app.services.runtime_experiments import load_effective
+
+        effective = await load_effective(self.repo.db, get_settings())
+        return effective.ar_palette_mode != "legacy"
 
     async def rank(self, owner, body):
-        if not self.ranking_enabled():
+        if not await self.ranking_enabled():
             raise ApiError(404, "AR server ranking is disabled", "ar_ranking_disabled")
         if not await self.recommended(owner):
             raise ApiError(403, "Subscription required", "ar_recommendation_disabled")

@@ -40,9 +40,12 @@ def model_scores(settings, rows, model_dir=None):
     return score_model(model, [row[1] for row in rows]), f"{prefix}-{version}"
 
 
-async def score_palette(settings, owner, rows, personalized):
-    mode = settings.ar_palette_mode
-    experiment = settings.ar_palette_experiment if mode == "experiment" else None
+async def score_palette(settings, owner, rows, personalized, *, mode=None, experiment=None):
+    mode = mode or settings.ar_palette_mode
+    if experiment is None:
+        experiment = settings.ar_palette_experiment if mode == "experiment" else None
+    elif mode != "experiment":
+        experiment = None
     if mode == "experiment" and not experiment:
         raise ApiError(503, "AR experiment is not configured", "ar_experiment_unavailable")
     arm = experiment_arm(experiment, owner) if experiment else "-"
@@ -85,14 +88,24 @@ class ArPaletteService:
         catalog = {key: shade for key, data in colors.items() if (shade := shade_features(*data))}
         order = [(item.product_id, item.shade_id) for item in body.shades]
         rows, personalized = score_inputs(body.makeup_zone, order, catalog, ratings, daily)
-        scores, strategy, policy = await score_palette(self.settings, owner, rows, personalized)
+        from app.services.runtime_experiments import load_effective
+
+        effective = await load_effective(self.repo.db, self.settings)
+        scores, strategy, policy = await score_palette(
+            self.settings,
+            owner,
+            rows,
+            personalized,
+            mode=effective.ar_palette_mode,
+            experiment=effective.ar_palette_experiment or None,
+        )
         selected = top_chips(rows, scores, personalized)
         candidates = [
             Candidate(candidate_id=uuid4(), product_id=key[0], shade_id=key[1])
             for key, _, _ in selected
         ]
         cart_candidates = None
-        if candidates and self.settings.cart_recommendation_experiment:
+        if candidates and effective.cart_recommendation_experiment:
             shown = {candidate.product_id for candidate in candidates}
             cart_candidates = [
                 list(key) for key in islice(ranked_products(rows, scores, shown), 10)
