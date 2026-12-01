@@ -8,7 +8,7 @@ import type { YoutubeVideo } from '@/types';
 
 export function openYoutubeVideo(videoId: string, startSeconds = 0) {
   const start = Number.isFinite(startSeconds) && startSeconds > 0 ? `&t=${Math.floor(startSeconds)}s` : '';
-  return WebBrowser.openBrowserAsync(`https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}${start}`);
+  return WebBrowser.openBrowserAsync(`https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}${start}`, { createTask: false });
 }
 
 export const VideoCard = memo(function VideoCard({ video }: { video: YoutubeVideo }) {
