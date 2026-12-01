@@ -1,6 +1,12 @@
 # AWS EKS (ap-northeast-2). See docs/DEPLOYMENT.md and ADR-0011 / ADR-0012.
 mlflow:
   enabled: true
+  resources:
+    requests:
+      cpu: 100m
+      memory: 768Mi
+    limits:
+      memory: 2Gi
 env: production
 
 admin:
@@ -20,6 +26,8 @@ api:
     ADMIN_LIP_EVAL_DIR: "/data/lip-eval"
     # In-cluster chatbot health for admin Ops (Phase B).
     CHATBOT_BASE_URL: "http://vishue-chatbot:8000"
+    # Langfuse Cloud project link on the admin Ops chatbot page.
+    ADMIN_LANGFUSE_PROJECT_URL: "https://cloud.langfuse.com/project/cmx1k59ue00f1ad0h47tjtxgk"
   persistence:
     lipEval:
       enabled: true
@@ -31,7 +39,7 @@ api:
 image:
   # Temporary cutover registry (ECR in the camp account). Switch back to GHCR after org push rights exist.
   registry: 027099020675.dkr.ecr.ap-northeast-2.amazonaws.com
-  tag: "sha-439e30f"
+  tag: "sha-d6d6b37"
   pullPolicy: IfNotPresent
 
 supabase:
@@ -59,7 +67,7 @@ gateway:
     certificateSecret: ""
 
 # Secrets come from AWS Secrets Manager through External Secrets Operator:
-#   vishue/production/api      {"DATABASE_URL": ..., "REDIS_URL": ..., "NAVER_*", "YOUTUBE_API_KEY", "SUPABASE_SECRET_KEY"}
-#   vishue/production/chatbot  {"REDIS_URL": ..., "LLM_API_KEY": ...}
+#   vishue/production/api      {"DATABASE_URL": ..., "REDIS_URL": ..., "CHATBOT_OPS_TOKEN": ..., "SUPABASE_SECRET_KEY", ...}
+#   vishue/production/chatbot  {"REDIS_URL": ..., "LLM_API_KEY": ..., "LANGFUSE_*": ..., "CHATBOT_OPS_TOKEN": ...}
 externalSecrets:
   enabled: true

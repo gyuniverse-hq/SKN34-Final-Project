@@ -94,6 +94,7 @@ describe("권한과 운영 화면", () => {
     expect(
       screen.queryByRole("button", { name: "배송 완료로 변경" }),
     ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "준비 중으로 변경" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "취소로 변경" }));
     expect(screen.getByRole("button", { name: "취소 확정" })).toBeDisabled();
     fireEvent.change(screen.getByLabelText("취소 사유"), {
