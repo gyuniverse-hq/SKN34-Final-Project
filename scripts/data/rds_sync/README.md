@@ -1,10 +1,10 @@
 # RDS Sync — 정합성 점검·변경 계획·격리 시험·운영 반영
 
-로컬 공식 Catalog DB와 AWS 운영 RDS의 데이터 지문을 비교하고 기존 PK 기준 추가·수정 후보와 변경 컬럼을 식별하는 독립 도구다. 0045 기준 분류표는 팀 검토용 초안이다. 1~5단계는 공식 DB에 쓰지 않으며, 운영 반영은 6단계(`production.py`)의 미리보기 증빙·RDS 스냅샷·명시적 확인을 거친 경우에만 가능하다.
+로컬 공식 Catalog DB와 AWS 운영 RDS의 데이터 지문을 비교하고 기존 PK 기준 추가·수정 후보와 변경 컬럼을 식별하는 독립 도구다. 0046 기준 분류표는 팀 검토용 초안이다. 1~5단계는 공식 DB에 쓰지 않으며, 운영 반영은 6단계(`production.py`)의 미리보기 증빙·RDS 스냅샷·명시적 확인을 거친 경우에만 가능하다.
 
 ## 범위 및 안전장치
 
-- `table_policy.json`: 0045의 106개 테이블을 명시적으로 분류. `candidate`는 비교 후보일 뿐 쓰기 승인 아님. `manual_review`는 혼합 소유권·이용 범위 등을 별도 확인해야 하는 데이터, `preserve`는 운영 데이터(결제 이력 `skin_subscription_checkouts` 포함), `check_only`는 시스템/이관 보관본이다.
+- `table_policy.json`: 0046의 107개 테이블을 명시적으로 분류. `candidate`는 비교 후보일 뿐 쓰기 승인 아님. `manual_review`는 혼합 소유권·이용 범위 등을 별도 확인해야 하는 데이터, `preserve`는 운영 데이터(결제 이력 `skin_subscription_checkouts`, 운영 설정 `admin_runtime_settings` 포함), `check_only`는 시스템/이관 보관본이다.
 - `snapshot.py`: 공식 로컬 DB 읽기 전용 지문 캡처, AWS 읽기 전용 Job 정의 **생성만**, 기존 Job 로그에서 manifest 추출. 실제 Job 실행·권한 확인은 담당자가 결정한다.
 - `db_cutover_manifest.py`: 기존 검증된 읽기 전용 수집기 재사용. 기존 지문 계산·비교 방식 유지, UTC 수집 시각(`captured_at`) 기록. PostgreSQL 내부 관계 종류(`relkind`)의 문자열 변환으로 드라이버 타입 오인 방지. 정렬한 행 SHA-256, 스키마, 시퀀스와 점검 메타데이터만 기록. 원문·개인 행 데이터·DB 비밀번호 출력/파일 저장 없음.
 - `compare_manifests.py`: 데이터·운영·시스템 차이를 분리 보고. 미분류/누락 테이블, 분류표 검토 revision 불일치, 스키마·버전·확장 차이를 차단한다. 시퀀스 차이는 별도 검토로 표시한다.

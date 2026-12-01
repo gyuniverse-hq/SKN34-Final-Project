@@ -1,7 +1,7 @@
 {
   "policy_version": 1,
   "schema": "public",
-  "reviewed_revision": "0045",
+  "reviewed_revision": "0046",
   "status": "draft_for_team_review_read_only",
   "groups": [
     {
@@ -9,7 +9,8 @@
       "treatment": "preserve",
       "reason": "운영 사용자·회원·결제·추천·평가·관리 기록. 0행이어도 보호 대상. look_posts는 마이그레이션 예시와 사용자 게시물이 섞이는 테이블이며 일반 동기화 금지.",
       "tables": [
-        "account_deletion_jobs", "admin_audit_log", "ar_activity_events",
+        "account_deletion_jobs", "admin_audit_log", "admin_runtime_settings",
+        "ar_activity_events",
         "ar_recommendation_candidates", "ar_recommendation_impressions", "ar_recommendation_requests",
         "cart_recommendation_impressions", "cart_recommendation_visits", "eval_runs",
         "lip_eval_slots", "look_post_reports", "look_post_votes", "look_posts", "members",
