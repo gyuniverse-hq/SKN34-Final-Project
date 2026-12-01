@@ -550,6 +550,91 @@ pre {
   display: inline-block;
   white-space: nowrap;
 }
+.panel.mlflow-panel {
+  margin-top: 12px;
+}
+.mlflow-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid #eee8ea;
+}
+.mlflow-panel-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.mlflow-panel-title h2 {
+  margin: 0;
+  font-size: 15px;
+  letter-spacing: -0.2px;
+}
+a.mlflow-open {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  padding: 7px 12px;
+  border: 1px solid #ded6d8;
+  border-radius: var(--control-radius);
+  background: #fff;
+  color: #6b414d;
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+}
+a.mlflow-open:hover {
+  background: #faf8f9;
+  text-decoration: none;
+}
+.mlflow-panel-copy {
+  margin: 0 0 12px;
+  color: #5c5457;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.mlflow-steps {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 8px;
+}
+.mlflow-steps li {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+  padding: 10px 12px;
+  border: 1px solid #eee8ea;
+  border-radius: 8px;
+  background: #faf8f9;
+  font-size: 13px;
+}
+.mlflow-steps li > span {
+  color: #8a6a74;
+  font-weight: 600;
+  font-size: 11px;
+  padding-top: 2px;
+}
+.mlflow-code {
+  display: block;
+  margin: 0;
+  padding: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  color: #2f2a2c;
+  background: transparent;
+  border: 0;
+}
+.mlflow-panel .admin-hint {
+  margin-top: 12px;
+}
 .ops-metrics .metric {
   min-width: 0;
   padding: 16px;

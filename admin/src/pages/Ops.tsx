@@ -313,16 +313,43 @@ export function OpsSystemPage() {
             </div>
             <div><dt>자연스러움 채점 모델</dt><dd>{q.data.llmConfigured ? "설정됨" : "API의 LLM 키와 모델 설정 필요"}</dd></div>
             <div><dt>웹 허용 주소</dt><dd>{q.data.corsOriginCount}개</dd></div>
-            <div>
-              <dt>MLflow</dt>
-              <dd>
-                {q.data.mlflowUrl
-                  ? <a href={q.data.mlflowUrl} target="_blank" rel="noopener noreferrer">{q.data.mlflowUrl} ↗</a>
-                  : q.data.mlflowHint || "미설정"}
-              </dd>
-            </div>
           </dl>
         </div>
+      )}
+      {q.data && (
+        <section className="panel mlflow-panel">
+          <div className="mlflow-panel-head">
+            <div className="mlflow-panel-title">
+              <h2>MLflow</h2>
+              <span className="badge">{q.data.mlflowUrl ? "링크 설정됨" : "클러스터 내부"}</span>
+            </div>
+            {q.data.mlflowUrl ? (
+              <a className="mlflow-open" href={q.data.mlflowUrl} target="_blank" rel="noopener noreferrer">
+                MLflow 열기 ↗
+              </a>
+            ) : null}
+          </div>
+          {q.data.mlflowUrl ? (
+            <p className="mlflow-panel-copy">설정된 주소로 실험 추적 UI에 연결합니다.</p>
+          ) : (
+            <>
+              <p className="mlflow-panel-copy">
+                운영 MLflow는 클러스터 안에서만 접근됩니다. 로컬에서 보려면 포트포워드 후 브라우저로 여세요.
+              </p>
+              <ol className="mlflow-steps">
+                <li>
+                  <span>터미널</span>
+                  <code className="mlflow-code">kubectl -n vishue port-forward svc/vishue-mlflow 5000:5000</code>
+                </li>
+                <li>
+                  <span>브라우저</span>
+                  <a href="http://127.0.0.1:5000" target="_blank" rel="noopener noreferrer">http://127.0.0.1:5000</a>
+                </li>
+              </ol>
+              <p className="admin-hint">상시 링크가 필요하면 API에 <code>ADMIN_MLFLOW_URL</code>을 넣으면 됩니다. 외부 공개 프록시는 기본으로 열지 않습니다.</p>
+            </>
+          )}
+        </section>
       )}
       <section className="panel">
         <h2>회원 요약</h2>
