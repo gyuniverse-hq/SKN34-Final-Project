@@ -6,6 +6,7 @@
 - batch: format_version=1, baseline_sha256, changes. 각 change는 table, operation(insert/update), key(PK 객체), values(컬럼 객체), evidence(null 또는 reference/note 객체)로 구성한다.
 - INSERT는 PK 및 search_text 이외의 모든 필드 명시, UPDATE는 변경하려는 필드만 명시. 생략은 유지, 명시 null은 값 변경이다. ID/삭제/운영 테이블/search_text 직접 변경 금지.
 - 상품/색상 조합의 예상 상태를 기존 Product, Shade, validate_catalog로 검증한다. search_text 예상 파생값의 전후 해시를 보고하며 값을 쓰지 않는다.
+- 검색에 영향을 주는 입력이 실제로 변경된 경우에만 search_text 파생값을 생성한다. 기존 불일치는 검토로만 보고하고 무관한 가격/위치 등 수정에 섞어서 보정하지 않는다. 색상 순서가 모호하면 파생값 적재를 중단한다.
 - ERROR(차단), REVIEW(실제 자료/출처의 사람 검토 필요), INFO(통계) 분리. 이미 있는 값과 완전히 같은 UPDATE는 no-op. 변경 제품 그룹에 있는 기존 오류는 검토 필요로 보고하고 현재 변경 대상이 만드는 오류는 차단한다. 기존 전체 데이터 품질 검증 통과를 의미하지 않는다.
 - 보고서는 입력/기준 해시, 영향 제품/키, 변경 필드, 검토 이유, 파생값 해시로 구성한다. 원본 상품값, 비공개 데이터, 비밀번호를 별도로 출력하지 않는다.
 
@@ -58,3 +59,67 @@ uv run python -B ../../scripts/data/data_quality/quality_gate.py --baseline "%RL
 ```
 
 PASS는 정의된 파일 검사 범위의 합격이며 적재 승인이 아니다. REVIEW_REQUIRED/BLOCKED는 종료 코드 2로 반환한다. 기존 보고서 파일을 덮어쓰지 않는다.
+
+## 영상·상품 매핑, 룩 및 영상 태그 품질 검증 (2단계)
+
+- `video_rules.py`: 연구 원본/언급, 확정 매칭, 명시 연결, 룩 공개 조건, 상품·색상 소속, AR 참조 및 현재 코드북의 태그 규칙을 검사한다.
+- `capture_video_baseline.py`: 필요한 열만 14개 카탈로그·참조 테이블에서 로컬 읽기 전용으로 수집한다. 기존 호수 resolver의 근거에 필요한 색상 이력도 포함한다. 코드북 해시, PK 및 투영 컬럼 목록을 기록한다.
+- `video_gate.py`: 1단계와 동일한 변경 입력 계약으로 예상 투영 상태를 구성하고 기존/신규 문제를 분리해 보고한다. 모든 의미적 변경은 REVIEW 대상이며 자동으로 매핑 또는 공개를 승인하지 않는다.
+- 원본 미확인 가격/옵션, 아직 등록되지 않은 영상 및 미서빙 상품 등 기존 공백을 임의 보정하지 않는다. 기존 미해결 참조를 보고하지만 별도 작업으로 보강하지 않는다.
+- 확정 원본 옵션에 대해 정확한 서빙 호수 또는 기존 코드가 사용하는 출처 기반 fallback을 확인한다. 최신 색상 값이 NULL이면 과거 값으로 대체하지 않으며, 미해결이면 오류 대신 검토로 보고한다.
+- 상품·색상·올리브영 참조 테이블은 이 단계에서 읽기 전용이다. 여러 도메인에 걸친 신규 상품+매핑은 향후 통합 계획에서 검증한다. 여기서 입력하는 행은 검사에 필요한 투영 필드이며 실제 적재에 필요한 전체 행이 아니다.
+
+### 로컬 영상 검증 기준 수집
+
+```cmd
+uv run --group data python -B ../../scripts/data/data_quality/capture_video_baseline.py --codebook seed\look_tag_codebook_v3.json --output "%RLT%\video-quality-local-baseline.json"
+```
+
+### 준비된 변경 계획 검사
+
+```cmd
+uv run python -B ../../scripts/data/data_quality/video_gate.py --baseline "%RLT%\video-quality-local-baseline.json" --codebook seed\look_tag_codebook_v3.json --batch "%RLT%\video-quality-changes.json" --output "%RLT%\video-quality-report.json"
+```
+
+검증 대상 및 기존 오류 수는 별도 보고된다. 실제 의미적 타당성 확인, 전체 원본 필드 검증, API resolver 결과의 사후 비교 및 로컬/운영 실제 적용은 후속 작업이다.
+
+## 화장 문제 해결 품질 검증 (3단계)
+
+- 0037의 6개 테이블 구조/참조, 출처 역할, 승인 필수 정보 및 실제 일반 상담 serving view의 조건을 검증한다.
+- 검수되지 않은 안전 관련 초안은 보존하며 자동 승인하지 않는다. 승인 상태, 출처·근거 조건에 따른 조회 가능 키의 예상 변화를 보고한다.
+- 영상 및 해결책 검증에서 공통 변경 투영·기준 지문·기존/신규 문제 비교·읽기 전용 수집 함수를 재사용한다.
+
+```cmd
+uv run --group data python -B ../../scripts/data/data_quality/capture_troubleshooting_baseline.py --output "%RLT%\troubleshooting-quality-local-baseline.json"
+```
+
+```cmd
+uv run python -B ../../scripts/data/data_quality/troubleshooting_gate.py --baseline "%RLT%\troubleshooting-quality-local-baseline.json" --batch "%RLT%\troubleshooting-quality-changes.json" --output "%RLT%\troubleshooting-quality-report.json"
+```
+
+실제 일반 상담 조회 뷰의 키 목록과 예측한 키가 일치하는지 확인한다. 값 내용의 전문가 검증이나 사용 승인, 실제 운영·로컬 적재는 제공하지 않는다.
+
+## 품질 검증 → 로컬 합성 적재 → RDS Sync 통합 시험
+
+```cmd
+uv run --group data python -B ../../scripts/data/data_quality/verify_catalog_ingest_pipeline_pg.py --output "%RLT%\quality-ingest-sync-fixture-proof.json"
+```
+
+- 실제 카탈로그 상품·색상 컬럼을 갖춘 전용 합성 PostgreSQL DB 두 개를 사용한다. 반드시 비어 있어야 한다.
+- 품질 보고서와 모든 검토 항목에 대한 명시적인 **합성 시험용** 판단 기록을 연결한다. 실제 출처의 사람 검수나 운영 승인을 대신하지 않는다.
+- 승인된 변경 패키지로 로컬 fixture 시험 반영·rollback, 명시된 증빙을 통한 fixture commit, 독립 감사 및 재실행 방지를 시험한다. 상품 검색 파생값도 함께 확인한다.
+- 합성 DB에만 추가한 제약조건을 위반하는 별도 시험으로 앞서 성공한 일부 변경까지 완전히 rollback되는지 검증한다.
+- 같은 로컬 fixture의 검증된 결과를 기존 RDS Sync 도구로 다른 전용 대상 fixture에 반영하고 보호 runtime/시퀀스 및 최종 데이터 일치를 검증한다.
+- 공식 로컬 DB·AWS 쓰기 기능은 활성화하지 않는다. 영상/룩/해결책 투영은 전체 적재 행이 아니므로 이 쓰기 경로에 바로 넣지 않는다.
+
+## 통합 품질 검증 (다중 데이터군 변경)
+
+```cmd
+uv run --group data python -B ../../scripts/data/data_quality/capture_combined_baseline.py --codebook seed\look_tag_codebook_v3.json --output "%RLT%\combined-quality-local-baseline.json"
+```
+
+```cmd
+uv run python -B ../../scripts/data/data_quality/combined_quality_gate.py --baseline "%RLT%\combined-quality-local-baseline.json" --batch "%RLT%\combined-quality-changes.json" --codebook seed\look_tag_codebook_v3.json --output "%RLT%\combined-quality-report.json"
+```
+
+세 도메인의 기준 데이터를 하나의 로컬 읽기 전용 트랜잭션으로 수집하고 공통 상품·호수 참조를 대조한다. 기존 변경 입력 형식으로 여러 도메인 변경을 제출하며, 상품·호수 예상 변경 결과를 영상 참조 검증에 연결한다. 예: 신규 서빙 상품과 원본/언급/매핑을 같은 회차에 검증. 불량 카탈로그가 포함되면 참조 검증을 승인하지 않는다. 이 경로는 품질 보고서이며 영상/해결책의 전체 행 적재 기능은 아니다.
