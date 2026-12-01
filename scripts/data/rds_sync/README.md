@@ -203,7 +203,7 @@ uv run --group data python ../../scripts/data/rds_sync/sync.py apply
 | `preview` | 공식 로컬 DB에서 패키지 생성, AWS 미리보기 Job(롤백), 증빙 검증 | 결과 확인 |
 | `apply` | RDS 스냅샷 생성·완료 대기, 적용 Job(커밋·독립 감사·캐시 삭제), 최종 로컬·AWS 재비교 | 확인 문자열 입력 |
 
-Job은 생성 → 성공/실패까지 대기 → 로그 저장 → 해당 회차 ConfigMap 삭제 순으로 처리한다(Job은 24시간 TTL). 공통 데이터 차이가 없으면 `plan`이 `NO_DATA_CHANGES`로 끝나고, 운영 API 이미지가 계획 이후 바뀌면 `preview`/`apply`가 중단된다. kubectl·kubeconfig 기본 경로는 `%USERPROFILE%\Downloads\kubectl-vishue.exe`, `%USERPROFILE%\.kube\vishue-shared-config`이며 옵션으로 바꿀 수 있다.
+Job은 생성 → 성공/실패까지 대기 → 로그 저장 → 해당 회차 ConfigMap 삭제 순으로 처리한다(Job은 24시간 TTL). `apply`가 만드는 RDS 스냅샷(`vishue-before-sync-<회차>`, 태그 `created-by=vishue-rds-sync`)은 72시간이 지나면 다음 `plan` 실행 때 자동 삭제된다. 바로 정리하려면 `sync.py cleanup`을 실행한다. 이 도구가 만든 이름의 수동 스냅샷만 대상이며, RDS 자동 백업(7일)은 건드리지 않는다. 공통 데이터 차이가 없으면 `plan`이 `NO_DATA_CHANGES`로 끝나고, 운영 API 이미지가 계획 이후 바뀌면 `preview`/`apply`가 중단된다. kubectl·kubeconfig 기본 경로는 `%USERPROFILE%\Downloads\kubectl-vishue.exe`, `%USERPROFILE%\.kube\vishue-shared-config`이며 옵션으로 바꿀 수 있다.
 
 ## 6단계: 운영 반영 (`production.py`)
 
@@ -222,6 +222,7 @@ Job은 생성 → 성공/실패까지 대기 → 로그 저장 → 해당 회차
 운영 전용 안전장치:
 
 - **운영 데이터 제외 비교**: 회원·주문 등 `preserve` 테이블과 그 소유 시퀀스는 운영 중 계속 바뀌므로 반영 전후 비교에서 제외한다. 대신 같은 트랜잭션 안에서 반영 전후 지문이 같음(이번 반영이 건드리지 않음)을 확인한다. 그 외 공통·시스템 데이터, 스키마, 마이그레이션, 확장, 시퀀스는 계획 시점과 정확히 같아야 한다.
+- **검사 범위**: 쓰기 전에는 전체 지문(공통·시스템 데이터, 스키마, 확장, 시퀀스)을 한 번 확인한다. 쓰기 후와 롤백·커밋 후 감사는 반영 대상 테이블과 운영 테이블, 스키마·버전·확장·시퀀스만 다시 계산한다. 대상 테이블의 트리거·rewrite rule·수정 컬럼을 참조하는 연쇄(ON UPDATE CASCADE/SET) FK가 있으면 시작 전에 중단하므로 다른 테이블은 이 트랜잭션으로 바뀔 수 없고, `sync.py apply` 마지막의 전체 로컬·AWS 비교가 한 번 더 확인한다.
 - **잠금**: advisory lock으로 동시 실행을 막고, 반영 대상 테이블만 `SHARE ROW EXCLUSIVE NOWAIT`(쓰기만 차단, 앱 조회는 유지, `lock_timeout` 5초)로 잠근다. 대상 테이블의 사용자 트리거는 차단한다.
 - **패키지 고정**: Job은 패키지 SHA-256을 환경변수로 고정하고, 패키지·scope·분류표를 다시 검증한다. 전체 계획 재계산(행 지문 포함)은 패키지 생성과 Job 생성 시 수행한다.
 - **적용 조건**: 같은 패키지의 성공한 미리보기 증빙, RDS 스냅샷 ID, 명시적 확인 문자열이 모두 있어야 apply Job을 만들 수 있다. 커밋 결과가 불확실하거나 사후 감사가 실패하면 재실행하지 않고 확인하도록 보고한다.

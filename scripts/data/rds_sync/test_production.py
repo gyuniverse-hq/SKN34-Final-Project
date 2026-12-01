@@ -16,6 +16,7 @@ from production import (
     CONFIRM_APPLY,
     END,
     assert_checked,
+    assert_partial,
     build_target_job,
     clear_caches,
     extract_proof,
@@ -107,6 +108,33 @@ class ScopedStateTests(unittest.TestCase):
         before["sequences"]["public.orphan_seq"] = {"last_value": 1, "is_called": True}
         with self.assertRaisesRegex(ValueError, "orphan_seq"):
             assert_checked(live, before, TINY_POLICY_MAP, OWNERS, "baseline")
+
+
+class PartialStateTests(unittest.TestCase):
+    def test_only_named_tables_and_global_state_are_compared(self):
+        expected = state()
+        live = state(members="m9", member_seq=7)
+        live["tables"].pop("public.alembic_version")  # not captured in a partial state
+        assert_partial(live, expected, ["public.products"], TINY_POLICY_MAP, OWNERS, "after")
+        with self.assertRaisesRegex(ValueError, "tables differ: public.products"):
+            assert_partial(
+                state(products="p1"),
+                expected,
+                ["public.products"],
+                TINY_POLICY_MAP,
+                OWNERS,
+                "after",
+            )
+
+    def test_schema_revision_and_data_sequences_still_checked(self):
+        for change in ("schema_fingerprints", "alembic_versions", "product_seq"):
+            live = state(product_seq=5) if change == "product_seq" else state()
+            if change == "schema_fingerprints":
+                live[change] = {"public": "s1"}
+            elif change == "alembic_versions":
+                live[change] = ["0047"]
+            with self.assertRaises(ValueError):
+                assert_partial(live, state(), ["public.products"], TINY_POLICY_MAP, OWNERS, "after")
 
 
 class ProofTests(unittest.TestCase):

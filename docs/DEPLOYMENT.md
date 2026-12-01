@@ -394,6 +394,15 @@ pwsh -File infra/scripts/resume-prod.ps1 -ScaleNodes -StartRds -Yes -GatewayUrl 
 
 마이그레이션은 배포 중에 이전 버전 Pod와 함께 돌아도 깨지지 않게 작성합니다(확장 → 배포 → 정리). dev(Render)에서 먼저 확인된 변경만 `main`으로 올립니다. 자세한 원칙은 [`ARCHITECTURE.md`의 운영 원칙](ARCHITECTURE.md#운영-원칙)을 참고하세요.
 
+### 데이터 반영 (RDS)
+
+이미지 배포는 코드와 스키마(Alembic)만 바꿉니다. 로컬 공식 DB에서 검수한 데이터를 운영 RDS에 반영할 때는 데이터 담당자가 `scripts/data/rds_sync/sync.py`(`plan` → `preview` → `apply`)를 실행합니다. 절차는 [`DATA.md` 3-2](DATA.md#3-2-로컬-공식-db--aws-운영-db-반영)를 참고하세요.
+
+- RDS는 프라이빗이라 도구가 `vishue` 네임스페이스에 임시 Job을 만들어 접속합니다(`vishue-api` Secret의 `DATABASE_URL`·`REDIS_URL` 참조, RDS CA 검증, ServiceAccount 토큰 미마운트). Job은 24시간 뒤 자동 삭제되고, 도구가 회차별 ConfigMap을 정리합니다.
+- 반영 Job은 대상 테이블의 쓰기만 잠시 막고 조회는 유지합니다. 회원·주문 등 운영 데이터는 건드리지 않습니다.
+- `apply`는 반영 전에 수동 RDS 스냅샷(`vishue-before-sync-<회차>`)을 만들고, 72시간이 지난 도구용 스냅샷은 다음 `plan` 실행 때 자동 삭제합니다(`sync.py cleanup`으로 즉시 정리 가능). 별도로 자동 백업(7일, 시점 복구)이 유지됩니다.
+- 새 마이그레이션이 배포되면 `table_policy.json`의 분류를 갱신하기 전까지 반영 도구가 진행을 멈춥니다. 반영 도중 배포가 일어나도 버전 확인에서 중단되므로, 큰 배포와 데이터 반영 시간이 겹치지 않게 공지합니다.
+
 ## 5. 문제가 생겼을 때 (운영)
 
 dev(Render)는 Render 대시보드의 서버별 **Logs** 탭에서 같은 JSON 로그를 봅니다.

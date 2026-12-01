@@ -153,11 +153,28 @@ uv run python -m app.jobs.seed_catalog fixtures/demo_catalog.json
 
 `fixtures/`는 `dev-data` 워크플로가 읽지 않으므로 dev·운영 DB에는 들어가지 않습니다. 실데이터를 넣으면 같은 명령에 `seed/catalog.json`을 쓰면 되고, 화면 코드는 바꾸지 않습니다.
 
+## 3-2. 로컬 공식 DB → AWS 운영 DB 반영
+
+검수가 끝난 데이터를 로컬 공식 DB(`vishue_db`)에 반영했다면, 같은 변경을 AWS 운영 DB에도 반영하고 양쪽이 같은지 확인해야 작업이 끝납니다. 이 반영은 `scripts/data/rds_sync/sync.py`로 합니다(데이터 담당자, `backend/api`에서 실행).
+
+```cmd
+uv run --group data python ../../scripts/data/rds_sync/sync.py plan
+uv run --group data python ../../scripts/data/rds_sync/sync.py preview
+uv run --group data python ../../scripts/data/rds_sync/sync.py apply
+```
+
+- `plan`: 로컬과 AWS의 데이터 지문을 비교해 바뀐 공통 데이터의 추가·수정 건수와 바뀐 컬럼을 보여줍니다. 차이가 없으면 `NO_DATA_CHANGES`로 끝납니다.
+- `preview`: 바뀐 행만 담은 패키지를 만들어 AWS에서 시험 반영한 뒤 항상 되돌립니다.
+- `apply`: 확인 문자열을 입력하면 RDS 스냅샷을 만든 뒤 반영·독립 감사·API 캐시 삭제·최종 비교까지 진행합니다.
+- 회원·주문 등 운영 중 생기는 데이터는 반영·비교에서 제외되어 그대로 보존됩니다. 삭제와 기본키 변경은 반영하지 않습니다.
+- 새 마이그레이션으로 테이블이 추가되면 `scripts/data/rds_sync/table_policy.json`에 분류(공통/운영/시스템)를 추가해야 도구가 진행됩니다.
+- 자세한 안전장치와 단계별 명령은 [`scripts/data/rds_sync/README.md`](../scripts/data/rds_sync/README.md)를 참고하세요.
+
 ## 4. 하지 말 것
 
 - **Supabase 화면에서 표를 직접 고치지 않습니다.** 다음에 시드가 돌 때 Git 파일 내용으로 다시 덮어써지고, 그사이에는 검사와 챗봇 복사도 일어나지 않습니다.
 - `auth`로 시작하는 표는 로그인 회원 정보입니다. 보기만 하고 건드리지 않습니다.
-- 운영(prod) DB에는 Git 병합만으로 데이터가 들어가지 않습니다. 운영 반영은 백엔드 담당자와 일정을 맞춰 진행합니다.
+- 운영(prod) DB에는 Git 병합만으로 데이터가 들어가지 않습니다. 운영 데이터 반영은 데이터 담당자가 위 3-2의 `sync.py`로 진행합니다. RDS에 직접 SQL로 쓰거나 테이블을 통째로 덮어쓰지 않습니다.
 
 ## 5. 크롤링 데이터
 

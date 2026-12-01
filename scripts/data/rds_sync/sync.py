@@ -24,7 +24,7 @@ import json
 import os
 import subprocess
 import time
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -50,6 +50,8 @@ PROFILE = "vishue-shared"
 CONTEXT = "vishue-shared"
 POLL_SECONDS = 5
 JOB_TIMEOUT = 1800
+SNAPSHOT_PREFIX = "vishue-before-sync-"
+SNAPSHOT_KEEP_HOURS = 72
 HOME = Path(os.environ.get("USERPROFILE") or Path.home())
 
 
@@ -210,6 +212,7 @@ def cmd_plan(a, cluster):
     r.folder.mkdir(parents=True, exist_ok=False)
     policy = load(POLICY)
     ask_password()
+    r.state["snapshot_cleanup"] = cleanup_snapshots()
     total = time.perf_counter()
     t = time.perf_counter()
     image = cluster.api_image()
@@ -333,6 +336,55 @@ def aws(*args):
     return done.stdout
 
 
+def expired_snapshots(described, now, hours=SNAPSHOT_KEEP_HOURS):
+    """Only this tool's manual snapshots of the VISHUE instance, older than ``hours``."""
+    cutoff = now - timedelta(hours=hours)
+    return sorted(
+        s["DBSnapshotIdentifier"]
+        for s in described.get("DBSnapshots", [])
+        if s.get("DBSnapshotIdentifier", "").startswith(SNAPSHOT_PREFIX)
+        and s.get("DBInstanceIdentifier") == DB_INSTANCE
+        and s.get("SnapshotType") == "manual"
+        and s.get("Status") == "available"
+        and datetime.fromisoformat(s["SnapshotCreateTime"]) < cutoff
+    )
+
+
+def cleanup_snapshots():
+    """Delete this tool's RDS snapshots older than 72 hours; report, never fail the round.
+
+    The live DB is untouched; RDS automated backups (7 days, point-in-time) remain.
+    """
+    try:
+        described = json.loads(
+            aws(
+                "rds",
+                "describe-db-snapshots",
+                "--db-instance-identifier",
+                DB_INSTANCE,
+                "--snapshot-type",
+                "manual",
+                "--output",
+                "json",
+            )
+        )
+        expired = expired_snapshots(described, datetime.now(UTC))
+        for snapshot_id in expired:
+            aws("rds", "delete-db-snapshot", "--db-snapshot-identifier", snapshot_id)
+            print(f"  deleted RDS snapshot older than {SNAPSHOT_KEEP_HOURS}h: {snapshot_id}")
+        return {"deleted": expired}
+    except (ValueError, KeyError) as exc:
+        print(f"  NOTE: old snapshot cleanup skipped ({str(exc)[:200]})")
+        return {"deleted": [], "error": str(exc)[:200]}
+
+
+def cmd_cleanup(a, cluster):
+    result = cleanup_snapshots()
+    if not result["deleted"] and "error" not in result:
+        print(f"No sync snapshots older than {SNAPSHOT_KEEP_HOURS}h.")
+    return 0 if "error" not in result else 2
+
+
 def cmd_apply(a, cluster):
     r = Round(a.workdir / "rds-sync-runs" / a.run) if a.run else latest_round(a.workdir)
     require(r.state.get("result") == "PREVIEW_VERIFIED", "Run preview first for this round")
@@ -355,6 +407,8 @@ def cmd_apply(a, cluster):
         DB_INSTANCE,
         "--db-snapshot-identifier",
         snapshot_id,
+        "--tags",
+        "Key=created-by,Value=vishue-rds-sync",
     )
     for attempt in range(4):  # each AWS CLI waiter call gives up after about 10 minutes
         try:
@@ -424,7 +478,7 @@ def cmd_apply(a, cluster):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("command", choices=["plan", "preview", "apply"])
+    p.add_argument("command", choices=["plan", "preview", "apply", "cleanup"])
     p.add_argument("--workdir", type=Path, default=Path(os.environ.get("RLT", ".")))
     p.add_argument("--run", help="round id (default: latest)")
     p.add_argument("--kubectl", type=Path, default=HOME / "Downloads" / "kubectl-vishue.exe")
@@ -442,7 +496,13 @@ def main():
     a.ca_template = a.ca_template or a.workdir / "vishue-parity-0044-20261127-job.json"
     require(a.ca_template.is_file(), f"RDS CA template not found: {a.ca_template}")
     cluster = Cluster(a)
-    return {"plan": cmd_plan, "preview": cmd_preview, "apply": cmd_apply}[a.command](a, cluster)
+    commands = {
+        "plan": cmd_plan,
+        "preview": cmd_preview,
+        "apply": cmd_apply,
+        "cleanup": cmd_cleanup,
+    }
+    return commands[a.command](a, cluster)
 
 
 if __name__ == "__main__":

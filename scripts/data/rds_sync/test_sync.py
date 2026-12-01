@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 
 from snapshot import JOB_NAME
-from sync import Round, latest_round, summarize_plan
+from sync import Round, expired_snapshots, latest_round, summarize_plan
 
 
 class SyncTests(unittest.TestCase):
@@ -48,6 +49,29 @@ class SyncTests(unittest.TestCase):
         line = summarize_plan(plan)[0]
         self.assertIn("UPDATE 2", line)
         self.assertIn("match_reason, oy_option_id", line)
+
+    def test_only_old_tool_snapshots_expire(self):
+        def snap(name, created, **kw):
+            return {
+                "DBSnapshotIdentifier": name,
+                "DBInstanceIdentifier": kw.get("db", "vishue-postgres"),
+                "SnapshotType": kw.get("kind", "manual"),
+                "Status": kw.get("status", "available"),
+                "SnapshotCreateTime": created,
+            }
+
+        now = datetime(2026, 12, 5, 0, 0, tzinfo=UTC)
+        described = {
+            "DBSnapshots": [
+                snap("vishue-before-sync-20261201-103728", "2026-12-01T01:46:00+00:00"),
+                snap("vishue-before-sync-20261204-090000", "2026-12-04T00:00:00+00:00"),
+                snap("vishue-manual-backup", "2026-11-01T00:00:00+00:00"),
+                snap("vishue-before-sync-other-db", "2026-11-01T00:00:00+00:00", db="other"),
+                snap("vishue-before-sync-creating", "2026-11-01T00:00:00+00:00", status="creating"),
+                snap("rds:vishue-before-sync-auto", "2026-11-01T00:00:00+00:00", kind="automated"),
+            ]
+        }
+        self.assertEqual(expired_snapshots(described, now), ["vishue-before-sync-20261201-103728"])
 
 
 if __name__ == "__main__":

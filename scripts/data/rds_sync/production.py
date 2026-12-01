@@ -91,10 +91,12 @@ READ_SETTINGS = {
 # --- state capture -----------------------------------------------------------------------
 
 
-async def capture_db_state(conn, actual_db, logical_db):
+async def capture_db_state(conn, actual_db, logical_db, only=None):
     """Same table/sequence fingerprints as db_cutover_manifest, inside the caller's transaction.
 
     Rows are hashed in PostgreSQL and streamed, so large tables do not load into memory.
+    ``only`` limits row hashing to the named tables; schema, revision, extensions and every
+    sequence are still captured.
     """
     require(conn.is_in_transaction(), "Expected explicit transaction")
     require(await conn.fetchval("SELECT current_database()") == actual_db, "Unexpected database")
@@ -110,6 +112,8 @@ async def capture_db_state(conn, actual_db, logical_db):
         FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
         WHERE n.nspname='public' AND c.relkind IN ('r','m') ORDER BY 1"""):
         name = "public." + t["relname"]
+        if only is not None and name not in only:
+            continue
         if t["relkind"] == "m" and not t["relispopulated"]:
             tables[name] = {"rows": None, "sha256": None, "materialized_view_populated": False}
             continue
@@ -199,6 +203,86 @@ def assert_checked(actual, expected_manifest, policy_map, owners, label):
             require(not diff, f"{label}: {field} differ: {', '.join(diff[:10])}")
         else:
             require(have[field] == want[field], f"{label}: {field} differs")
+
+
+def assert_partial(actual, expected_manifest, tables, policy_map, owners, label):
+    """Exact equality for the named tables plus schema, revision, extensions and sequences.
+
+    Used after the full baseline check: once the transaction starts writing, only the
+    target tables can change (no deletes, no PK changes, no triggers, rules or cascading
+    FKs on them), and the final local/AWS comparison re-checks everything afterwards.
+    """
+    runtime = runtime_tables(policy_map)
+    for field in (
+        "database",
+        "schemas",
+        "application_schema_candidates",
+        "alembic_versions",
+        "extensions",
+        "schema_fingerprints",
+    ):
+        require(actual[field] == expected_manifest[field], f"{label}: {field} differs")
+    diff = sorted(
+        t for t in tables if actual["tables"].get(t) != expected_manifest["tables"].get(t)
+    )
+    require(not diff, f"{label}: tables differ: {', '.join(diff[:10])}")
+    names = set(actual["sequences"]) | set(expected_manifest["sequences"])
+    seq_diff = sorted(
+        s
+        for s in names
+        if owners.get(s) not in runtime
+        and actual["sequences"].get(s) != expected_manifest["sequences"].get(s)
+    )
+    require(not seq_diff, f"{label}: sequences differ: {', '.join(seq_diff[:10])}")
+
+
+def runtime_part(state, policy_map, owners):
+    runtime = runtime_tables(policy_map)
+    return {
+        "tables": {t: v for t, v in state["tables"].items() if t in runtime},
+        "sequences": {s: v for s, v in state["sequences"].items() if owners.get(s) in runtime},
+    }
+
+
+async def guard_side_effects(conn, body):
+    """Reject anything that could make a target write change another table."""
+    names = [t.split(".", 1)[1] for t in body["execution_order"]]
+    triggers = await conn.fetchval(
+        """SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
+        JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='public' AND NOT t.tgisinternal AND c.relname = ANY($1::text[])""",
+        names,
+    )
+    require(triggers == 0, "User-defined trigger on a target table needs separate review")
+    rules = await conn.fetchval(
+        "SELECT count(*) FROM pg_rules WHERE schemaname='public' AND tablename = ANY($1::text[])",
+        names,
+    )
+    require(rules == 0, "Rewrite rule on a target table needs separate review")
+    for table in body["execution_order"]:
+        updated = {
+            c
+            for op in body["operations"][table]
+            if op["operation"] == "update"
+            for c in op["values"]
+        }
+        if not updated:
+            continue
+        cascading = {
+            r["attname"]
+            for r in await conn.fetch(
+                """SELECT a.attname FROM pg_constraint k
+                CROSS JOIN LATERAL unnest(k.confkey) AS u(attnum)
+                JOIN pg_attribute a ON a.attrelid=k.confrelid AND a.attnum=u.attnum
+                WHERE k.contype='f' AND k.confrelid=$1::text::regclass
+                AND k.confupdtype::text NOT IN ('a','r')""",
+                table,
+            )
+        }
+        require(
+            not cascading & updated,
+            f"Updated column is referenced by a cascading FK: {table}",
+        )
 
 
 # --- package ------------------------------------------------------------------------------
@@ -390,18 +474,13 @@ async def run_target(
             f"LOCK TABLE {', '.join(safe_table(t) for t in targets)} "
             "IN SHARE ROW EXCLUSIVE MODE NOWAIT"
         )
-        triggers = await conn.fetchval(
-            """SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
-            JOIN pg_namespace n ON n.oid=c.relnamespace
-            WHERE n.nspname='public' AND NOT t.tgisinternal AND c.relname = ANY($1::text[])""",
-            [t.split(".", 1)[1] for t in targets],
-        )
-        require(triggers == 0, "User-defined trigger on a target table needs separate review")
+        await guard_side_effects(conn, body)
         owners = await sequence_owners(conn)
+        # Full check once, before any write: nothing changed since the plan.
         current = await capture_db_state(conn, actual_db, logical)
         assert_checked(current, body["before"], policy_map, owners, "Target baseline")
         baseline_ok = True
-        _, runtime_before = split_state(current, policy_map, owners)
+        runtime_before = runtime_part(current, policy_map, owners)
         for t in targets:
             contract = await read_contract(conn, t)
             require(contract == body["contracts"][t], "Target column/PK/FK contract changed")
@@ -410,17 +489,22 @@ async def run_target(
             for op in body["operations"][t]:
                 await run_operation(conn, t, body["contracts"][t], op, require_target)
         await apply_sequence_plan(conn, body["sequence_plan"])
-        after = await capture_db_state(conn, actual_db, logical)
-        assert_checked(after, body["after"], policy_map, owners, "Expected state")
-        _, runtime_after = split_state(after, policy_map, owners)
-        require(runtime_after == runtime_before, "This transaction changed runtime data")
+        after = await capture_db_state(
+            conn, actual_db, logical, only=set(targets) | runtime_tables(policy_map)
+        )
+        assert_partial(after, body["after"], targets, policy_map, owners, "Expected state")
+        require(
+            runtime_part(after, policy_map, owners) == runtime_before,
+            "This transaction changed runtime data",
+        )
     except BaseException:
         await tx.rollback()
         if baseline_ok:
             async with conn.transaction(isolation="repeatable_read", readonly=True):
-                assert_checked(
-                    await capture_db_state(conn, actual_db, logical),
+                assert_partial(
+                    await capture_db_state(conn, actual_db, logical, only=set(targets)),
                     body["before"],
+                    targets,
                     policy_map,
                     owners,
                     "Rollback audit",
@@ -429,8 +513,8 @@ async def run_target(
     if not commit:
         await tx.rollback()
         async with conn.transaction(isolation="repeatable_read", readonly=True):
-            audit = await capture_db_state(conn, actual_db, logical)
-            assert_checked(audit, body["before"], policy_map, owners, "Rollback audit")
+            audit = await capture_db_state(conn, actual_db, logical, only=set(targets))
+            assert_partial(audit, body["before"], targets, policy_map, owners, "Rollback audit")
         return {**preview_proof(package, environment), "captured_at": audit["captured_at"]}
     try:
         await tx.commit()
@@ -449,8 +533,8 @@ async def run_target(
     }
     try:
         async with conn.transaction(isolation="repeatable_read", readonly=True):
-            audit = await capture_db_state(conn, actual_db, logical)
-            assert_checked(audit, body["after"], policy_map, owners, "Independent audit")
+            audit = await capture_db_state(conn, actual_db, logical, only=set(targets))
+            assert_partial(audit, body["after"], targets, policy_map, owners, "Independent audit")
         result["independent_audit_verified"] = True
         result["captured_at"] = audit["captured_at"]
     except BaseException as exc:

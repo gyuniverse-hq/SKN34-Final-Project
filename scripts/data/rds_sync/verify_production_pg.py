@@ -152,6 +152,26 @@ async def run(a):
             await holder.close()
         print("PASS: concurrent sync run blocked by advisory lock")
 
+        await dst.execute(
+            "CREATE RULE fixture_side_effect AS ON UPDATE TO public.products DO ALSO NOTIFY x"
+        )
+        await expect_failure(
+            run_target(
+                dst,
+                package,
+                scope,
+                POLICY,
+                commit=True,
+                proof=proof,
+                snapshot_id=SNAPSHOT_ID,
+                cache=FakeCache(),
+                **kwargs,
+            ),
+            "Rewrite rule",
+        )
+        await dst.execute("DROP RULE fixture_side_effect ON public.products")
+        print("PASS: rewrite rule on a target table blocks apply")
+
         await expect_failure(
             run_target(
                 dst,
