@@ -26,6 +26,8 @@ api:
     ADMIN_LIP_EVAL_DIR: "/data/lip-eval"
     # In-cluster chatbot health for admin Ops (Phase B).
     CHATBOT_BASE_URL: "http://vishue-chatbot:8000"
+    # Langfuse Cloud project link on the admin Ops chatbot page.
+    ADMIN_LANGFUSE_PROJECT_URL: "https://cloud.langfuse.com/project/cmx1k59ue00f1ad0h47tjtxgk"
   persistence:
     lipEval:
       enabled: true
@@ -65,7 +67,7 @@ gateway:
     certificateSecret: ""
 
 # Secrets come from AWS Secrets Manager through External Secrets Operator:
-#   vishue/production/api      {"DATABASE_URL": ..., "REDIS_URL": ..., "NAVER_*", "YOUTUBE_API_KEY", "SUPABASE_SECRET_KEY"}
-#   vishue/production/chatbot  {"REDIS_URL": ..., "LLM_API_KEY": ...}
+#   vishue/production/api      {"DATABASE_URL": ..., "REDIS_URL": ..., "CHATBOT_OPS_TOKEN": ..., "SUPABASE_SECRET_KEY", ...}
+#   vishue/production/chatbot  {"REDIS_URL": ..., "LLM_API_KEY": ..., "LANGFUSE_*": ..., "CHATBOT_OPS_TOKEN": ...}
 externalSecrets:
   enabled: true
