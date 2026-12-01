@@ -6,7 +6,13 @@ from sqlalchemy import func, select, text, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.models.admin import AdminAuditLogRow, EvalRunRow, ProductAdminStateRow, StaffRoleRow
+from app.models.admin import (
+    AdminAuditLogRow,
+    AdminRuntimeSettingsRow,
+    EvalRunRow,
+    ProductAdminStateRow,
+    StaffRoleRow,
+)
 from app.models.catalog import ProductRow
 from app.models.member import MemberRow
 from app.models.order import OrderRow
@@ -38,15 +44,46 @@ class AdminRepository:
     async def member_exists(self, user_id):
         return await self.session.get(MemberRow, user_id) is not None
 
-    async def set_role(self, user_id, role):
+    async def set_role(self, user_id, role, *, created_by=None):
         old = await self.role(user_id)
         if old:
             if role is None:
                 await self.session.delete(old)
             else:
                 old.role = role
+                if created_by is not None:
+                    old.created_by = created_by
         elif role:
-            self.session.add(StaffRoleRow(user_id=user_id, role=role, created_by=None))
+            self.session.add(StaffRoleRow(user_id=user_id, role=role, created_by=created_by))
+
+    async def list_staff(self):
+        return list(
+            await self.session.scalars(
+                select(StaffRoleRow).order_by(StaffRoleRow.created_at.desc(), StaffRoleRow.user_id)
+            )
+        )
+
+    async def count_admins(self) -> int:
+        return int(
+            await self.session.scalar(
+                select(func.count()).select_from(StaffRoleRow).where(StaffRoleRow.role == "admin")
+            )
+            or 0
+        )
+
+    async def runtime_setting(self, key: str) -> AdminRuntimeSettingsRow | None:
+        return await self.session.get(AdminRuntimeSettingsRow, key)
+
+    async def upsert_runtime_setting(self, key: str, value: dict, updated_by: str | None):
+        row = await self.runtime_setting(key)
+        if row:
+            row.value_json = value
+            row.updated_by = updated_by
+            row.updated_at = datetime.now(UTC)
+        else:
+            self.session.add(
+                AdminRuntimeSettingsRow(key=key, value_json=value, updated_by=updated_by)
+            )
 
     def audit(self, actor, action, target_type, target_id, before, after, request_id):
         self.session.add(
@@ -95,12 +132,23 @@ class AdminRepository:
             stmt = stmt.with_for_update()
         return await self.session.scalar(stmt.execution_options(populate_existing=True))
 
-    async def products(self, query, category, cursor, limit):
+    async def products(self, query, category, cursor, limit, *, visible: bool | None = None):
         stmt = select(ProductRow)
         if query:
             stmt = stmt.where(ProductRow.search_text.contains(query.lower(), autoescape=True))
         if category:
             stmt = stmt.where(ProductRow.category == category)
+        if visible is not None:
+            stmt = stmt.outerjoin(
+                ProductAdminStateRow, ProductAdminStateRow.product_id == ProductRow.id
+            )
+            if visible:
+                stmt = stmt.where(
+                    (ProductAdminStateRow.is_visible.is_(True))
+                    | (ProductAdminStateRow.product_id.is_(None))
+                )
+            else:
+                stmt = stmt.where(ProductAdminStateRow.is_visible.is_(False))
         if cursor:
             stmt = stmt.where(ProductRow.id > cursor)
         return list(await self.session.scalars(stmt.order_by(ProductRow.id).limit(limit + 1)))

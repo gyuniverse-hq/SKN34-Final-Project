@@ -29,6 +29,7 @@ admin_user = require_staff(("admin",))
 
 
 async def grant_role(user_id, role):
+    """CLI/operator entry. Prefer AdminStaffService for HTTP (audit actor = admin)."""
     from app.core.db import session_scope
 
     async with session_scope() as session:
@@ -39,5 +40,20 @@ async def grant_role(user_id, role):
                 raise ApiError(404, "Member must accept terms first", "not_found")
             previous = await repo.role(user_id)
             before = {"role": previous.role} if previous else None
-            await repo.set_role(user_id, role)
-            repo.audit(None, "staff_role", "staff", user_id, before, {"role": role}, "operator-job")
+            if (
+                previous
+                and previous.role == "admin"
+                and role != "admin"
+                and await repo.count_admins() <= 1
+            ):
+                raise ApiError(409, "Cannot remove the last admin", "last_admin")
+            await repo.set_role(user_id, role, created_by=None)
+            repo.audit(
+                None,
+                "staff_role_revoke" if role is None else "staff_role_grant",
+                "staff",
+                user_id,
+                before,
+                {"role": role},
+                "operator-job",
+            )

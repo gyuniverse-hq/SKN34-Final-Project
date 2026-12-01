@@ -21,7 +21,7 @@ async def status(
 ):
     enabled, recommendations = await service.access(user.id)
     result = {"enabled": enabled, "recommendations": recommendations}
-    if recommendations and service.ranking_enabled():
+    if recommendations and await service.ranking_enabled():
         result["serverRanking"] = True
     return result
 

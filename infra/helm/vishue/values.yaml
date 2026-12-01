@@ -53,6 +53,8 @@ api:
     LOG_LEVEL: INFO
     CATALOG_CACHE_SECONDS: "300"
     ADMIN_LANGFUSE_PROJECT_URL: ""
+    # Optional public/port-forward MLflow URL for admin Ops link. Empty shows kubectl hint.
+    ADMIN_MLFLOW_URL: ""
   # Lip-eval face refs (ADR-0013 eval-period exception). RWO PVC → one node; use RWX/EFS or
   # temporarily replicas=1 during the panel. Delete the PVC when tearing down the camp stack.
   persistence:

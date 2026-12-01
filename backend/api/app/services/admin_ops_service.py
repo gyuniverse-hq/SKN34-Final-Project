@@ -1,9 +1,14 @@
-"""Read-only admin Ops summaries (recommendations, chatbot probe, system)."""
+"""Admin Ops summaries and console actions (recommendations, chatbot, system, experiments)."""
 
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
+import json
 import re
+import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -13,20 +18,35 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
 from app.core.db import get_session
+from app.core.errors import ApiError
+from app.core.observability import request_id_var
+from app.models.account_deletion import AccountDeletionJobRow
 from app.models.cart_recommendation import CartRecommendationVisitRow
+from app.models.member import MemberRow
 from app.models.recommendation_feedback import (
     RecommendationImpressionRow,
     SkincareRecommendationEventRow,
 )
+from app.models.reward import RewardAttendanceRow, RewardCouponRow
+from app.models.skincare import SkincareServingRow
+from app.repositories.admin_repository import AdminRepository
 from app.schemas.admin import (
+    AccountDeletionSummary,
+    ChatbotSmokeResult,
+    MembersSummary,
     ModelUsage,
     OpsChatbot,
     OpsChatbotDependencies,
     OpsChatbotRuntime,
     OpsChatbotTraffic,
+    OpsExperiments,
+    OpsExperimentsPatch,
     OpsModelUsage,
     OpsProbe,
+    SkincareServingSummary,
 )
+from app.services.member_service import TERMS_VERSION
+from app.services.runtime_experiments import EXPERIMENTS_KEY, load_effective, merge
 
 
 def _optional_bool(value: object) -> bool | None:
@@ -49,31 +69,197 @@ def _langfuse_project_url(value: str | None) -> str | None:
     return None
 
 
+def _mlflow_url(value: str | None) -> str | None:
+    url = (value or "").strip().rstrip("/")
+    if re.fullmatch(r"https?://[A-Za-z0-9._:~%/?#\[\]@!$&'()*+,;=-]{1,300}", url):
+        return url
+    return None
+
+
+def _parse_bound(value: str | None, *, end: bool) -> datetime | None:
+    if not value:
+        return None
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ApiError(400, "Invalid datetime", "invalid_datetime") from exc
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=UTC)
+    if end and stamp.hour == 0 and stamp.minute == 0 and stamp.second == 0 and "T" not in value:
+        stamp = stamp.replace(hour=23, minute=59, second=59)
+    return stamp
+
+
 class AdminOpsService:
     def __init__(self, session: AsyncSession, settings: Settings):
         self.session = session
         self.settings = settings
+        self.repo = AdminRepository(session)
 
-    async def recommendations(self) -> dict:
-        impressions = await self.session.scalar(
-            select(func.count()).select_from(RecommendationImpressionRow)
-        )
-        skincare_events = await self.session.scalar(
-            select(func.count()).select_from(SkincareRecommendationEventRow)
-        )
-        cart_visits = await self.session.scalar(
-            select(func.count()).select_from(CartRecommendationVisitRow)
-        )
+    async def recommendations(self, from_at: str | None = None, to_at: str | None = None) -> dict:
+        start = _parse_bound(from_at, end=False)
+        end = _parse_bound(to_at, end=True)
+        if start and end and start > end:
+            raise ApiError(400, "from must be before to", "invalid_range")
+        effective = await load_effective(self.session, self.settings)
+
+        async def count(model, column):
+            stmt = select(func.count()).select_from(model)
+            if start is not None:
+                stmt = stmt.where(column >= start)
+            if end is not None:
+                stmt = stmt.where(column <= end)
+            return int(await self.session.scalar(stmt) or 0)
+
         return {
-            "arPaletteMode": self.settings.ar_palette_mode,
-            "arPaletteExperiment": self.settings.ar_palette_experiment or None,
-            "cartRecommendationExperiment": self.settings.cart_recommendation_experiment or None,
+            "arPaletteMode": effective.ar_palette_mode,
+            "arPaletteExperiment": effective.ar_palette_experiment or None,
+            "cartRecommendationExperiment": effective.cart_recommendation_experiment or None,
+            "fromAt": start,
+            "toAt": end,
             "counts": {
-                "recommendationImpressions": int(impressions or 0),
-                "skincareEvents": int(skincare_events or 0),
-                "cartRecommendationVisits": int(cart_visits or 0),
+                "recommendationImpressions": await count(
+                    RecommendationImpressionRow, RecommendationImpressionRow.occurred_at
+                ),
+                "skincareEvents": await count(
+                    SkincareRecommendationEventRow, SkincareRecommendationEventRow.occurred_at
+                ),
+                "cartRecommendationVisits": await count(
+                    CartRecommendationVisitRow, CartRecommendationVisitRow.created_at
+                ),
             },
         }
+
+    async def recommendations_csv(
+        self, from_at: str | None = None, to_at: str | None = None
+    ) -> str:
+        data = await self.recommendations(from_at, to_at)
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["metric", "count", "fromAt", "toAt"])
+        counts = data["counts"]
+        fr, to = from_at or "", to_at or ""
+        writer.writerow(["recommendationImpressions", counts["recommendationImpressions"], fr, to])
+        writer.writerow(["skincareEvents", counts["skincareEvents"], fr, to])
+        writer.writerow(["cartRecommendationVisits", counts["cartRecommendationVisits"], fr, to])
+        return buf.getvalue()
+
+    async def experiments(self) -> OpsExperiments:
+        effective = await load_effective(self.session, self.settings)
+        return OpsExperiments(
+            ar_palette_mode=effective.ar_palette_mode,
+            ar_palette_experiment=effective.ar_palette_experiment,
+            cart_recommendation_experiment=effective.cart_recommendation_experiment,
+            source=effective.source,
+            updated_at=effective.updated_at,
+        )
+
+    async def save_experiments(self, body: OpsExperimentsPatch, actor_id: str) -> OpsExperiments:
+        payload = {
+            "arPaletteMode": body.ar_palette_mode,
+            "arPaletteExperiment": body.ar_palette_experiment,
+            "cartRecommendationExperiment": body.cart_recommendation_experiment,
+        }
+        before = (await self.experiments()).model_dump(by_alias=True)
+        async with self.repo.transaction():
+            await self.repo.upsert_runtime_setting(EXPERIMENTS_KEY, payload, actor_id)
+            self.repo.audit(
+                actor_id,
+                "experiments_update",
+                "runtime_settings",
+                EXPERIMENTS_KEY,
+                before,
+                payload,
+                request_id_var.get() or "admin-console",
+            )
+        return await self.experiments()
+
+    async def skincare_serving(self) -> SkincareServingSummary:
+        row = await self.session.get(SkincareServingRow, 1)
+        if row is None:
+            return SkincareServingSummary(configured=False)
+        payload = row.payload if isinstance(row.payload, dict) else {}
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        return SkincareServingSummary(
+            configured=True,
+            data_version=row.data_version,
+            updated_hint=row.data_version,
+            payload_keys=sorted(str(k) for k in payload)[:40],
+            payload_bytes=len(raw),
+        )
+
+    async def members_summary(self) -> MembersSummary:
+        now = datetime.now(UTC)
+        members_total = int(
+            await self.session.scalar(select(func.count()).select_from(MemberRow)) or 0
+        )
+        terms_current = int(
+            await self.session.scalar(
+                select(func.count())
+                .select_from(MemberRow)
+                .where(MemberRow.terms_version == TERMS_VERSION)
+            )
+            or 0
+        )
+        attendance = int(
+            await self.session.scalar(select(func.count()).select_from(RewardAttendanceRow)) or 0
+        )
+        coupons = int(
+            await self.session.scalar(select(func.count()).select_from(RewardCouponRow)) or 0
+        )
+        trial = int(
+            await self.session.scalar(
+                select(func.count())
+                .select_from(MemberRow)
+                .where(MemberRow.skin_trial_run.is_not(None))
+            )
+            or 0
+        )
+        subscribed = int(
+            await self.session.scalar(
+                select(func.count())
+                .select_from(MemberRow)
+                .where(MemberRow.skin_subscription_until.is_not(None))
+                .where(MemberRow.skin_subscription_until > now)
+            )
+            or 0
+        )
+        return MembersSummary(
+            members_total=members_total,
+            terms_version=TERMS_VERSION,
+            terms_current=terms_current,
+            terms_outdated=max(0, members_total - terms_current),
+            attendance_stamps=attendance,
+            reward_coupons=coupons,
+            skin_trial_run=trial,
+            skin_subscription_active=subscribed,
+        )
+
+    async def account_deletion_summary(self) -> AccountDeletionSummary:
+        counts = {status: 0 for status in ("PENDING", "IN_PROGRESS", "RETRY_REQUIRED", "DONE")}
+        rows = await self.session.execute(
+            select(AccountDeletionJobRow.status, func.count()).group_by(
+                AccountDeletionJobRow.status
+            )
+        )
+        for status, count in rows:
+            if status in counts:
+                counts[status] = int(count)
+        errors = list(
+            await self.session.scalars(
+                select(AccountDeletionJobRow.error_code)
+                .where(AccountDeletionJobRow.error_code.is_not(None))
+                .order_by(AccountDeletionJobRow.updated_at.desc())
+                .limit(5)
+            )
+        )
+        return AccountDeletionSummary(
+            pending=counts["PENDING"],
+            in_progress=counts["IN_PROGRESS"],
+            retry_required=counts["RETRY_REQUIRED"],
+            done=counts["DONE"],
+            recent_errors=[code for code in errors if code][:5],
+        )
 
     def _chatbot_base(self) -> str | None:
         base = (self.settings.chatbot_base_url or "").strip().rstrip("/")
@@ -159,6 +345,36 @@ class AdminOpsService:
             langfuse_project_url=project_url,
         )
 
+    async def chatbot_smoke(self) -> ChatbotSmokeResult:
+        base = self._chatbot_base()
+        token = self.settings.chatbot_ops_token
+        if not base or not token:
+            return ChatbotSmokeResult(
+                ok=False,
+                detail="CHATBOT_BASE_URL과 CHATBOT_OPS_TOKEN이 필요합니다.",
+            )
+        started = time.perf_counter()
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.post(
+                    f"{base}/internal/chat-ops/smoke",
+                    headers={"X-Chatbot-Ops-Token": token.get_secret_value()},
+                )
+            latency = round((time.perf_counter() - started) * 1000)
+            if response.is_success:
+                return ChatbotSmokeResult(ok=True, status=response.status_code, latency_ms=latency)
+            return ChatbotSmokeResult(
+                ok=False,
+                status=response.status_code,
+                latency_ms=latency,
+                detail="스모크 엔드포인트가 실패했습니다.",
+            )
+        except httpx.HTTPError:
+            return ChatbotSmokeResult(
+                ok=False,
+                detail="챗봇에 연결하지 못했습니다. CHATBOT_BASE_URL을 확인하세요.",
+            )
+
     async def system(self) -> dict:
         lip = Path(self.settings.admin_lip_eval_dir)
         version = None
@@ -169,6 +385,7 @@ class AdminOpsService:
         except Exception:
             version = None
         lip_exists = await asyncio.to_thread(lip.is_dir)
+        mlflow = _mlflow_url(self.settings.admin_mlflow_url)
         return {
             "env": self.settings.env,
             "adminEnabled": self.settings.admin_enabled,
@@ -180,6 +397,15 @@ class AdminOpsService:
             ),
             "chatbotBaseUrl": self.settings.chatbot_base_url,
             "corsOriginCount": len(self.settings.cors_origins),
+            "mlflowUrl": mlflow,
+            "mlflowHint": None
+            if mlflow
+            else (
+                "클러스터 내부 전용입니다. 로컬에서 "
+                "kubectl -n vishue port-forward svc/vishue-mlflow 5000:5000 "
+                "후 http://127.0.0.1:5000 을 여세요. "
+                "ADMIN_MLFLOW_URL로 링크를 노출할 수 있습니다."
+            ),
         }
 
     async def _probe(self, client: httpx.AsyncClient, url: str) -> tuple[OpsProbe, dict | None]:
@@ -216,3 +442,7 @@ def get_admin_ops_service(
     session: AsyncSession = Depends(get_session),
 ) -> AdminOpsService:
     return AdminOpsService(session, get_settings())
+
+
+# Silence unused import when merge is only used in tests via runtime_experiments.
+_ = merge

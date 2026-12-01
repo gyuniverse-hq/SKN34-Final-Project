@@ -1,32 +1,50 @@
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Query, UploadFile
-from fastapi.responses import Response
+from fastapi.responses import PlainTextResponse, Response
 
 from app.schemas.admin import (
+    AccountDeletionSummary,
     AdminStatePatch,
     AuditResponse,
+    ChatbotSmokeResult,
     EvalCreate,
     EvalList,
     EvalResponse,
     LipEvalProduct,
     LipEvalProductList,
     LipTriadEvalResponse,
+    LookCatalogItem,
+    LookCatalogPage,
+    LookCatalogPatch,
+    MembersSummary,
     NaturalnessCriteriaResponse,
     OpsChatbot,
+    OpsExperiments,
+    OpsExperimentsPatch,
     OpsModelUsage,
     OpsRecommendations,
     OpsSystem,
     OrderResponse,
     Page,
+    ProductBulkResult,
+    ProductBulkVisibility,
     ProductResponse,
+    SkincareServingSummary,
+    StaffListResponse,
     StaffResponse,
+    StaffRoleBody,
     Status,
     StatusChange,
 )
 from app.services.admin_auth_service import admin_user, staff_user
+from app.services.admin_look_catalog_service import (
+    AdminLookCatalogService,
+    get_admin_look_catalog_service,
+)
 from app.services.admin_ops_service import AdminOpsService, get_admin_ops_service
 from app.services.admin_service import AdminService, get_admin_service
+from app.services.admin_staff_service import AdminStaffService, get_admin_staff_service
 from app.services.lip_eval_panel_service import LipEvalPanelService, get_lip_eval_panel_service
 from app.services.lip_triad_eval_service import LipTriadEvalService, get_lip_triad_eval_service
 from app.services.naturalness_criteria_service import get_naturalness_criteria
@@ -37,6 +55,35 @@ router = APIRouter(prefix="/api/admin", tags=["admin"])
 @router.get("/me", response_model=StaffResponse)
 async def me(user=Depends(staff_user)):
     return user
+
+
+@router.get("/staff", response_model=StaffListResponse)
+async def staff_list(
+    user=Depends(admin_user),
+    service: AdminStaffService = Depends(get_admin_staff_service),
+):
+    return StaffListResponse(items=await service.list_staff())
+
+
+@router.put("/staff/{user_id}", response_model=StaffResponse)
+async def staff_grant(
+    user_id: str,
+    body: StaffRoleBody,
+    user=Depends(admin_user),
+    service: AdminStaffService = Depends(get_admin_staff_service),
+):
+    item = await service.set_role(user_id, body.role, user)
+    return StaffResponse(user_id=item.user_id, email=None, role=item.role)
+
+
+@router.delete("/staff/{user_id}", status_code=204)
+async def staff_revoke(
+    user_id: str,
+    user=Depends(admin_user),
+    service: AdminStaffService = Depends(get_admin_staff_service),
+):
+    await service.set_role(user_id, None, user)
+    return Response(status_code=204)
 
 
 @router.get("/audit-log", response_model=Page[AuditResponse])
@@ -81,12 +128,22 @@ async def status_change(
 async def products(
     query: str = Query("", max_length=100),
     category: str | None = None,
+    visible: bool | None = None,
     cursor: str | None = Query(None, max_length=64),
     limit: int = Query(30, ge=1, le=100),
     user=Depends(staff_user),
     service: AdminService = Depends(get_admin_service),
 ):
-    return await service.products(query, category, cursor, limit)
+    return await service.products(query, category, cursor, limit, visible=visible)
+
+
+@router.post("/products/bulk-visibility", response_model=ProductBulkResult)
+async def products_bulk_visibility(
+    body: ProductBulkVisibility,
+    user=Depends(admin_user),
+    service: AdminService = Depends(get_admin_service),
+):
+    return await service.bulk_visibility(body.product_ids, body.is_visible, user["userId"])
 
 
 @router.get("/products/{ident}", response_model=ProductResponse)
@@ -206,10 +263,88 @@ async def lip_eval_image(
 
 @router.get("/ops/recommendations", response_model=OpsRecommendations)
 async def ops_recommendations(
+    from_at: str | None = Query(None, alias="from"),
+    to_at: str | None = Query(None, alias="to"),
     user=Depends(staff_user),
     service: AdminOpsService = Depends(get_admin_ops_service),
 ):
-    return await service.recommendations()
+    return await service.recommendations(from_at, to_at)
+
+
+@router.get("/ops/recommendations.csv")
+async def ops_recommendations_csv(
+    from_at: str | None = Query(None, alias="from"),
+    to_at: str | None = Query(None, alias="to"),
+    user=Depends(staff_user),
+    service: AdminOpsService = Depends(get_admin_ops_service),
+):
+    body = await service.recommendations_csv(from_at, to_at)
+    return PlainTextResponse(body, media_type="text/csv; charset=utf-8")
+
+
+@router.get("/ops/experiments", response_model=OpsExperiments)
+async def ops_experiments(
+    user=Depends(staff_user),
+    service: AdminOpsService = Depends(get_admin_ops_service),
+):
+    return await service.experiments()
+
+
+@router.put("/ops/experiments", response_model=OpsExperiments)
+async def ops_experiments_put(
+    body: OpsExperimentsPatch,
+    user=Depends(admin_user),
+    service: AdminOpsService = Depends(get_admin_ops_service),
+):
+    return await service.save_experiments(body, user["userId"])
+
+
+@router.get("/ops/skincare-serving", response_model=SkincareServingSummary)
+async def ops_skincare_serving(
+    user=Depends(staff_user),
+    service: AdminOpsService = Depends(get_admin_ops_service),
+):
+    return await service.skincare_serving()
+
+
+@router.get("/ops/members-summary", response_model=MembersSummary)
+async def ops_members_summary(
+    user=Depends(staff_user),
+    service: AdminOpsService = Depends(get_admin_ops_service),
+):
+    return await service.members_summary()
+
+
+@router.get("/ops/account-deletions", response_model=AccountDeletionSummary)
+async def ops_account_deletions(
+    user=Depends(staff_user),
+    service: AdminOpsService = Depends(get_admin_ops_service),
+):
+    return await service.account_deletion_summary()
+
+
+@router.get("/look-catalog", response_model=LookCatalogPage)
+async def look_catalog(
+    published: bool | None = None,
+    look_type: str | None = Query(None, alias="lookType"),
+    cursor: str | None = Query(None, max_length=64),
+    limit: int = Query(30, ge=1, le=100),
+    user=Depends(staff_user),
+    service: AdminLookCatalogService = Depends(get_admin_look_catalog_service),
+):
+    return await service.list_looks(
+        published=published, look_type=look_type, cursor=cursor, limit=limit
+    )
+
+
+@router.patch("/look-catalog/{look_id}", response_model=LookCatalogItem)
+async def look_catalog_patch(
+    look_id: str,
+    body: LookCatalogPatch,
+    user=Depends(admin_user),
+    service: AdminLookCatalogService = Depends(get_admin_look_catalog_service),
+):
+    return await service.patch(look_id, body, user["userId"])
 
 
 @router.get("/ops/chatbot", response_model=OpsChatbot)
@@ -226,6 +361,14 @@ async def chatbot_model_usage(
     service: AdminOpsService = Depends(get_admin_ops_service),
 ):
     return await service.model_usage()
+
+
+@router.post("/ops/chatbot/smoke", response_model=ChatbotSmokeResult)
+async def chatbot_smoke(
+    user=Depends(admin_user),
+    service: AdminOpsService = Depends(get_admin_ops_service),
+):
+    return await service.chatbot_smoke()
 
 
 @router.get("/ops/system", response_model=OpsSystem)
