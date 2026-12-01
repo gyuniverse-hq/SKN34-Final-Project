@@ -90,7 +90,7 @@ class ArPaletteService:
         rows, personalized = score_inputs(body.makeup_zone, order, catalog, ratings, daily)
         from app.services.runtime_experiments import load_effective
 
-        effective = await load_effective(self.repo.db, self.settings)
+        effective = await load_effective(getattr(self.repo, "db", None), self.settings)
         scores, strategy, policy = await score_palette(
             self.settings,
             owner,

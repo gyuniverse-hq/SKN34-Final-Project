@@ -39,7 +39,7 @@ class CartRecommendationService:
     async def _experiments(self):
         from app.services.runtime_experiments import load_effective
 
-        return await load_effective(self.repo.db, self.settings)
+        return await load_effective(getattr(self.repo, "db", None), self.settings)
 
     async def _enabled(self, owner):
         effective = await self._experiments()

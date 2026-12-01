@@ -36,7 +36,7 @@ class ArHistoryService:
     async def ranking_enabled(self):
         from app.services.runtime_experiments import load_effective
 
-        effective = await load_effective(self.repo.db, get_settings())
+        effective = await load_effective(getattr(self.repo, "db", None), get_settings())
         return effective.ar_palette_mode != "legacy"
 
     async def rank(self, owner, body):
