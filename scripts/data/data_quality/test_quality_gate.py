@@ -187,6 +187,7 @@ class GateTests(unittest.TestCase):
 
     def test_captured_storage_and_fk_drift_block(self):
         base = baseline()
+        base["tables"]["products"][0]["search_text"] = "Red"
         contracts = {}
         for table, pk in (("products", ["id"]), ("shades", ["product_id", "id"])):
             types, nullable = storage_types(table)
@@ -240,6 +241,33 @@ class GateTests(unittest.TestCase):
         wrong["capture"]["table_contract"]["shades"]["constraints"].pop()
         with self.assertRaisesRegex(ValueError, "changed constraint"):
             self.inspect(wrong, row)
+
+    def test_unrelated_price_change_does_not_fix_preexisting_search_value(self):
+        base = baseline()
+        row = change("products", "update", {"id": "p1"}, {"price_krw": 11000})
+        report, after = review_changes(
+            base, batch(base, row), synthetic_validator, return_projection=True
+        )
+        self.assertEqual(report["derived_projection"], [])
+        self.assertEqual(
+            after["tables"]["products"][0]["search_text"],
+            base["tables"]["products"][0]["search_text"],
+        )
+        self.assertIn("existing_search_projection_drift", {f["code"] for f in report["findings"]})
+
+    def test_tied_shade_positions_do_not_create_new_search_order(self):
+        base = baseline()
+        base["tables"]["shades"].append(shade("p1", "s2"))
+        row = change("shades", "update", {"product_id": "p1", "id": "s1"}, {"name": "Coral"})
+        report, after = review_changes(
+            base, batch(base, row), synthetic_validator, return_projection=True
+        )
+        self.assertEqual(report["derived_projection"], [])
+        self.assertIn("search_projection_order_ambiguous", {f["code"] for f in report["findings"]})
+        self.assertEqual(
+            after["tables"]["products"][0]["search_text"],
+            base["tables"]["products"][0]["search_text"],
+        )
 
 
 if __name__ == "__main__":

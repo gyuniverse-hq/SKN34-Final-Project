@@ -17,7 +17,7 @@ CODEBOOK = build_codebook(
 
 def fixture():
     data = {table: [] for table in PROJECTION}
-    data["products"] = [{"id": "oy-a1"}]
+    data["products"] = [{"id": "oy-a1", "tags": []}]
     data["shades"] = [
         {
             "product_id": "oy-a1",
@@ -171,6 +171,14 @@ class VideoRulesTests(unittest.TestCase):
         self.assertEqual(
             [(r["severity"], r["code"]) for r in rows], [("REVIEW", "unresolved_confirmed_shade")]
         )
+
+    def test_same_id_serving_requires_youtube_tag(self):
+        data = fixture()
+        data["raw_yt_product"].append({**data["raw_yt_product"][0], "yt_product_id": "yt-new"})
+        data["products"].append({"id": "yt-new", "tags": []})
+        self.assertIn("direct_serving_tag", self.codes(data))
+        data["products"][-1]["tags"] = ["youtube"]
+        self.assertNotIn("direct_serving_tag", self.codes(data))
 
     def test_double_confirmed_and_duplicate_business_key(self):
         data = fixture()

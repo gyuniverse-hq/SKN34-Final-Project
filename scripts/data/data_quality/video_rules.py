@@ -14,7 +14,7 @@ YOUTUBE_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 MATCH_STATUSES = {"candidate", "confirmed", "rejected", "needs_review"}
 LINK_TYPES = {"direct", "merged", "split", "corrected"}
 PROJECTION = {
-    "products": ("id",),
+    "products": ("id", "tags"),
     "shades": ("product_id", "id", "name", "hex", "measure_method", "color_source"),
     "raw_oy_product": ("goods_no",),
     "raw_oy_product_option": ("option_id", "goods_no", "shade_code", "shade_name", "delisted_at"),
@@ -184,7 +184,7 @@ def audit_video_projection(tables, codebook):
         for row in tables[table]:
             require(isinstance(row, dict) and set(row) == expected, f"Invalid projection: {table}")
             for field, value in row.items():
-                if field not in {"source_payload", "attributes", "free_tags", "evidence"}:
+                if field not in {"source_payload", "attributes", "free_tags", "evidence", "tags"}:
                     require(
                         not isinstance(value, (dict, list)),
                         f"Expected scalar field: {table}.{field}",
@@ -298,6 +298,24 @@ def audit_video_projection(tables, codebook):
         for r in tables["yt_oy_product_match"]
         if r["decision_status"] == "confirmed"
     )
+    explicit_sources = {r["source_yt_product_id"] for r in tables["yt_catalog_product_link"]}
+    for row in tables["raw_yt_product"]:
+        yt_id = row["yt_product_id"]
+        direct = keys("products").get((yt_id,))
+        if (
+            direct is not None
+            and yt_id.startswith("yt-")
+            and not (confirmed[yt_id] or yt_id in explicit_sources)
+        ):
+            # The actual API's same-ID serving path requires a youtube tag.
+            tags = direct["tags"]
+            review(
+                isinstance(tags, list) and "youtube" in tags,
+                "direct_serving_tag",
+                "raw_yt_product",
+                row,
+                "Same-ID serving product lacks the YouTube resolver tag",
+            )
     options_by_goods, shades_by_product = defaultdict(list), defaultdict(list)
     for source_option in tables["raw_oy_product_option"]:
         options_by_goods[source_option["goods_no"]].append(source_option)
