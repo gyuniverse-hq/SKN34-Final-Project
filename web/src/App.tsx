@@ -452,7 +452,9 @@ function ChartPage() {
   const { kind } = useParams();
   const chart = kind === "skincare" || kind === "new" ? kind : "makeup";
 
-  useEffect(() => window.scrollTo({ top: 0, left: 0 }), [chart]);
+  useEffect(() => {
+    window.scrollTo({ top: 0, left: 0 });
+  }, [chart]);
 
   return (
     <>
