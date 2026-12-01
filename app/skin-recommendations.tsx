@@ -132,7 +132,7 @@ export default function SkinRecommendationsScreen() {
                   </View>)}
                 </> : <Text style={styles.caption}>{t('skincare.emptyProfileMatches')}</Text>}
               </View>}
-          <Button label={t('skinFlow.skip')} variant="ghost" onPress={() => invite(() => router.push(searchHref({ source: 'skin' })))} />
+          <Button label={t('skinFlow.skip')} variant="ghost" onPress={() => invite(() => router.push(searchHref()))} />
         </View>
         <SkinRoutine />
       </View> : <SkinReportDetail metrics={flow.report.metrics} active={flow.activeConcern} onChange={flow.setActive} preview={flow.preview} />}
