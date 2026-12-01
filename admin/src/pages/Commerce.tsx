@@ -264,25 +264,45 @@ function OrderDetail({ staff }: { staff: Staff }) {
 export function Products({ staff }: { staff: Staff }) {
   return (
     <Routes>
-      <Route index element={<ProductList />} />
+      <Route index element={<ProductList staff={staff} />} />
       <Route path=":id" element={<ProductDetail staff={staff} />} />
     </Routes>
   );
 }
-function ProductList() {
+function ProductList({ staff }: { staff: Staff }) {
+  const cache = useQueryClient();
   const [params, setParams] = useSearchParams();
   const search = params.get("query") ?? "";
   const category = params.get("category") ?? "";
+  const visible = params.get("visible") ?? "";
   const [query, setQuery] = useState(search);
   const [cursor, setCursor] = useState("");
   const [history, setHistory] = useState<string[]>([]);
+  const [selected, setSelected] = useState<string[]>([]);
   const q = useQuery({
-    queryKey: ["products", search, category, cursor],
+    queryKey: ["products", search, category, visible, cursor],
     queryFn: () =>
       api<Page<Product>>(
-        `/products?${new URLSearchParams({ query: search, category, cursor })}`,
+        `/products?${new URLSearchParams({
+          query: search,
+          category,
+          ...(visible ? { visible } : {}),
+          ...(cursor ? { cursor } : {}),
+        })}`,
       ),
   });
+  const bulk = useMutation({
+    mutationFn: (isVisible: boolean) =>
+      api<{ updated: number; skipped: number }>("/products/bulk-visibility", {
+        method: "POST",
+        body: JSON.stringify({ productIds: selected, isVisible }),
+      }),
+    onSuccess: () => {
+      setSelected([]);
+      void cache.invalidateQueries({ queryKey: ["products"] });
+    },
+  });
+  const pageIds = q.data?.items.map((p) => p.id) ?? [];
   return (
     <>
       <h1>상품 관리</h1>
@@ -292,9 +312,14 @@ function ProductList() {
         className="toolbar"
         onSubmit={(e) => {
           e.preventDefault();
-          setParams({ ...(query.trim() ? { query: query.trim() } : {}), ...(category ? { category } : {}) });
+          setParams({
+            ...(query.trim() ? { query: query.trim() } : {}),
+            ...(category ? { category } : {}),
+            ...(visible ? { visible } : {}),
+          });
           setCursor("");
           setHistory([]);
+          setSelected([]);
         }}
       >
         <label>
@@ -310,9 +335,14 @@ function ProductList() {
           <select
             value={category}
             onChange={(e) => {
-              setParams({ ...(search ? { query: search } : {}), ...(e.target.value ? { category: e.target.value } : {}) });
+              setParams({
+                ...(search ? { query: search } : {}),
+                ...(e.target.value ? { category: e.target.value } : {}),
+                ...(visible ? { visible } : {}),
+              });
               setCursor("");
               setHistory([]);
+              setSelected([]);
             }}
           >
             <option value="">전체</option>
@@ -321,13 +351,67 @@ function ProductList() {
             ))}
           </select>
         </label>
+        <label>
+          노출
+          <select
+            value={visible}
+            onChange={(e) => {
+              setParams({
+                ...(search ? { query: search } : {}),
+                ...(category ? { category } : {}),
+                ...(e.target.value ? { visible: e.target.value } : {}),
+              });
+              setCursor("");
+              setHistory([]);
+              setSelected([]);
+            }}
+          >
+            <option value="">전체</option>
+            <option value="true">노출</option>
+            <option value="false">숨김</option>
+          </select>
+        </label>
         <button>검색</button>
       </form>
-      <LoadingError pending={q.isPending} error={q.error} onRetry={() => void q.refetch()} />
+      {staff.role === "admin" && (
+        <div className="toolbar">
+          <button
+            type="button"
+            className="secondary"
+            disabled={!pageIds.length}
+            onClick={() => setSelected(pageIds)}
+          >
+            이 페이지 전체 선택
+          </button>
+          <button
+            type="button"
+            disabled={!selected.length || bulk.isPending}
+            onClick={() => {
+              if (!window.confirm(`선택한 ${selected.length}개 상품을 숨길까요?`)) return;
+              bulk.mutate(false);
+            }}
+          >
+            선택 숨김
+          </button>
+          <button
+            type="button"
+            disabled={!selected.length || bulk.isPending}
+            onClick={() => {
+              if (!window.confirm(`선택한 ${selected.length}개 상품을 다시 노출할까요?`)) return;
+              bulk.mutate(true);
+            }}
+          >
+            선택 노출
+          </button>
+          {selected.length > 0 && <span>{selected.length}개 선택</span>}
+        </div>
+      )}
+      <LoadingError pending={q.isPending} error={q.error || bulk.error} onRetry={() => void q.refetch()} />
       <div className="panel table-wrap">
         <table>
           <thead>
             <tr>
+              {staff.role === "admin" && <th />}
               <th>상품</th>
               <th>가격</th>
               <th>노출</th>
@@ -338,6 +422,21 @@ function ProductList() {
           <tbody>
             {q.data?.items.map((p) => (
               <tr key={p.id}>
+                {staff.role === "admin" && (
+                  <td>
+                    <input
+                      type="checkbox"
+                      checked={selected.includes(p.id)}
+                      onChange={(e) =>
+                        setSelected(
+                          e.target.checked
+                            ? [...selected, p.id]
+                            : selected.filter((id) => id !== p.id),
+                        )
+                      }
+                    />
+                  </td>
+                )}
                 <td>
                   <small>{p.brand}</small>
                   <Link to={{ pathname: encodeURIComponent(p.id), search: params.toString() }}>{p.name}</Link>

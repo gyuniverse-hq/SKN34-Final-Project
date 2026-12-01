@@ -201,12 +201,45 @@ class AdminService:
             ]
         return result
 
-    async def products(self, query, category, cursor, limit):
-        rows = await self.repo.products(query, category, cursor, limit)
+    async def products(self, query, category, cursor, limit, visible: bool | None = None):
+        rows = await self.repo.products(query, category, cursor, limit, visible=visible)
         return {
             "items": [await self.product_view(r) for r in rows[:limit]],
             "nextCursor": rows[limit - 1].id if len(rows) > limit else None,
         }
+
+    async def bulk_visibility(self, product_ids: list[str], is_visible: bool, actor: str):
+        updated = 0
+        skipped = 0
+        async with self.repo.transaction():
+            await self.repo.catalog_lock()
+            for ident in dict.fromkeys(product_ids):
+                row = await self.repo.product(ident, lock=True)
+                if row is None:
+                    skipped += 1
+                    continue
+                state = await self.repo.state(ident)
+                before = {
+                    "isVisible": state.is_visible if state else True,
+                    "stock": state.stock if state else None,
+                }
+                if state is None:
+                    state = ProductAdminStateRow(product_id=ident, is_visible=True, stock=None)
+                    self.repo.add(state)
+                state.is_visible = is_visible
+                state.updated_by, state.updated_at = actor, datetime.now(UTC)
+                self.audit(
+                    actor,
+                    "product_bulk_visibility",
+                    "product",
+                    ident,
+                    before,
+                    {"isVisible": state.is_visible, "stock": state.stock},
+                )
+                updated += 1
+        await self.cache.delete_prefix("products:")
+        await self.cache.delete_prefix("looks")
+        return {"updated": updated, "skipped": skipped}
 
     async def product(self, ident):
         row = await self.repo.product(ident)
