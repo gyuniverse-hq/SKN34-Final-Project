@@ -61,9 +61,7 @@ def merge(
     )
 
 
-async def load_effective(
-    session: AsyncSession | None, settings: Settings
-) -> EffectiveExperiments:
+async def load_effective(session: AsyncSession | None, settings: Settings) -> EffectiveExperiments:
     if session is None:
         return from_settings(settings)
     row = await AdminRepository(session).runtime_setting(EXPERIMENTS_KEY)
