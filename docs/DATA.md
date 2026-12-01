@@ -155,7 +155,26 @@ uv run python -m app.jobs.seed_catalog fixtures/demo_catalog.json
 
 ## 3-2. 로컬 공식 DB → AWS 운영 DB 반영
 
-검수가 끝난 데이터를 로컬 공식 DB(`vishue_db`)에 반영했다면, 같은 변경을 AWS 운영 DB에도 반영하고 양쪽이 같은지 확인해야 작업이 끝납니다. 이 반영은 `scripts/data/rds_sync/sync.py`로 합니다(데이터 담당자, `backend/api`에서 실행).
+검수한 변경은 로컬 공식 DB(`vishue_db`)에 먼저 적재하고, 같은 변경을 AWS 운영 DB에 반영해 양쪽이 같은지 확인해야 작업이 끝납니다. 두 단계 모두 데이터 담당자가 `backend/api`에서 실행합니다.
+
+### 로컬 공식 DB 적재 (`ingest.py`)
+
+변경 파일(`format_version`, `changes`; 각 변경은 `table`·`operation`·`key`·`values`·`evidence`)을 만들어 품질 검사 후 적재합니다. `RLT`는 레포 밖 작업 폴더입니다.
+
+```cmd
+set PYTHONPATH=.
+uv run --group data python ../../scripts/data/data_quality/ingest.py check --batch <변경 파일>
+uv run --group data python ../../scripts/data/data_quality/ingest.py preview
+uv run --group data python ../../scripts/data/data_quality/ingest.py apply
+```
+
+- `check`: 로컬을 읽기 전용으로 수집해 상품·영상·문제 해결 품질 검사를 하고, 회차 폴더(`%RLT%\ingest-runs\<회차>\`)에 보고서와 검토표(`review.json`)를 만듭니다. 오류가 있으면 멈춥니다.
+- 검토표에 검토자·검토 시각과 항목마다 근거를 적어야 다음 단계로 넘어갑니다. 실제 자료와 맞는지는 사람이 확인합니다.
+- `preview`: 로컬에 실제로 써 보고 값·부수 효과를 확인한 뒤 항상 되돌립니다.
+- `apply`: 확인 문자열을 입력하면 커밋하고 독립 감사합니다. 바뀌기 전 값은 회차 폴더 `before-rows.json`에 저장되고, `seed/catalog.json`에 맞춰야 할 상품·호수를 알려줍니다(seed 수정은 PR로).
+- 적재 범위: 상품·호수는 추가·수정, 영상 매핑·룩·태그·문제 해결 표는 품질 검사 대상 컬럼의 수정만 가능합니다. 이 표들의 새 행과 올리브영·유튜브 원본 표는 기존 적재 스크립트를 씁니다. 삭제·기본키 변경은 하지 않습니다.
+
+### AWS 운영 DB 반영 (`sync.py`)
 
 ```cmd
 uv run --group data python ../../scripts/data/rds_sync/sync.py plan
