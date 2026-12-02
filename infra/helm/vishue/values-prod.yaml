@@ -9,7 +9,8 @@ mlflow:
       memory: 2Gi
 arMlflowSmoke:
   # Empty = do not create the one-shot Job. Set a sha-… tag only after that API image is in ECR.
-  imageTag: ""
+  # Restored so the team can re-check vishue-ar-mlflow-smoke-sha-e1dfe40 (ECR has the tag).
+  imageTag: "sha-e1dfe40"
 
 env: production
 
