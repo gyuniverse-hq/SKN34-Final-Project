@@ -111,10 +111,23 @@ def test_alias_presence_uses_identity_and_preserves_raw_name(evidence, operator,
 
 
 @pytest.mark.parametrize("operator,expected", [("includes", "NOT_MATCH"), ("excludes", "MATCH")])
-def test_absence_requires_every_entry_identity(evidence, operator, expected):
+@pytest.mark.parametrize(
+    "coverage,normalization", [("full", "verified"), ("partial", "unverified")]
+)
+def test_absence_requires_every_entry_identity(
+    evidence, operator, expected, coverage, normalization
+):
+    evidence.ingredient_coverage = coverage
+    evidence.normalization_status = normalization
     for index, item in enumerate(evidence.ingredients):
         item.identity = identity(index + 1)
     lookup = IngredientLookupResult(status="ok", evidence=evidence)
+    before = evidence.model_dump(mode="json")
+    result = evaluate_ingredient(condition("different", operator), lookup, identity(82))
+    assert result.reason == (
+        "ingredient_absent" if coverage == "full" else "ingredient_absent_registered_list"
+    )
+    assert evidence.model_dump(mode="json") == before
     assert (
         evaluate_ingredient(condition("different", operator), lookup, identity(82)).verdict
         == expected
@@ -126,7 +139,12 @@ def test_absence_requires_every_entry_identity(evidence, operator, expected):
     )
 
 
-def test_same_id_different_snapshot_cannot_be_absence(evidence):
+@pytest.mark.parametrize(
+    "coverage,normalization", [("full", "verified"), ("partial", "unverified")]
+)
+def test_same_id_different_snapshot_cannot_be_absence(evidence, coverage, normalization):
+    evidence.ingredient_coverage = coverage
+    evidence.normalization_status = normalization
     evidence.ingredients = [IngredientEntry(name="other", sequence=1, identity=identity(82))]
     query = identity(82).model_copy(update={"source_hash": "b" * 64})
     result = evaluate_ingredient(
@@ -135,6 +153,29 @@ def test_same_id_different_snapshot_cannot_be_absence(evidence):
         query,
     )
     assert (result.verdict, result.reason) == ("UNKNOWN", "ingredient_identity_version_mismatch")
+
+
+@pytest.mark.parametrize("fault", ["missing_query", "bad_order", "duplicate_name", "wrong_option"])
+def test_registered_list_policy_keeps_identity_integrity_and_selection_guards(evidence, fault):
+    evidence.ingredient_coverage = "partial"
+    evidence.normalization_status = "unverified"
+    for index, item in enumerate(evidence.ingredients):
+        item.identity = identity(index + 1)
+    request, query = condition("different", "excludes"), identity(82)
+    if fault == "missing_query":
+        query = None
+    elif fault == "bad_order":
+        evidence.ingredients[1].sequence = 1
+    elif fault == "duplicate_name":
+        evidence.ingredients[1].name = evidence.ingredients[0].name
+    elif fault == "wrong_option":
+        request.option_id = "foreign"
+    before = evidence.model_dump(mode="json")
+    result = evaluate_ingredient(
+        request, IngredientLookupResult(status="ok", evidence=evidence), query
+    )
+    assert result.verdict == "UNKNOWN"
+    assert evidence.model_dump(mode="json") == before
 
 
 @pytest.mark.anyio

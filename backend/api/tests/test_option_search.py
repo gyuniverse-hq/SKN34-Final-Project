@@ -146,13 +146,14 @@ class Repositories:
             return self.reviewed_texture_keys
         return self.priority & keys
 
-    async def lookup(self, pid, sid):
+    async def lookup(self, pid, sid, option_id=None):
         self.lookup_calls.append((pid, sid))
         if self.fail:
             raise SQLAlchemyError("synthetic failure")
         if sid in self.unmapped:
             return IngredientReadResult(product_id=pid, shade_id=sid, reason="unmapped")
         oid = f"option-{sid}"
+        assert option_id is None or option_id == oid
         evidence = IngredientEvidence(
             product_id=pid,
             shade_id=sid,
@@ -227,6 +228,72 @@ async def test_partial_positive_presence_and_same_option_intersection(setup, ope
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("operator", ["includes", "excludes"])
+@pytest.mark.parametrize("present", [False, True])
+async def test_detail_and_search_use_same_option_decision_without_rewriting_source(
+    setup,
+    monkeypatch,
+    operator,
+    present,
+):
+    from app.services.ingredient_service import IngredientService
+
+    service, repo = setup
+    query = IngredientIdentity(
+        mfds_ingredient_id=2,
+        name_ko="Fragrance",
+        source_hash="b" * 64,
+        match_method="standard_name",
+        rule_version="fixture-v1",
+    )
+    repo.entry_identity = (
+        query
+        if present
+        else query.model_copy(
+            update={"mfds_ingredient_id": 1, "name_ko": "Panthenol"},
+        )
+    )
+    repo.name_matches["Fragrance"] = OptionIngredientMatch(query, "resolved")
+    repo.resolve_identity = AsyncMock(return_value=query)
+    monkeypatch.setattr(
+        "app.services.ingredient_service.get_ingredient_alias_approvals", lambda: {}
+    )
+    detail = await IngredientService(repo).get_ingredients(
+        "fixture-product",
+        "s1",
+        option_id="option-s1",
+        ingredient_name="Fragrance",
+        operator=operator,
+    )
+    search = await service.search(
+        request(
+            product_ids=["fixture-product"],
+            option_scope=[
+                {"product_id": "fixture-product", "shade_id": "s1", "option_id": "option-s1"}
+            ],
+            ingredient_conditions=[{"ingredient_name": "Fragrance", "operator": operator}],
+        )
+    )
+    item = search.items[0]
+    check = next(c for c in item.checks if c.condition == "ingredient")
+    expected = "MATCH" if present == (operator == "includes") else "NOT_MATCH"
+    assert (detail.product_id, detail.shade_id, detail.option_id) == (
+        item.product_id,
+        item.shade_id,
+        item.option_id,
+    )
+    assert detail.verdict == check.verdict == expected
+    assert (
+        detail.reason
+        == check.reason
+        == ("ingredient_present" if present else "ingredient_absent_registered_list")
+    )
+    assert item.group == ("ELIGIBLE" if expected == "MATCH" else "EXCLUDED")
+    assert detail.ingredient_coverage == check.ingredient_coverage == "partial"
+    assert detail.normalization_status == check.normalization_status == "unverified"
+
+
+@pytest.mark.anyio
 async def test_absence_unsupported_and_current_price_remain_unknown(setup):
     service, repo = setup
     repo.option_price = AsyncMock(side_effect=AssertionError("Current price must skip snapshots"))
@@ -291,9 +358,7 @@ async def test_fragrance_free_rejects_verified_presence_and_never_promotes_absen
     assert check.ingredient_coverage == "partial"
     assert unconfirmed.group == "REFERENCE_ONLY"
     assert unconfirmed.checks[-1].verdict == "UNKNOWN"
-    assert unconfirmed.checks[-1].reason == (
-        "fragrance_free_unverified" if full else "absence_not_verifiable"
-    )
+    assert unconfirmed.checks[-1].reason == "fragrance_free_unverified"
     assert not result.effective_request.ingredient_conditions
     assert repo.name_calls == ["향료"]
 
@@ -955,7 +1020,7 @@ async def test_reviewed_options_move_ahead_of_unmapped_but_keep_relative_order(s
         ("s2", "REFERENCE_ONLY", "foundation"),
         ("s1", "REFERENCE_ONLY", "foundation"),
     ]
-    assert all(i.checks[-1].reason == "absence_not_verifiable" for i in result.items)
+    assert all(i.checks[-1].reason == "ingredient_identity_unresolved" for i in result.items)
 
 
 @pytest.mark.anyio

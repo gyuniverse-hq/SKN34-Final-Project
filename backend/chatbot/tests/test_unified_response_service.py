@@ -550,6 +550,10 @@ async def fixture(
             "nameKo": "향료",
             "sourceHash": "b" * 64,
         }
+        if identity_mode == "absent":
+            raw["verdict"] = "NOT_MATCH" if operator == "includes" else "MATCH"
+            raw["reason"] = "ingredient_absent_registered_list"
+            raw["conditions"][0].update(verdict=raw["verdict"], reason=raw["reason"])
     catalog.get_ingredients.return_value = CatalogIngredients.model_validate(raw)
     model = SemanticModel(
         proposed(
@@ -771,14 +775,28 @@ async def test_complete_list_policy_preserves_raw_verdict_and_identity_conflicts
     projected = material["reads"][0]["data"]["ingredient_results"][0]
     assert "sourceVerdict" not in projected
     assert projected["conditions"][0]["presence"] == expected_presence
-    assert response.ingredient_results[0].verdict == "UNKNOWN"
+    assert response.ingredient_results[0].verdict == (
+        ("NOT_MATCH" if operator == "includes" else "MATCH")
+        if identity_mode == "absent"
+        else "UNKNOWN"
+    )
     assert response.ingredient_results[0].ingredient_coverage == "partial"
 
 
 @pytest.mark.parametrize("operator", ["includes", "excludes"])
 @pytest.mark.parametrize(
     "invalid",
-    [None, "product", "option", "shade", "identity", "review", "error", "synthetic"],
+    [
+        None,
+        "product",
+        "option",
+        "shade",
+        "identity",
+        "review",
+        "error",
+        "synthetic",
+        "old_api_unknown",
+    ],
 )
 async def test_shared_ingredient_policy_preserves_source_and_blocks_invalid_evidence(
     operator,
@@ -804,6 +822,9 @@ async def test_shared_ingredient_policy_preserves_source_and_blocks_invalid_evid
         source.status = "error"
     elif invalid == "synthetic":
         condition.synthetic = not source.synthetic
+    elif invalid == "old_api_unknown":
+        source.verdict = condition.verdict = "UNKNOWN"
+        source.reason = condition.reason = "absence_not_verifiable"
     before = source.model_dump(mode="json")
     expected = (
         ("ERROR" if invalid == "error" else "UNKNOWN")

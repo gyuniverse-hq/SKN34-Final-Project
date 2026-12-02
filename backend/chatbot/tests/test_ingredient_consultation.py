@@ -938,8 +938,8 @@ async def test_legacy_fact_answer_uses_complete_list_policy_without_rewriting_so
     raw = evidence(
         name="향료",
         operator=operator,
-        verdict="UNKNOWN",
-        reason="absence_not_verifiable",
+        verdict="NOT_MATCH" if operator == "includes" else "MATCH",
+        reason="ingredient_absent_registered_list",
         ingredientCoverage="partial",
         normalizationStatus="unverified",
         synthetic=False,
@@ -958,6 +958,8 @@ async def test_legacy_fact_answer_uses_complete_list_policy_without_rewriting_so
     decision["queryIdentity"] = {**identity, "mfdsIngredientId": 2, "nameKo": "향료"}
     if fault == "identity":
         decision["queryIdentity"] = None
+        raw["verdict"] = decision["verdict"] = "UNKNOWN"
+        raw["reason"] = decision["reason"] = "ingredient_identity_unresolved"
     elif fault == "product":
         decision["productId"] = "other"
     elif fault == "shade":
@@ -990,7 +992,7 @@ async def test_legacy_fact_answer_uses_complete_list_policy_without_rewriting_so
             c.condition == "ingredient" and c.verdict == expected
             for c in response.tool_result.conditions
         )
-        assert response.ingredient_results[0].verdict == "UNKNOWN"
+        assert response.ingredient_results[0].verdict == expected
         assert "일부라서" not in response.answer
     else:
         assert response.tool_result.status != "success"

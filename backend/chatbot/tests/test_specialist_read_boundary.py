@@ -527,14 +527,14 @@ async def test_reg_t02_uses_exact_selected_product_shade_and_source_option(opera
             "ruleVersion": "fixture",
         }
         raw.update(
-            verdict="UNKNOWN",
-            reason="absence_not_verifiable",
+            verdict="NOT_MATCH" if operator == "includes" else "MATCH",
+            reason="ingredient_absent_registered_list",
             ingredientCoverage="partial",
-            ingredients=[{"name": "정제수", "identity": identity}],
+            ingredients=[{"name": "정제수", "sequence": 1, "identity": identity}],
         )
         raw["conditions"][0].update(
-            verdict="UNKNOWN",
-            reason="absence_not_verifiable",
+            verdict="NOT_MATCH" if operator == "includes" else "MATCH",
+            reason="ingredient_absent_registered_list",
             queryIdentity={**identity, "mfdsIngredientId": 2, "nameKo": "향료"},
         )
     catalog.get_ingredients.return_value = CatalogIngredients.model_validate(raw)
@@ -548,7 +548,9 @@ async def test_reg_t02_uses_exact_selected_product_shade_and_source_option(opera
         "operator": operator,
     }
     if absence:
-        assert result.payload.ingredient_results[0].conditions[0].verdict == "UNKNOWN"
+        assert result.payload.ingredient_results[0].conditions[0].verdict == (
+            "NOT_MATCH" if operator == "includes" else "MATCH"
+        )
         assert result.payload.ingredient_results[0].ingredient_coverage == "partial"
     assert not result.payload.ar_result and not result.payload.memory_proposal
     assert dict(authority.budget.snapshot().calls_by_kind)["read"] == 4
