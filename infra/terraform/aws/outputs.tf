@@ -37,3 +37,8 @@ output "ops_bucket_arn" {
   description = "ARN of the ops bucket (for IAM policies / restore jobs)."
   value       = aws_s3_bucket.ops.arn
 }
+
+output "gha_ecr_push_role_arn" {
+  description = "GitHub Actions OIDC role for ECR push. Store as repo secret AWS_ROLE_TO_ASSUME."
+  value       = aws_iam_role.gha_ecr_push.arn
+}
