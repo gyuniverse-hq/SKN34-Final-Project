@@ -11,31 +11,39 @@ permissions:
 
 jobs:
   synthetic:
-    runs-on: ${{ vars.MLFLOW_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
       run:
         working-directory: backend/api
     env:
-      MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
+      MLFLOW_TRACKING_URI: http://127.0.0.1:5000
       MLFLOW_EXPERIMENT_NAME: ar-palette-recommendation-smoke
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Check tracking server configuration
+      - name: Start temporary MLflow
         run: |
-          if [[ -z "$MLFLOW_TRACKING_URI" ]]; then
-            echo "::error::Set the MLFLOW_TRACKING_URI repository variable to a server reachable from this runner."
-            exit 1
-          fi
+          docker run --detach --name ar-mlflow-smoke --publish 127.0.0.1:5000:5000 \
+            --entrypoint mlflow ghcr.io/mlflow/mlflow:v3.17.2-full server \
+            --host 0.0.0.0 --port 5000 --workers 1 \
+            --backend-store-uri sqlite:////tmp/ar-mlflow.db \
+            --serve-artifacts --artifacts-destination /tmp/ar-mlflow-artifacts
+          for attempt in {1..60}; do
+            if curl --fail --silent --max-time 2 "$MLFLOW_TRACKING_URI/health" >/dev/null; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::Temporary MLflow did not become ready."
+          docker logs ar-mlflow-smoke
+          exit 1
       - uses: astral-sh/setup-uv@v10.3.2
         with:
           enable-cache: true
           cache-dependency-glob: backend/api/uv.lock
       - name: Generate and train on synthetic data
-        env:
-          MLFLOW_TRACKING_TOKEN: ${{ secrets.MLFLOW_TRACKING_TOKEN }}
         run: |
           work_dir="$(mktemp -d "$RUNNER_TEMP/ar-mlflow.XXXXXX")"
           trap 'rm -rf -- "$work_dir"' EXIT
@@ -44,3 +52,50 @@ jobs:
           uv run --locked --group recommendation --group tracking python -m app.jobs.ar_palette_ml \
             train --dataset "$work_dir/dataset.json" --output "$work_dir/bundle" \
             --code-revision "$GITHUB_SHA"
+      - name: Verify stored runs and model bundle
+        run: |
+          uv run --locked --group recommendation --group tracking python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          from mlflow import MlflowClient
+
+          client = MlflowClient()
+          experiment = client.get_experiment_by_name(os.environ["MLFLOW_EXPERIMENT_NAME"])
+          if experiment is None:
+              raise SystemExit("MLflow experiment was not found.")
+          runs = client.search_runs([experiment.experiment_id])
+          by_stage = {run.data.tags["ar.stage"]: run for run in runs}
+          if len(runs) != 2 or set(by_stage) != {"synthetic", "train"}:
+              raise SystemExit("Expected one synthetic data run and one training run.")
+          for run in runs:
+              if run.info.status != "FINISHED" or run.data.tags.get("ar.data_source") != "synthetic":
+                  raise SystemExit("Expected completed runs marked as synthetic.")
+
+          training = by_stage["train"]
+          metrics = training.data.metrics
+          ndcg = metrics["candidate_ndcg_at_3"]
+          expected = {"manifest.json", "metrics.json", "model.cbm"}
+          paths = {Path(file.path).name for file in client.list_artifacts(training.info.run_id, "bundle")}
+          if paths != expected:
+              raise SystemExit(f"Unexpected model bundle contents: {paths}")
+          bundle = Path(client.download_artifacts(training.info.run_id, "bundle"))
+          manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+          model_hash = hashlib.sha256((bundle / "model.cbm").read_bytes()).hexdigest()
+          if model_hash != manifest["model_sha256"] or model_hash != training.data.params["model_sha256"]:
+              raise SystemExit("The downloaded model does not match the recorded hash.")
+
+          summary = (
+              "## Temporary MLflow verification\n\n"
+              f"- Synthetic data run: {by_stage['synthetic'].info.run_id}\n"
+              f"- Training run: {training.info.run_id}\n"
+              f"- NDCG@3: {ndcg:.4f}\n"
+              "- Downloaded and verified: manifest.json, metrics.json, model.cbm\n"
+              f"- Model SHA-256: {model_hash}\n"
+          )
+          print(summary)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as report:
+              report.write(summary)
+          PY
