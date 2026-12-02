@@ -67,8 +67,8 @@ resource "aws_iam_role_policy" "gha_ecr_push" {
         Resource = "*"
       },
       {
-        Sid      = "EcrPush"
-        Effect   = "Allow"
+        Sid    = "EcrPush"
+        Effect = "Allow"
         Action = [
           "ecr:BatchCheckLayerAvailability",
           "ecr:BatchGetImage",
