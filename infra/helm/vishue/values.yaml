@@ -92,6 +92,8 @@ chatbot:
     CHAT_REQUESTS_PER_MINUTE: "10"
     UNIFIED_CONSULTATION_ENABLED: "true"
     UNIFIED_STATE_CONTRACT_ENABLED: "false"
+    UNIFIED_REQUEST_TOKEN_LIMIT: "500000"
+    UNIFIED_REQUEST_COST_LIMIT_USD: "0.60"
     G8_ENABLED: "true"
     G5_ENABLED: "true"
     # Explicit evaluation tariff, not automatic provider-price discovery.

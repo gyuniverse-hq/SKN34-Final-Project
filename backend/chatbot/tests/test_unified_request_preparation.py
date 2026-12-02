@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 
 from app.core.config import Settings
 from app.core.errors import ApiError
@@ -325,6 +326,57 @@ async def test_concurrent_requests_have_separate_authority_budgets_and_memory_sn
     assert packets[0].authority.scope.request_id != packets[1].authority.scope.request_id
     assert packets[0].budget is not packets[1].budget
     assert packets[0].runtime.memories == () and packets[1].runtime.memories is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "limits,error",
+    [
+        ({}, "token_limit"),
+        ({"unified_request_token_limit": 500000}, "cost_limit"),
+        (
+            {"unified_request_token_limit": 500000, "unified_request_cost_limit_usd": ".60"},
+            None,
+        ),
+        (
+            {"unified_request_token_limit": 100000, "unified_request_cost_limit_usd": ".60"},
+            "token_limit",
+        ),
+        (
+            {"unified_request_token_limit": 500000, "unified_request_cost_limit_usd": ".05"},
+            "cost_limit",
+        ),
+    ],
+)
+async def test_configured_budget_enforces_both_limits_for_large_model_reservations(limits, error):
+    cfg = settings(**limits)
+    assert settings().unified_request_token_limit == 200000
+    assert settings().unified_request_cost_limit_usd == Decimal(".10")
+    packet = await UnifiedRequestPreparation(SpecialistRuntime(), cfg)(
+        ChatRequest(message="fixture"), "guest:one"
+    )
+    # Exercise a large retrieval reservation without source text or a model call.
+    quote = configured_accounting(cfg, "synthetic-model").quote({"context": "a" * 180000}, 2500)
+
+    def reserve():
+        return packet.budget.reserve(
+            "model", task_id="knowledge-select", tokens=quote.tokens, cost_usd=quote.cost_usd
+        )
+
+    if error:
+        with pytest.raises(BudgetExceeded, match=error):
+            reserve()
+        assert packet.budget.snapshot().calls == 0
+    else:
+        reservation = reserve()
+        assert reservation.tokens == quote.tokens
+        assert packet.budget.snapshot().reserved_cost_usd == quote.cost_usd
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_request_token_limit_must_be_positive(limit):
+    with pytest.raises(ValidationError, match="unified_request_token_limit"):
+        settings(unified_request_token_limit=limit)
 
 
 def test_prices_are_bound_to_the_exact_model_and_usage_accounts_for_cache():

@@ -37,6 +37,7 @@ class Settings(BaseSettings):
     g8_enabled: bool = False
     unified_consultation_enabled: bool = False
     unified_state_contract_enabled: bool = False
+    unified_request_token_limit: int = Field(default=200000, ge=1)
     unified_request_cost_limit_usd: Decimal = Field(default=Decimal("0.10"), gt=0)
     unified_max_model_calls: int = Field(default=12, ge=1, le=30)
     unified_max_output_tokens: int = Field(default=4096, ge=1, le=8192)

@@ -172,7 +172,7 @@ class UnifiedRequestPreparation:
                 settings.g8_deadline_seconds,
                 80,
                 settings.unified_max_model_calls,
-                200000,
+                settings.unified_request_token_limit,
                 settings.unified_request_cost_limit_usd,
                 1,
                 settings.g8_read_retries,

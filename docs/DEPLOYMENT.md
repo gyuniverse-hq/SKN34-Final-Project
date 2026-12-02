@@ -450,8 +450,13 @@ AR 명령·AR 문맥과 명시적인 기억 관리 요청은 기존 보호 경�
 | 챗봇 일반 모델 | `LLM_API_KEY`, `LLM_MODEL`, `UNIFIED_PRICING_MODEL`, `UNIFIED_MODEL_RATES_USD_PER_MILLION` |
 | G5 모델·검색 | API와 챗봇의 `G5_ENABLED`, 서버 전용 `G5_OPENAI_API_KEY`, 동일한 `G5_INTERNAL_TOKEN`, 실제 색인·원문 |
 | G5 비용 | `UNIFIED_KNOWLEDGE_PRICING_MODEL`, `UNIFIED_KNOWLEDGE_RATES_USD_PER_MILLION`, `UNIFIED_EMBEDDING_PRICING_MODEL`, `UNIFIED_EMBEDDING_RATES_USD_PER_MILLION` |
+| 요청 공통 예산 | `UNIFIED_REQUEST_TOKEN_LIMIT`, `UNIFIED_REQUEST_COST_LIMIT_USD` |
 
 단가는 백만 토큰당 USD이며 JSON의 네 키 `input`, `cached_input`, `cache_write`, `output`을 모두 지정합니다. 모델명이 일치하지 않거나 단가가 누락되면 무료로 간주하지 않습니다. 예제와 Helm에는 기존 평가에서 사용한 고정 요금표를 명시했습니다. 이는 현재 제공자 요금의 자동 확인 결과가 아니므로 실제 배포 전에 계약·모델·캐시 단가를 확인하고 필요한 값을 변경해야 합니다. 모델명이 달라지면 연결된 단가도 함께 변경합니다.
+
+서버 자체의 요청 예산 기본값은 200,000토큰·$0.10입니다. G5를 포함하는 `.env.example`·Compose·Helm 배포 설정은 500,000토큰·$0.60을 명시합니다. Compose에서는 환경 변수로 지정한 값을 우선하며, Helm에서는 `chatbot.env`의 두 값을 변경합니다. 토큰 한도는 입출력의 보수적 예약량과 실사용량에 적용되고, 비용은 실제 설정한 단가로 예약·정산합니다. 이 값은 요청 한 건의 상한이며 고정 청구액이나 전체 평가 예산이 아닙니다.
+
+기록된 G5 검색 후보 20개의 근거 선택 입력은 현재 보수적 계산에서 365,568토큰·$0.466335를 예약하므로, 기본값에서는 모델 호출 전에 차단됩니다. 배포 한도는 이 입력을 수용하기 위한 설정이며 모든 질문의 성공이나 비용을 보장하지 않습니다. 계산식·사용량 미확인 시 예약 보존·호출 수·시간·권한 검사는 유지합니다. 큰 입력 때문에 막힐 때 근거를 임의로 버리거나 검사를 우회하지 않습니다. 이전 상한으로 복귀하려면 두 설정을 200000·0.10으로 명시하고 반영하되, 큰 G5 요청은 다시 호출 전에 차단될 수 있습니다. 이 설정 변경은 G5 경로 선택, 55초 전문 기능 제한, 운영 G7·v2 활성화와 별개입니다.
 
 운영은 기존 ExternalSecret을 통해 API·챗봇에 키와 토큰을 각각 제공합니다. 토큰·API 키를 ConfigMap·앱의 공개 환경 변수·PR 본문에 넣지 않습니다. 키가 없는 로컬 환경은 G5를 명시적으로 끌 수 있지만 RAG와 그에 의존하는 전문 읽기가 제한됩니다. `/readyz`의 `unified`는 설정 준비 여부이며 원문·색인·기능 품질의 합격 판정은 아닙니다. 기존 `/healthz`는 계속 프로세스 생존만 확인합니다.
 
