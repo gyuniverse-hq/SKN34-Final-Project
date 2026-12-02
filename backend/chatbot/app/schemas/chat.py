@@ -308,6 +308,7 @@ class ChatRequest(ApiModel):
     _owned_look_answer: tuple[str, str, str, str] | None = PrivateAttr(default=None)
     _question_answers: list[tuple[ParentQuestion, str]] = PrivateAttr(default_factory=list)
     _g7_execution: object | None = PrivateAttr(default=None)
+    _server_consultation_state: object | None = PrivateAttr(default=None)
     _consented_memories: list[str] = PrivateAttr(default_factory=list)
     _consultation_memories: tuple[ConsultationMemory, ...] | None = PrivateAttr(default=None)
     _memory_epoch: int | None = PrivateAttr(default=None)
@@ -570,6 +571,8 @@ class ChatIngredientResult(CatalogIngredients):
 
 
 class ChatResponse(ApiModel):
+    _specialist_read_result: tuple[ConsultationTaskResult, str] | None = PrivateAttr(default=None)
+    _next_consultation_state: object | None = PrivateAttr(default=None)
     consultation: ConsultationSummary | None = Field(default=None, exclude_if=lambda v: v is None)
     _comparison_choices: list[ComparisonChoice] = PrivateAttr(default_factory=list)
     _comparison_price_basis: (

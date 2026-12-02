@@ -29,6 +29,7 @@ from app.schemas.compound_consultation import (
     TaskResult,
     VerifiedOption,
 )
+from app.schemas.consultation_task import ProductRequirement
 from app.services import compound_consultation_service as specialists
 from app.services.beauty_consultation_service import _explicit_krw_budget, _requested_price_basis
 from app.services.consultation_task_adapter import adapt_specialist
@@ -276,6 +277,9 @@ class RunContext:
     llm: object = None
     knowledge_state: KnowledgeSearchState | None = None
     task_results: dict = field(default_factory=dict)
+    product_requirement: ProductRequirement | None = None
+    researcher: object = None
+    read_retries: int | None = None
 
 
 def can_reuse_candidates(goal, previous, requested=True):
@@ -412,6 +416,8 @@ async def execute_ready(state: RunState, runtime: Runtime[RunContext]):
             )
             search_state.conditions = search_conditions
         inputs = {"goal": task.goal.model_dump(mode="json", by_alias=True)}
+        if ctx.product_requirement is not None:
+            inputs["productRequirement"] = ctx.product_requirement.model_dump(mode="json")
         if task.agent == "verify":
             inputs["knowledgeConditions"] = [
                 c.model_dump(mode="json", by_alias=True) for c in search_conditions
@@ -439,7 +445,8 @@ async def execute_ready(state: RunState, runtime: Runtime[RunContext]):
             async with asyncio.timeout(limit), semaphore:
                 if task.agent == "knowledge":
                     research = await specialists.research(
-                        ctx.question or specialists.care_question(ctx.goal.goals)
+                        ctx.question or specialists.care_question(ctx.goal.goals),
+                        **({"consult": ctx.researcher} if ctx.researcher is not None else {}),
                     )
                     result.knowledge = research.reply
                     result.knowledge_coverage = research.coverage
@@ -473,6 +480,7 @@ async def execute_ready(state: RunState, runtime: Runtime[RunContext]):
                         deadline=ctx.deadline,
                         search_conditions=search_conditions,
                         deferred_ingredients=search_state.deferred_ingredients,
+                        product_requirement=ctx.product_requirement,
                     )
                     search_state.deferred_ingredients = list(
                         dict.fromkeys(
@@ -534,7 +542,12 @@ def assess(state: RunState, runtime: Runtime[RunContext]):
     retry = bool(
         "P1" in results
         and results["P1"].status == "failed"
-        and state["attempts"] <= get_settings().g8_read_retries
+        and state["attempts"]
+        <= (
+            runtime.context.read_retries
+            if runtime.context.read_retries is not None
+            else get_settings().g8_read_retries
+        )
         and monotonic() < runtime.context.deadline
     )
     if retry:
@@ -573,7 +586,7 @@ def finish(state: RunState, runtime: Runtime[RunContext]):
         answer=specialists.compose(
             display, knowledge, research.knowledge_coverage if research else None
         ),
-        knowledge=knowledge,
+        knowledge=knowledge if ctx.goal.wants_knowledge else None,
         compound=display,
         products=[],
         chat_context=BeautyContext(issued_at=0, filters=BeautyFilters(), compound=context),
@@ -615,6 +628,9 @@ async def run_compound(
     llm=None,
     knowledge_action="keep",
     remove_knowledge_ingredients=(),
+    product_requirement: ProductRequirement | None = None,
+    researcher=None,
+    read_retries=None,
 ):
     settings = get_settings()
     state = (
@@ -658,6 +674,9 @@ async def run_compound(
         trace,
         llm,
         state,
+        product_requirement=product_requirement,
+        researcher=researcher,
+        read_retries=read_retries,
     )
     output = await _graph.ainvoke({}, context=ctx)
     return output["response"]

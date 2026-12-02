@@ -8,7 +8,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_settings
 from app.core.db import get_session
 from app.core.errors import ApiError
+from app.schemas.product_consultation import ProductFactResponse, ProductFactSearch
 from app.schemas.rag import RagContext, RagNeighbors, RagSearch, RagSearchResponse
+from app.services.catalog_service import CatalogService, get_catalog_service
 from app.services.rag_search_service import RagSearchService, create_search_service
 
 
@@ -22,6 +24,14 @@ def authorized(x_g5_token: str = Header(default="")):
 
 
 router = APIRouter(prefix="/internal/knowledge", dependencies=[Depends(authorized)])
+
+
+@router.post("/product-facts/search", response_model=ProductFactResponse)
+async def product_facts(
+    payload: ProductFactSearch,
+    service: CatalogService = Depends(get_catalog_service),
+):
+    return await service.consultation_facts(payload)
 
 
 def use_service(db: AsyncSession = Depends(get_session)):

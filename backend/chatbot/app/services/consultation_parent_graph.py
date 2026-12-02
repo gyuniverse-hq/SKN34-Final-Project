@@ -166,6 +166,15 @@ async def execute_request(
                     task.product_context = result.chat_context.model_dump(
                         mode="json", by_alias=True, exclude={"session", "compound"}
                     )
+            if result._specialist_read_result is not None:
+                record, record_fingerprint = result._specialist_read_result
+                if record.capability != task.goal or fingerprint(record) != record_fingerprint:
+                    raise ValueError("Changed common specialist result")
+                task.status = record.status
+                task.reason = record.reason
+                task.limitations = list(record.limitations)
+                if task.goal == "product":
+                    task.product_assessment = record.product_assessment
         return result, False
     except (ApiError, UpstreamError, TimeoutError) as exc:
         if isinstance(exc, ApiError) and exc.code == "request_interrupted":
@@ -201,6 +210,7 @@ async def run_independent_reads(
     requests=None,
     bind_inputs=None,
     check_active=None,
+    read_retries=None,
 ):
     """E01: keep completed reads; retry only a failed transient read within one budget."""
     parent = ConsultationParent(
@@ -328,7 +338,7 @@ async def run_independent_reads(
                 task_id=task.task_id, capability=task.goal, inputs={"objective": objective}
             ),
             operations[task.task_id],
-            retries=get_settings().g8_read_retries,
+            retries=get_settings().g8_read_retries if read_retries is None else read_retries,
             check_active=check_active,
         )
         if result is not None:

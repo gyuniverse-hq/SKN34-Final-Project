@@ -1,0 +1,1553 @@
+"""FastAPI's actual service dependency, with scripted model output; no intent accuracy claim."""
+
+import json
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+from app.clients.catalog_client import get_catalog_client
+from app.clients.llm_client import get_ar_llm_client, get_llm_client
+from app.core.config import Settings, get_settings
+from app.core.ratelimit import MemoryRateLimiter, get_rate_limiter
+from app.main import create_app
+from app.repositories.ar_command_repository import get_ar_requests
+from app.repositories.chat_session_repository import get_chat_sessions
+from app.schemas.catalog import CatalogIngredients
+from app.schemas.chat import ChatRequest, ChatResponse
+from app.schemas.consultation_request import SemanticProposal, TaskProposal
+from app.services.chat_service import ChatService, get_chat_service
+from tests.test_beauty_consultation import product
+from tests.test_chat import GUEST, ar_payload
+from tests.test_common_specialist_contracts import option_result
+from tests.test_ingredient_consultation import evidence
+from tests.test_unified_request_preparation import settings
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+class Model:
+    configured = True
+    model = "synthetic-model"
+
+    def __init__(self, proposal):
+        self.proposal, self.calls = proposal, []
+
+    async def complete_with_usage(self, messages, **kwargs):
+        if messages[0]["content"].startswith("Interpret one read-only"):
+            assert kwargs.get("json_mode") is True
+        self.calls.append(messages)
+        if len(self.calls) == 1:
+            output = self.proposal.model_dump_json()
+        else:
+            material = json.loads(messages[1]["content"])
+            output = json.dumps(
+                {
+                    "answer": "Final answer from actual read data",
+                    "used_evidence_ids": [material["evidence"][0]["id"]],
+                }
+            )
+        return output, {"prompt_tokens": 100, "completion_tokens": 20}
+
+    async def complete_with_tools(self, messages, tools, *, required_tool, max_output_tokens):
+        text, usage = await self.complete_with_usage(messages, max_output_tokens=max_output_tokens)
+        assert required_tool == "write_final_answer"
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "tool_calls": [
+                            {
+                                "type": "function",
+                                "function": {
+                                    "name": required_tool,
+                                    "arguments": text,
+                                },
+                            }
+                        ]
+                    }
+                }
+            ],
+            "usage": usage,
+        }, 0.0
+
+
+class PendingSelectionModel(Model):
+    """Three scripted semantic turns; does not classify natural-language questions."""
+
+    def __init__(self, alternate_turn=None):
+        super().__init__(None)
+        self.semantic_calls = 0
+        self.alternate_turn = alternate_turn
+
+    async def complete_with_usage(self, messages, **kwargs):
+        self.calls.append(messages)
+        material = json.loads(messages[1]["content"])
+        if messages[0]["content"].startswith("Interpret one read-only"):
+            state = material["canonical"]
+            self.semantic_calls += 1
+            base = {"plan_id": state["plan_id"], "version": state["version"]}
+            if self.semantic_calls == 1:
+                output = {
+                    "mode": "tasks",
+                    "new_tasks": [
+                        {
+                            "task_id": "P",
+                            "capability": "product",
+                            "operation": "ingredient_check",
+                            "source_quotes": [material["message"]],
+                            "conditions": [
+                                {
+                                    "field": "ingredient_conditions",
+                                    "action": "set",
+                                    "value": [{"ingredient_name": "향료", "operator": "includes"}],
+                                    "quote": material["message"],
+                                }
+                            ],
+                            "references": [
+                                {
+                                    "selector": "selected",
+                                    "target": "product",
+                                    "revision": state["selection_revision"],
+                                }
+                            ],
+                        }
+                    ],
+                }
+                if state["plan_id"]:
+                    output.update(base)
+            elif self.semantic_calls == 2:
+                output = {"mode": "direct", "answer": "ordinary explanation"}
+            elif self.semantic_calls == self.alternate_turn:
+                output = {
+                    "mode": "tasks",
+                    **base,
+                    "changes": [
+                        {
+                            "taskId": "P",
+                            "operation": "update",
+                            "quote": material["message"],
+                            "readOperation": state["tasks"][0]["operation"],
+                            "selectionChange": {
+                                "mode": "other",
+                                "quote": material["message"],
+                                "selection_revision": state["selection_revision"],
+                            },
+                        }
+                    ],
+                }
+            else:
+                output = {
+                    "mode": "tasks",
+                    **base,
+                    "question_changes": [
+                        {
+                            "taskId": "P",
+                            "inputKey": "selection",
+                            "operation": "answer",
+                            "quote": material["message"],
+                        }
+                    ],
+                }
+        else:
+            output = {
+                "answer": "Fixture answer from the actual read",
+                "used_evidence_ids": [e["id"] for e in material["evidence"]],
+            }
+        return json.dumps(output), {"prompt_tokens": 100, "completion_tokens": 20}
+
+
+def application(monkeypatch, model, catalog):
+    # Synthetic prices are amplified; wiring tests do not assert the prompt-byte cost boundary.
+    selected = settings(unified_consultation_enabled=True, unified_request_cost_limit_usd="1")
+    for key in type(selected).model_fields:
+        monkeypatch.setattr(get_settings(), key, getattr(selected, key))
+    app = create_app()
+    app.dependency_overrides.update(
+        {
+            get_llm_client: lambda: model,
+            get_ar_llm_client: lambda: model,
+            get_catalog_client: lambda: catalog,
+            get_ar_requests: lambda: None,
+            get_chat_sessions: lambda: None,
+            get_rate_limiter: lambda: MemoryRateLimiter(100),
+        }
+    )
+    return app
+
+
+@pytest.mark.anyio
+async def test_actual_chat_dependency_reaches_unified_without_legacy_reclassification(monkeypatch):
+    model = Model(
+        SemanticProposal(mode="direct", answer="세안과 보습, 낮에는 자외선 차단부터 시작해요.")
+    )
+    catalog = AsyncMock()
+    app = application(monkeypatch, model, catalog)
+    monkeypatch.setattr(ChatService, "_answer", AsyncMock(side_effect=AssertionError("legacy")))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        result = await client.post(
+            "/api/chat",
+            headers=GUEST,
+            json={
+                "message": "화장을 한 번도 해본 적 없는데 어디부터 시작해?",
+                "locale": "ko",
+            },
+        )
+    assert result.status_code == 200 and result.json()["answer"] == model.proposal.answer
+    assert len(model.calls) == 1 and not catalog.mock_calls
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("identity", ["kind", "name_term", "missing"])
+async def test_combined_request_reaches_explanation_and_product_read(monkeypatch, identity):
+    from datetime import datetime
+
+    question = (
+        "오후에 피부가 건조하고 화장이 들떠. 원인과 관리법을 설명하고 2만원 이하 크림도 찾아줘."
+    )
+    explanation = "오후에 피부가 건조하고 화장이 들떠. 원인과 관리법을 설명하고"
+
+    class CombinedModel(Model):
+        async def complete_with_usage(self, messages, **kwargs):
+            if len(self.calls) == 1:
+                self.calls.append(messages)
+                assert messages[-1]["content"] == explanation
+                return "건조할 때는 보습하고 충분히 흡수시켜 주세요.", {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                }
+            return await super().complete_with_usage(messages, **kwargs)
+
+    model = CombinedModel(
+        SemanticProposal(
+            mode="tasks",
+            new_tasks=(
+                TaskProposal(
+                    task_id="G",
+                    capability="general",
+                    operation="explain",
+                    source_quotes=(explanation,),
+                ),
+                TaskProposal(
+                    task_id="P",
+                    capability="product",
+                    operation="search",
+                    source_quotes=("2만원 이하 크림도 찾아줘.",),
+                    conditions=(
+                        {
+                            "field": "max_price_krw",
+                            "action": "set",
+                            "value": 20000,
+                            "quote": "2만원 이하",
+                        },
+                    )
+                    + (
+                        (
+                            {
+                                "field": "product_requirement",
+                                "action": "set",
+                                "value": {identity: "cream" if identity == "kind" else "크림"},
+                                "quote": "크림",
+                            },
+                        )
+                        if identity != "missing"
+                        else ()
+                    ),
+                ),
+            ),
+        )
+    )
+    catalog = AsyncMock()
+    raw = option_result(("크림",))
+    raw.items[0].price.requested_basis = "catalog_reference"
+    raw.items[0].price.observed_at_raw = datetime(2026, 11, 25, 1)
+    price_check = next(c for c in raw.items[0].checks if c.condition == "price")
+    price_check.reason = "registered_option_reference"
+    price_check.source_ref = raw.items[0].price.source_ref
+    price_check.source_version = raw.items[0].price.source_version
+    catalog.search_options.return_value = raw
+    catalog.get_product.return_value = raw.products[0]
+    app = application(monkeypatch, model, catalog)
+    monkeypatch.setattr(get_settings(), "g8_enabled", True)
+    monkeypatch.setattr(get_settings(), "g1_supervisor_enabled", True)
+    legacy_answer = ChatService._answer
+    monkeypatch.setattr(ChatService, "_answer", AsyncMock(side_effect=AssertionError("legacy")))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        result = await client.post(
+            "/api/chat",
+            headers=GUEST,
+            json={
+                "message": question,
+                "locale": "ko",
+                "requestType": "style_consultation",
+                "styleSearch": True,
+            },
+        )
+    assert result.status_code == 200, result.text
+    assert result.json()["answer"] == "Final answer from actual read data"
+    assert len(model.calls) == 3
+    material = json.loads(model.calls[-1][1]["content"])
+    assert material["original_request"] == question
+    reads = {r["capability"]: r for r in material["reads"]}
+    assert reads["general"]["data"]["general_guidance"].startswith("건조할 때는")
+    conditions = {c["field"]: c["value"] for c in reads["product"]["conditions"]}
+    assert conditions["max_price_krw"] == 20000
+    if identity == "missing":
+        catalog.search_options.assert_not_awaited()
+        assert reads["product"]["outcome"] == "needs_input"
+    else:
+        assert catalog.search_options.call_args.args[0].max_price_krw == 20000
+        assert catalog.search_options.call_args.args[0].category == (
+            "skincare" if identity == "kind" else None
+        )
+        assert conditions["product_requirement"] == {
+            identity: "cream" if identity == "kind" else "크림",
+        }
+        public = result.json()["chatContext"]
+        assert public["filters"]["query"] == "크림"
+        assert public["filters"]["maxPriceKRW"] == 20000
+        assert public["candidateIds"] == [p["id"] for p in result.json()["products"]]
+        assert public.get("session") is None
+        monkeypatch.setattr(ChatService, "_answer", legacy_answer)
+        model.complete = AsyncMock(
+            return_value=json.dumps(
+                {
+                    "intent": "refine",
+                    "scope": "previous",
+                    "maxPriceKRW": 30000,
+                    "option_search": True,
+                }
+            )
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            followup = await client.post(
+                "/api/chat",
+                headers=GUEST,
+                json={
+                    "message": "예산을 3만원 이하로 바꿔줘.",
+                    "locale": "ko",
+                    "requestType": "beauty_consultation",
+                    "chatContext": public,
+                },
+            )
+        assert followup.status_code == 200, followup.text
+        assert catalog.search_options.call_args.args[0].max_price_krw == 30000
+        assert catalog.search_options.call_args.args[0].query == "크림"
+    assert "conversation" not in result.json() and "memoryProposal" not in result.json()
+
+
+@pytest.mark.anyio
+async def test_multiple_product_tasks_do_not_project_one_ambiguous_public_context(monkeypatch):
+    message = "크림과 로션을 각각 찾아줘."
+    tasks = tuple(
+        TaskProposal(
+            task_id=key,
+            capability="product",
+            operation="search",
+            source_quotes=(message,),
+            conditions=(
+                {
+                    "field": "product_requirement",
+                    "action": "set",
+                    "value": {"name_term": name},
+                    "quote": name,
+                },
+            ),
+        )
+        for key, name in (("P", "크림"), ("Q", "로션"))
+    )
+    model = Model(SemanticProposal(mode="tasks", new_tasks=tasks))
+    catalog = AsyncMock()
+    catalog.search_options.return_value = option_result(("크림", "로션"))
+    app = application(monkeypatch, model, catalog)
+    monkeypatch.setattr(get_settings(), "g8_enabled", True)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        result = await client.post(
+            "/api/chat", headers=GUEST, json={"message": message, "locale": "ko"}
+        )
+    assert result.status_code == 200, result.text
+    assert catalog.search_options.await_count == 2
+    assert "chatContext" not in result.json()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "toner",
+        "cream",
+        "lotion",
+        "serum",
+        "cleanser",
+        "mask",
+        "cleansing_cream",
+        "eye_cream",
+    ],
+)
+async def test_typed_skincare_kind_rejects_conflicting_category_before_catalog(monkeypatch, kind):
+    model = Model(
+        SemanticProposal(
+            mode="tasks",
+            new_tasks=(
+                TaskProposal(
+                    task_id="P",
+                    capability="product",
+                    operation="search",
+                    source_quotes=("fixture",),
+                    conditions=(
+                        {
+                            "field": "product_requirement",
+                            "action": "set",
+                            "value": {"kind": kind},
+                            "quote": "fixture",
+                        },
+                        {"field": "category", "action": "set", "value": "lip", "quote": "fixture"},
+                    ),
+                ),
+            ),
+        )
+    )
+    catalog = AsyncMock()
+    app = application(monkeypatch, model, catalog)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        result = await client.post(
+            "/api/chat", headers=GUEST, json={"message": "fixture", "locale": "ko"}
+        )
+    assert result.status_code == 422 and result.json()["code"] == "consultation_plan_invalid"
+    assert len(model.calls) == 1
+    catalog.search_options.assert_not_awaited()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("unresolved", [False, True])
+async def test_selected_ingredient_question_reaches_native_catalog_read_through_actual_api(
+    monkeypatch,
+    unresolved,
+):
+    question = "향료가 들어 있어? 근거를 알려줘."
+    model = Model(
+        SemanticProposal(
+            mode="tasks",
+            new_tasks=(
+                TaskProposal(
+                    task_id="T1",
+                    capability="product",
+                    operation="ingredient_check",
+                    source_quotes=(question,),
+                    references=({"selector": "selected", "target": "product", "revision": 1},),
+                    conditions=(
+                        {
+                            "field": "ingredient_conditions",
+                            "action": "set",
+                            "value": [{"ingredient_name": "향료", "operator": "includes"}],
+                            "quote": "향료",
+                        },
+                    ),
+                ),
+            ),
+        )
+    )
+    catalog = AsyncMock()
+    catalog.get_product.return_value = product("a", 10000)
+    catalog.get_ingredients.return_value = CatalogIngredients.model_validate(
+        evidence(
+            shade="real-shade",
+            name="향료",
+            **(
+                {
+                    "verdict": "UNKNOWN",
+                    "ingredientCoverage": "partial",
+                    "normalizationStatus": "unverified",
+                    "reason": "absence_not_verifiable",
+                    "ingredients": [{"name": "정제수", "sequence": 1}],
+                }
+                if unresolved
+                else {}
+            ),
+        )
+    )
+    app = application(monkeypatch, model, catalog)
+    monkeypatch.setattr(ChatService, "_answer", AsyncMock(side_effect=AssertionError("legacy")))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        result = await client.post(
+            "/api/chat",
+            headers=GUEST,
+            json={
+                "message": question,
+                "locale": "ko",
+                "requestType": "beauty_consultation",
+                "screenContext": {
+                    "screenId": "product-detail",
+                    "productId": "a",
+                    "shadeId": "real-shade",
+                },
+            },
+        )
+    assert result.status_code == 200, result.text
+    assert len(model.calls) == 2
+    assert result.json()["answer"] == "Final answer from actual read data"
+    assert result.json()["ingredientResults"][0]["productId"] == "a"
+    catalog.get_ingredients.assert_awaited_once_with(
+        "a", "real-shade", ingredient_name="향료", operator="includes"
+    )
+    canonical = json.loads(model.calls[0][1]["content"])["canonical"]
+    assert canonical["selected"]["product_id"] == "a"
+    material = json.loads(model.calls[1][1]["content"])
+    assert material["original_request"] == question
+    assert material["reads"][0]["outcome"] == ("partial" if unresolved else "fulfilled")
+
+
+def test_unified_is_opt_in_and_factory_off_preserves_existing_route(monkeypatch):
+    assert Settings(_env_file=None).unified_consultation_enabled is False
+    monkeypatch.setattr(get_settings(), "unified_consultation_enabled", False)
+    service = get_chat_service(
+        llm=object(), ar_llm=object(), catalog=object(), requests=None, sessions=None
+    )
+    assert service._unified is None
+
+
+@pytest.mark.anyio
+async def test_deployment_env_selects_unified_and_explicit_disable_restores_legacy(monkeypatch):
+    monkeypatch.setenv("UNIFIED_CONSULTATION_ENABLED", "true")
+    monkeypatch.setenv("UNIFIED_PRICING_MODEL", "synthetic-model")
+    monkeypatch.setenv(
+        "UNIFIED_MODEL_RATES_USD_PER_MILLION",
+        json.dumps(
+            {
+                "input": 0.1,
+                "cached_input": 0.01,
+                "cache_write": 0.125,
+                "output": 0.5,
+            }
+        ),
+    )
+    cfg = Settings(_env_file=None)
+    for key in type(cfg).model_fields:
+        monkeypatch.setattr(get_settings(), key, getattr(cfg, key))
+    model = Model(SemanticProposal(mode="direct", answer="fixture unified response"))
+    service = get_chat_service(
+        llm=model, ar_llm=model, catalog=AsyncMock(), requests=None, sessions=None
+    )
+    monkeypatch.setattr(service, "_answer", AsyncMock(side_effect=AssertionError("legacy")))
+    result = await service.answer(ChatRequest(message="fixture"), "guest:one")
+    assert result.answer == "fixture unified response" and len(model.calls) == 1
+    monkeypatch.setattr(get_settings(), "unified_consultation_enabled", False)
+    legacy = get_chat_service(
+        llm=model, ar_llm=model, catalog=AsyncMock(), requests=None, sessions=None
+    )
+    assert legacy._unified is None
+
+
+@pytest.mark.anyio
+async def test_public_legacy_budget_followup_reaches_catalog_with_prior_conditions(monkeypatch):
+    import time
+
+    from app.schemas.chat import BeautyContext, BeautyFilters
+    from tests.test_beauty_consultation import PlanLlm
+
+    class LegacyModel(PlanLlm):
+        model = "synthetic-model"
+
+        async def complete_with_usage(self, *args, **kwargs):
+            pytest.fail("A legacy-context turn must not start unified interpretation")
+
+    model = LegacyModel(intent="refine", scope="previous", maxPriceKRW=30000, option_search=True)
+    catalog = AsyncMock()
+    catalog.supports_product_facts = False
+    catalog.search_options.return_value = option_result(("크림",))
+    app = application(monkeypatch, model, catalog)
+    monkeypatch.setattr(get_settings(), "g1_supervisor_enabled", True)
+    previous = BeautyContext(
+        issued_at=int(time.time()),
+        filters=BeautyFilters(
+            category="skincare",
+            query="크림",
+            max_price_krw=20000,
+            ingredient_conditions=[{"ingredient_name": "세라마이드", "operator": "includes"}],
+        ),
+        candidate_ids=["p1"],
+        scope_ids=["p1"],
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        result = await client.post(
+            "/api/chat",
+            headers=GUEST,
+            json={
+                "message": "예산을 3만원 이하로 바꿔줘.",
+                "locale": "ko",
+                "requestType": "beauty_consultation",
+                "chatContext": previous.model_dump(mode="json", by_alias=True),
+            },
+        )
+    assert result.status_code == 200, result.text
+    assert catalog.search_options.call_args is not None, result.text
+    sent = catalog.search_options.call_args.args[0]
+    assert sent.max_price_krw == 30000 and sent.category == "skincare"
+    assert sent.query == "크림"
+    assert sent.ingredient_conditions[0].ingredient_name == "세라마이드"
+    assert previous.filters.max_price_krw == 20000
+    assert result.json()["products"][0]["id"] == "p1"
+
+
+@pytest.mark.anyio
+async def test_selected_product_with_legacy_filters_keeps_exact_ingredient_read(monkeypatch):
+    import time
+
+    from app.schemas.chat import BeautyContext, BeautyFilters
+    from tests.test_beauty_consultation import PlanLlm
+
+    class LegacyModel(PlanLlm):
+        model = "synthetic-model"
+
+        async def complete_with_usage(self, *args, **kwargs):
+            pytest.fail("Do not reclassify legacy-context reads in unified")
+
+    model = LegacyModel(
+        intent="detail", scope="previous", ingredient_name="향료", ingredient_lookup=True
+    )
+    catalog = AsyncMock()
+    catalog.get_product.return_value = product("a", 15000)
+    catalog.get_ingredients.return_value = CatalogIngredients.model_validate(
+        evidence(
+            pid="a",
+            shade="real-shade",
+            name="향료",
+            operator="includes",
+        )
+    )
+    app = application(monkeypatch, model, catalog)
+    previous = BeautyContext(
+        issued_at=int(time.time()),
+        filters=BeautyFilters(category="lip"),
+        candidate_ids=["a"],
+        selected_product_id="a",
+        shade_selections={"a": "real-shade"},
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        result = await client.post(
+            "/api/chat",
+            headers=GUEST,
+            json={
+                "message": "이 제품에 향료 들어 있어?",
+                "locale": "ko",
+                "requestType": "beauty_consultation",
+                "chatContext": previous.model_dump(mode="json", by_alias=True),
+            },
+        )
+    assert result.status_code == 200, result.text
+    args, kwargs = catalog.get_ingredients.call_args
+    assert args[:2] == ("a", "real-shade")
+    assert kwargs["ingredient_name"] == "향료"
+    catalog.search_options.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_factory_knowledge_uses_real_internal_and_model_adapters_with_shared_budget(
+    monkeypatch,
+):
+    from app.schemas.knowledge import Location
+    from app.services import knowledge_service
+    from tests.test_knowledge_service import Model as KnowledgeFixture
+    from tests.test_knowledge_service import Retrieval
+
+    message = "볼에 사용하나요?"
+    model = Model(
+        SemanticProposal(
+            mode="tasks",
+            new_tasks=(
+                TaskProposal(
+                    task_id="K",
+                    capability="knowledge",
+                    operation="consult",
+                    source_quotes=(message,),
+                ),
+            ),
+        )
+    )
+    app = application(monkeypatch, model, AsyncMock())
+    cfg = get_settings()
+    monkeypatch.setattr(cfg, "g5_enabled", True)
+    monkeypatch.setattr(cfg, "g5_openai_api_key", "fixture-key")
+    monkeypatch.setattr(cfg, "g5_internal_token", "fixture-token")
+    for kind, name in (("knowledge", "gpt-6.1-terra"), ("embedding", "text-embedding-3-large")):
+        monkeypatch.setattr(cfg, f"unified_{kind}_pricing_model", name)
+        monkeypatch.setattr(
+            cfg,
+            f"unified_{kind}_rates_usd_per_million",
+            dict(cfg.unified_model_rates_usd_per_million),
+        )
+    seen, clients = [], []
+
+    async def respond(request):
+        body = json.loads(request.content)
+        seen.append((request.url.path, body))
+        if request.url.path == "/search":
+            found = await Retrieval().search(body["question"], body["strategy"])
+            return httpx.Response(200, json=found.model_dump(mode="json", by_alias=True))
+        if request.url.path == "/context":
+            rows = await Retrieval().context([Location.model_validate(v) for v in body["evidence"]])
+            return httpx.Response(
+                200, json=[v.model_dump(mode="json", by_alias=True) for v in rows]
+            )
+        stage = body["text"]["format"]["name"].removeprefix("g5_")
+        output = await KnowledgeFixture().run(stage)
+        return httpx.Response(
+            200,
+            json={
+                "status": "completed",
+                "usage": output.usage,
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [
+                            {"type": "output_text", "text": json.dumps(output.content)},
+                        ],
+                    }
+                ],
+            },
+        )
+
+    def connect(settings, *, remote):
+        client = httpx.AsyncClient(
+            base_url="https://provider.test/" if remote else "http://catalog.test/",
+            transport=httpx.MockTransport(respond),
+        )
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(knowledge_service, "_knowledge_http", connect)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        result = await client.post(
+            "/api/chat", headers=GUEST, json={"message": message, "locale": "ko"}
+        )
+    assert result.status_code == 200, result.text
+    assert [path for path, _ in seen].count("/responses") == 3
+    assert [path for path, _ in seen].count("/search") == 1
+    assert [path for path, _ in seen].count("/context") == 1
+    assert all(client.is_closed for client in clients)
+    material = json.loads(model.calls[-1][1]["content"])
+    assert material["reads"][0]["capability"] == "knowledge"
+    assert material["reads"][0]["outcome"] == "fulfilled"
+
+
+@pytest.mark.anyio
+async def test_actual_entry_connects_bounded_profile_and_quality_without_global_recommend(
+    monkeypatch,
+):
+    from app.schemas.catalog import CatalogProductFactResponse
+    from tests.test_specialist_read_boundary import bounded_profile_tools
+
+    catalog, skincare, options, decisions = bounded_profile_tools(missing_review=False)
+    original_read = catalog.search_product_facts.side_effect
+
+    async def read(body):
+        result = await original_read(body)
+        assert body["productIds"] == ["p1"]
+        if body.get("skincare") is not None:
+            data = result.recommendation
+            matches = [m for m in data["overallTop10"] if m["product"]["id"] == "p1"]
+            return CatalogProductFactResponse(
+                products=[],
+                exhaustive=False,
+                recommendation={
+                    **data,
+                    "overallTop5": matches,
+                    "overallTop10": matches,
+                    "byConcern": {
+                        goal: [m for m in group if m["product"]["id"] == "p1"]
+                        for goal, group in data["byConcern"].items()
+                    },
+                },
+            )
+        return result.model_copy(
+            update={"products": [r for r in result.products if r.product.id == "p1"]}
+        )
+
+    class BoundedModel(Model):
+        async def complete_with_usage(self, messages, **kwargs):
+            if messages[0]["content"].startswith("Evaluate only the supplied product requirements"):
+                self.calls.append(messages)
+                return json.dumps({"decisions": [decisions[0]]}), {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                }
+            return await super().complete_with_usage(messages, **kwargs)
+
+    catalog.search_product_facts.side_effect = read
+    catalog.search_options.return_value = option_result()
+    catalog.get_product.return_value = options.products[0]
+    model = BoundedModel(
+        SemanticProposal(
+            mode="tasks",
+            new_tasks=(
+                TaskProposal(
+                    task_id="T1",
+                    capability="product",
+                    operation="recommend_profile",
+                    source_quotes=("fixture",),
+                    references=({"selector": "selected", "target": "product", "revision": 1},),
+                    conditions=(
+                        {
+                            "field": "category",
+                            "action": "set",
+                            "value": "skincare",
+                            "quote": "fixture",
+                        },
+                        {
+                            "field": "skin_goals",
+                            "action": "set",
+                            "value": ["dryness"],
+                            "quote": "fixture",
+                        },
+                        {
+                            "field": "max_price_krw",
+                            "action": "set",
+                            "value": 20000,
+                            "quote": "fixture",
+                        },
+                        {
+                            "field": "price_basis",
+                            "action": "set",
+                            "value": "collected_snapshot",
+                            "quote": "fixture",
+                        },
+                        {
+                            "field": "product_requirement",
+                            "action": "set",
+                            "value": {"kind": "cream"},
+                            "quote": "fixture",
+                        },
+                    ),
+                    unresolved_requirements=(
+                        {"requirement_id": "R1", "text": "light finish", "quote": "fixture"},
+                    ),
+                ),
+            ),
+        )
+    )
+    monkeypatch.setattr("app.services.chat_service.SkincareRecommendationTool", lambda _: skincare)
+    app = application(monkeypatch, model, catalog)
+    monkeypatch.setattr(get_settings(), "g5_enabled", True)
+    monkeypatch.setattr(get_settings(), "g8_enabled", True)
+    monkeypatch.setattr(get_settings(), "g5_internal_token", "fixture")
+    monkeypatch.setattr(ChatService, "_answer", AsyncMock(side_effect=AssertionError("legacy")))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        response = await client.post(
+            "/api/chat",
+            headers=GUEST,
+            json={
+                "message": "fixture",
+                "locale": "ko",
+                "screenContext": {"screenId": "product-detail", "productId": "p1"},
+            },
+        )
+    assert response.status_code == 200, response.text
+    assert [p["id"] for p in response.json()["products"]] == ["p1"]
+    skincare.recommend.assert_not_awaited()
+    assert catalog.search_options.call_args.args[0].product_ids == ["p1"]
+    material = json.loads(model.calls[-1][1]["content"])
+    result = material["reads"][0]
+    assert result["operation"] == "recommend_profile"
+    assert result["data"]["recommendation_candidates"][0]["quality_checks"][0]["verdict"] == "MATCH"
+    assert {c["field"] for c in result["conditions"]} >= {
+        "skin_goals",
+        "product_requirement",
+        "max_price_krw",
+    }
+
+
+@pytest.mark.anyio
+async def test_unknown_prices_stop_before_any_model_transmission(monkeypatch):
+    model = Model(SemanticProposal(mode="direct", answer="unused"))
+    app = application(monkeypatch, model, AsyncMock())
+    monkeypatch.setattr(get_settings(), "unified_pricing_model", None)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post("/api/chat", headers=GUEST, json={"message": "hello"})
+    assert response.status_code == 503
+    assert response.json()["code"] == "consultation_budget_exceeded"
+    assert model.calls == []
+
+
+@pytest.mark.anyio
+async def test_enabled_factory_keeps_ar_on_its_protected_entry(monkeypatch):
+    model = Model(SemanticProposal(mode="direct", answer="unused"))
+    application(monkeypatch, model, AsyncMock())
+    service = get_chat_service(
+        llm=model, ar_llm=model, catalog=AsyncMock(), requests=None, sessions=None
+    )
+    legacy = AsyncMock(return_value=ChatResponse(answer="AR boundary", products=[]))
+    monkeypatch.setattr(service, "_answer", legacy)
+    request = ChatRequest.model_validate(ar_payload())
+    response = await service.answer(request, "guest:one")
+    assert response.answer == "AR boundary" and legacy.await_count == 1
+    assert model.calls == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "operation,focus,needle",
+    [
+        ("guide", {"operation": "guide"}, "아이섀도"),
+        ("registered_products", {"operation": "registered_products"}, "Listed only"),
+        ("registered_products", {"operation": "registered_products", "zone": "lip"}, "Listed only"),
+        (
+            "advice",
+            {
+                "operation": "advice",
+                "zone": "blush",
+                "advice_kind": "position",
+                "allow_general": True,
+            },
+            "바깥쪽",
+        ),
+        (
+            "advice",
+            {"operation": "advice", "zone": "blush", "advice_kind": "tool", "allow_general": True},
+            "브러시",
+        ),
+    ],
+)
+async def test_style_request_uses_actual_factory_and_delivers_the_requested_specialist_data(
+    monkeypatch,
+    operation,
+    focus,
+    needle,
+):
+    from tests.test_style_recipe import StyleCatalog
+
+    model = Model(
+        SemanticProposal(
+            mode="tasks",
+            new_tasks=(
+                TaskProposal(
+                    task_id="T1",
+                    capability="style",
+                    operation=operation,
+                    source_quotes=("fixture",),
+                    references=({"selector": "selected", "target": "look", "revision": 1},),
+                    style_focus=focus,
+                ),
+            ),
+        )
+    )
+    app = application(monkeypatch, model, StyleCatalog())
+    monkeypatch.setattr(ChatService, "_answer", AsyncMock(side_effect=AssertionError("legacy")))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/api/chat",
+            headers=GUEST,
+            json={
+                "message": "fixture",
+                "locale": "ko",
+                "requestType": "style_consultation",
+                "styleContext": {"kind": "video", "lookId": "ST-A", "currentStep": 1},
+            },
+        )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["styleRecipe"]["lookId"] == "ST-A"
+    assert body["styleContext"]["currentStep"] == 1
+    material = json.loads(model.calls[1][1]["content"])
+    data = material["reads"][0]["data"]
+    assert needle in json.dumps(data, ensure_ascii=False)
+    if operation == "registered_products":
+        assert "specialist_guidance" not in data
+        assert "catalog_products" not in data and "products" not in data
+        assert data["registered_product_count"] == len(data["style_recipe"]["products"])
+        assert all(set(p) == {"label", "zone"} for p in data["style_recipe"]["products"])
+        if focus.get("zone"):
+            assert all(p["zone"] == focus["zone"] for p in data["style_recipe"]["products"])
+        else:
+            assert len(data["style_recipe"]["products"]) == 3
+    else:
+        assert needle in data["specialist_guidance"]
+    assert len(model.calls) == 2
+
+
+@pytest.mark.anyio
+async def test_stale_recipe_step_is_not_executed_as_a_fresh_step(monkeypatch):
+    from tests.test_style_recipe import StyleCatalog
+
+    model = Model(
+        SemanticProposal(
+            mode="tasks",
+            new_tasks=(
+                TaskProposal(
+                    task_id="T1",
+                    capability="style",
+                    operation="step",
+                    source_quotes=("fixture",),
+                    references=({"selector": "selected", "target": "look", "revision": 1},),
+                    style_focus={"operation": "step", "step": 2},
+                ),
+            ),
+        )
+    )
+    app = application(monkeypatch, model, StyleCatalog())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/api/chat",
+            headers=GUEST,
+            json={
+                "message": "fixture",
+                "locale": "ko",
+                "styleContext": {
+                    "kind": "video",
+                    "lookId": "ST-A",
+                    "currentStep": 1,
+                    "recipeVersion": "stale-version",
+                },
+            },
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["styleStatus"] == "clarification"
+    material = json.loads(model.calls[1][1]["content"])
+    assert material["reads"][0]["outcome"] == "needs_input"
+
+
+@pytest.mark.anyio
+async def test_style_search_keeps_metadata_selection_inside_the_existing_specialist(monkeypatch):
+    from tests.test_style_recipe import video
+
+    class SearchModel(Model):
+        async def complete_with_tools(
+            self,
+            messages,
+            tools,
+            *,
+            required_tool=None,
+            max_output_tokens=None,
+        ):
+            assert tools, "No redundant acknowledgement model call is needed"
+            if required_tool != "select_looks":
+                return await super().complete_with_tools(
+                    messages,
+                    tools,
+                    required_tool=required_tool,
+                    max_output_tokens=max_output_tokens,
+                )
+            self.calls.append(messages)
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "tool_calls": [
+                                {
+                                    "type": "function",
+                                    "function": {
+                                        "name": "select_looks",
+                                        "arguments": json.dumps(
+                                            {
+                                                "looks": [{"index": 0, "match": "fixture"}],
+                                                "adjustments": [],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ]
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            }, 0.0
+
+    look = video()
+    look.title = "fixture style"
+    catalog = AsyncMock()
+    catalog.fetch_looks.return_value = []
+    catalog.fetch_style_looks.return_value = [look]
+    model = SearchModel(
+        SemanticProposal(
+            mode="tasks",
+            new_tasks=(
+                TaskProposal(
+                    task_id="T1",
+                    capability="style",
+                    operation="search",
+                    source_quotes=("fixture",),
+                ),
+            ),
+        )
+    )
+    app = application(monkeypatch, model, catalog)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/api/chat", headers=GUEST, json={"message": "fixture", "locale": "ko"}
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["styleCandidates"][0]["lookId"] == "ST-A"
+    assert len(model.calls) == 3
+    assert json.loads(model.calls[-1][1]["content"])["reads"][0]["operation"] == "search"
+
+
+def synthetic_shopping_result(*, reference=False, base=False):
+    from app.schemas.catalog import OptionSearchResponse
+
+    checks = [
+        {"condition": "identity", "verdict": "MATCH", "reason": "verified_option"},
+        {
+            "condition": "price",
+            "verdict": "MATCH",
+            "reason": "requested_price_basis",
+            "sourceRef": "/api/products/a",
+            "sourceVersion": "price-v1",
+        },
+    ]
+    if reference:
+        checks.append(
+            {
+                "condition": "texture",
+                "verdict": "UNKNOWN",
+                "reason": "option_texture_unverified",
+                "textureBasis": "product_name",
+                "textureCode": "matte",
+                "sourceRef": "https://catalog.test/product/a",
+                "sourceVersion": "texture-v1",
+            }
+        )
+    return OptionSearchResponse.model_validate(
+        {
+            "status": "PARTIAL" if reference else "SUCCESS",
+            "items": [
+                {
+                    "productId": "a",
+                    "shadeId": "real-shade",
+                    "optionId": "option-a",
+                    "sourceVersion": "option-v1",
+                    **({"productType": "cushion"} if base else {}),
+                    "group": "REFERENCE_ONLY" if reference else "ELIGIBLE",
+                    "checks": checks,
+                    "price": {
+                        "requestedBasis": "catalog_reference",
+                        "observedBasis": "catalog_reference",
+                        "amountKRW": 15000,
+                        "sourceRef": "/api/products/a",
+                        "sourceVersion": "price-v1",
+                        "checkedAt": "2026-12-01T00:00:00Z",
+                    },
+                }
+            ],
+            "products": [],
+            "checkedScope": {
+                "candidateProducts": 1,
+                "candidateOptions": 1,
+                "checkedOptions": 1,
+                "unidentifiedOptions": 0,
+                "exhaustive": True,
+                "stoppedReason": "COMPLETE",
+                "errors": 0,
+            },
+            "excludedCount": 0,
+            "omittedCount": 0,
+        }
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("base", [False, True])
+async def test_product_search_handoff_enriches_same_product_and_preserves_unresolved_goal(
+    monkeypatch,
+    base,
+):
+    conditions = [
+        {"field": "max_price_krw", "action": "set", "value": 30000, "quote": "fixture"},
+    ]
+    if base:
+        conditions.append(
+            {"field": "product_type", "action": "set", "value": "cushion", "quote": "fixture"}
+        )
+    else:
+        conditions += [
+            {"field": "category", "action": "set", "value": "lip", "quote": "fixture"},
+            {"field": "texture", "action": "set", "value": "matte", "quote": "fixture"},
+        ]
+    model = Model(
+        SemanticProposal(
+            mode="tasks",
+            new_tasks=(
+                TaskProposal(
+                    task_id="T1",
+                    capability="product",
+                    operation="search",
+                    source_quotes=("fixture",),
+                    conditions=conditions,
+                    unresolved_requirements=(
+                        {"requirement_id": "R1", "text": "quality information", "quote": "fixture"},
+                    ),
+                ),
+            ),
+        )
+    )
+    catalog = AsyncMock()
+    raw = synthetic_shopping_result(reference=not base, base=base)
+    catalog.search_options.return_value = raw
+    catalog.get_product.return_value = product("a", 15000, category="base" if base else "lip")
+    app = application(monkeypatch, model, catalog)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/api/chat", headers=GUEST, json={"message": "fixture", "locale": "ko"}
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["products"] == []
+    material = json.loads(model.calls[-1][1]["content"])
+    read = material["reads"][0]
+    assert read["unresolved_requirements"][0]["requirement_id"] == "R1"
+    assert read["outcome"] == "partial"
+    assert read["data"]["recommendation_candidates"] == []
+    candidate = read["data"]["reference_candidates"][0]
+    assert candidate["name"] == "a" and candidate["price"]["amountKRW"] == 15000
+    wire = catalog.search_options.call_args.args[0]
+    assert wire.category == ("base" if base else "lip")
+    if base:
+        assert wire.product_type == "cushion"
+    else:
+        assert raw.items[0].checks[-1].verdict == "UNKNOWN"
+
+
+@pytest.mark.anyio
+async def test_product_enrichment_rejects_another_products_metadata(monkeypatch):
+    model = Model(
+        SemanticProposal(
+            mode="tasks",
+            new_tasks=(
+                TaskProposal(
+                    task_id="T1",
+                    capability="product",
+                    operation="search",
+                    source_quotes=("fixture",),
+                    conditions=(
+                        {"field": "category", "action": "set", "value": "lip", "quote": "fixture"},
+                        {"field": "texture", "action": "set", "value": "matte", "quote": "fixture"},
+                    ),
+                ),
+            ),
+        )
+    )
+    catalog = AsyncMock()
+    catalog.search_options.return_value = synthetic_shopping_result(reference=True)
+    catalog.get_product.return_value = product("wrong-owner-product", 15000)
+    app = application(monkeypatch, model, catalog)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/api/chat", headers=GUEST, json={"message": "fixture", "locale": "ko"}
+        )
+    assert response.status_code == 200, response.text
+    material = json.loads(model.calls[-1][1]["content"])
+    assert "wrong-owner-product" not in json.dumps(material)
+    assert not material["reads"][0]["data"]["recommendation_candidates"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("verdict", ["MATCH", "UNKNOWN"])
+@pytest.mark.parametrize("combined", [False, True])
+async def test_factory_connects_product_review_judgment_without_relaxing_requirements(
+    monkeypatch,
+    verdict,
+    combined,
+):
+    from tests.test_product_quality_service import decision, source
+
+    class QualityModel(Model):
+        async def complete_with_usage(self, messages, **kwargs):
+            if messages[0]["content"].startswith("Evaluate only the supplied product requirements"):
+                self.calls.append(messages)
+                return json.dumps(
+                    {
+                        "decisions": [
+                            decision(
+                                **(
+                                    {}
+                                    if verdict == "MATCH"
+                                    else {
+                                        "verdict": "UNKNOWN",
+                                        "evidence_id": None,
+                                        "quote": None,
+                                    }
+                                )
+                            )
+                        ]
+                    }
+                ), {"prompt_tokens": 100, "completion_tokens": 20}
+            if combined and len(self.calls) == 1:
+                self.calls.append(messages)
+                return "Ordinary explanation", {"prompt_tokens": 100, "completion_tokens": 20}
+            return await super().complete_with_usage(messages, **kwargs)
+
+    proposal = SemanticProposal(
+        mode="tasks",
+        new_tasks=(
+            (
+                TaskProposal(
+                    task_id="G",
+                    capability="general",
+                    operation="explain",
+                    source_quotes=("fixture",),
+                ),
+            )
+            if combined
+            else ()
+        )
+        + (
+            TaskProposal(
+                task_id="T1",
+                capability="product",
+                operation="search",
+                source_quotes=("fixture",),
+                conditions=(
+                    {"field": "category", "action": "set", "value": "lip", "quote": "fixture"},
+                ),
+                unresolved_requirements=(
+                    {"requirement_id": "R1", "text": "quality information", "quote": "fixture"},
+                ),
+            ),
+        ),
+    )
+    model, catalog = QualityModel(proposal), AsyncMock()
+    catalog.supports_product_facts = True
+    catalog.search_product_facts.return_value = source()
+    catalog.search_options.return_value = synthetic_shopping_result()
+    catalog.get_product.return_value = product("a", 15000)
+    app = application(monkeypatch, model, catalog)
+    monkeypatch.setattr(get_settings(), "g8_enabled", True)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/api/chat", headers=GUEST, json={"message": "fixture", "locale": "ko"}
+        )
+    assert response.status_code == 200, response.text
+    assert bool(response.json()["products"]) == (verdict == "MATCH")
+    material = json.loads(model.calls[-1][1]["content"])
+    read = next(r for r in material["reads"] if r["capability"] == "product")
+    name = "recommendation_candidates" if verdict == "MATCH" else "reference_candidates"
+    assert read["data"][name][0]["quality_checks"][0]["verdict"] == verdict
+    assert read["data"]["product_review_facts"][0]["evidenceId"] == "f1"
+    assert catalog.search_options.call_args.args[0].product_ids == ["a"]
+    assert len(model.calls) == (4 if combined else 3)
+    assert read["applied_memory"] == []
+    assert {c["field"] for c in read["conditions"]} == {"category"}
+    assert read["unresolved_requirements"][0]["requirement_id"] == "R1"
+    if combined:
+        general = next(r for r in material["reads"] if r["capability"] == "general")
+        assert general["data"]["general_guidance"] == "Ordinary explanation"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("literal_kind", [False, True])
+@pytest.mark.parametrize("combined", [False, True])
+@pytest.mark.parametrize("reference", [False, True])
+async def test_factory_connects_explicit_skin_goal_without_invented_memory(
+    monkeypatch,
+    literal_kind,
+    combined,
+    reference,
+):
+    from app.schemas.skincare_recommendation import SkincareRecommendation
+    from tests.test_skincare_recommendation_tool import match, payload
+
+    recommendation = SkincareRecommendation.model_validate(
+        payload(
+            ("dryness",),
+            matches=[match("dryness")],
+        )
+    )
+    skincare = AsyncMock()
+    skincare.recommend.return_value = recommendation
+    monkeypatch.setattr("app.services.chat_service.SkincareRecommendationTool", lambda _: skincare)
+
+    class GoalModel(Model):
+        async def complete_with_usage(self, messages, **kwargs):
+            if reference and messages[0]["content"].startswith("Write the final"):
+                self.calls.append(messages)
+                material = json.loads(messages[1]["content"])
+                return json.dumps(
+                    {
+                        "answer": "Actual skincare reference",
+                        "used_evidence_ids": [material["evidence"][0]["id"]],
+                        "reference_product_ids": ["product-1"],
+                    }
+                ), {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                }
+            if combined and len(self.calls) == 1:
+                self.calls.append(messages)
+                return "Ordinary concern explanation", {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                }
+            return await super().complete_with_usage(messages, **kwargs)
+
+    model = GoalModel(
+        SemanticProposal(
+            mode="tasks",
+            new_tasks=(
+                (
+                    TaskProposal(
+                        task_id="G",
+                        capability="general",
+                        operation="explain",
+                        source_quotes=("fixture",),
+                    ),
+                )
+                if combined
+                else ()
+            )
+            + (
+                TaskProposal(
+                    task_id="T1",
+                    capability="product",
+                    operation="recommend_profile",
+                    source_quotes=("fixture",),
+                    conditions=(
+                        {
+                            "field": "category",
+                            "action": "set",
+                            "value": "skincare",
+                            "quote": "fixture",
+                        },
+                        {
+                            "field": "skin_goals",
+                            "action": "set",
+                            "value": ["dryness"],
+                            "quote": "fixture",
+                        },
+                        {
+                            "field": "moisturizing",
+                            "action": "set",
+                            "value": True,
+                            "quote": "fixture",
+                        },
+                        {
+                            "field": "max_price_krw",
+                            "action": "set",
+                            "value": 20000,
+                            "quote": "fixture",
+                        },
+                    )
+                    + (
+                        (
+                            {
+                                "field": "product_requirement",
+                                "action": "set",
+                                "value": {"name_term": "제품"},
+                                "quote": "제품",
+                            },
+                        )
+                        if literal_kind
+                        else ()
+                    ),
+                ),
+            ),
+        )
+    )
+    raw = synthetic_shopping_result(reference=reference)
+    raw.items[0].product_id, raw.items[0].option_id = "product-1", "option-1"
+    raw.items[0].shade_id = None
+    if reference:
+        raw.items[0].group = "REFERENCE_ONLY"
+    raw.products = [recommendation.overall_top10[0].product]
+    catalog = AsyncMock()
+    catalog.search_options.return_value = raw
+    app = application(monkeypatch, model, catalog)
+    monkeypatch.setattr(get_settings(), "g8_enabled", True)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/api/chat", headers=GUEST, json={"message": "fixture 제품", "locale": "ko"}
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["products"][0]["id"] == "product-1"
+    supplied = skincare.recommend.call_args.args[0]
+    assert supplied.goals == ["dryness"] and supplied.skin_type is None
+    assert not response.json().get("appliedMemories")
+    reads = json.loads(model.calls[-1][1]["content"])["reads"]
+    data = next(r["data"] for r in reads if r["capability"] == "product")
+    candidate = data["reference_candidates" if reference else "recommendation_candidates"][0]
+    if reference:
+        assert data["recommendation_candidates"] == []
+        assert response.json()["optionSearch"]["items"][0]["group"] == "REFERENCE_ONLY"
+    assert {"skin_goals", "moisturizing", "max_price_krw"} <= set(candidate["matched_conditions"])
+    assert candidate["skincare_reasons"][0]["reasons"][0]["goal"] == "dryness"
+    assert catalog.search_options.call_args.args[0].query == ("제품" if literal_kind else "")
+    assert catalog.search_options.call_args.args[0].max_price_krw == 20000
+    assert len(model.calls) == (3 if combined else 2)
+    if combined:
+        assert (
+            next(r for r in reads if r["capability"] == "general")["data"]["general_guidance"]
+            == "Ordinary concern explanation"
+        )
+
+
+@pytest.mark.anyio
+async def test_guest_cannot_gain_saved_color_from_a_semantic_need(monkeypatch):
+    from app.schemas.consultation_request import MemoryNeed
+
+    message = "내 취향에 맞는 립 제품 추천해줘"
+    model = Model(
+        SemanticProposal(
+            mode="tasks",
+            new_tasks=(
+                TaskProposal(
+                    task_id="P",
+                    capability="product",
+                    operation="search",
+                    source_quotes=(message,),
+                    conditions=(
+                        {"field": "category", "action": "set", "value": "lip", "quote": "립"},
+                    ),
+                    memory_needs=(MemoryNeed(key="makeup.color", area="lip"),),
+                ),
+            ),
+        )
+    )
+    catalog = AsyncMock()
+    app = application(monkeypatch, model, catalog)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/api/chat", headers=GUEST, json={"message": message, "locale": "ko"}
+        )
+    assert response.status_code == 503
+    assert response.json()["code"] == "consultation_memory_unavailable"
+    catalog.search_options.assert_not_awaited()
+    assert len(model.calls) == 1

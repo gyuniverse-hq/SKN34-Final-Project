@@ -672,6 +672,105 @@ class FilteredCatalog(Catalog):
 
 
 @pytest.mark.anyio
+async def test_structured_owned_declaration_survives_budget_change_and_can_be_cleared():
+    from app.schemas.consultation_request import OwnedZoneChange
+    from app.schemas.owned_look_context import OwnedLookFilters
+
+    catalog = FilteredCatalog()
+    # This recipe has no registered blush product. The user requests one separately.
+    catalog.look.items = [item for item in catalog.look.items if item.product_id == "lip-a"]
+    req = request([owned("lip-a", "lip-a-shade")], "블러셔는 없어")
+    first = await execute_owned_look(
+        req,
+        catalog,
+        prepared_read=True,
+        declaration_changes=(
+            OwnedZoneChange(
+                zone="blush",
+                status="missing",
+                quote="블러셔는 없어",
+            ),
+        ),
+        read_filters=OwnedLookFilters(max_price_krw=20000),
+    )
+    assert [p.id for p in first.products] == ["blush-b"]
+    assert first.owned_look_options.selections[0].option_id == "blush-b-sale"
+    assert first._owned_look_context.declarations["blush"].confirmed_current
+    assert catalog.option_calls[-1].price_basis == "collected_snapshot"
+    assert not any(p.product_id == "blush-b" for p in first.style_recipe.products)
+
+    req.message = "예산만 변경"
+    second = await execute_owned_look(
+        req,
+        catalog,
+        prepared=first._owned_look_context,
+        read_filters=OwnedLookFilters(max_price_krw=10000),
+    )
+    assert not second.products
+    assert second._owned_look_context.declarations == first._owned_look_context.declarations
+    assert catalog.option_calls[-1].max_price_krw == 10000
+    blush = next(i for i in second._owned_look_outcome.items if i.zone == "blush")
+    assert blush.status == "excluded"
+
+    req.message = "미보유 선언 철회"
+    third = await execute_owned_look(
+        req,
+        catalog,
+        prepared=second._owned_look_context,
+        declaration_changes=(OwnedZoneChange(zone="blush", action="clear", quote=req.message),),
+    )
+    assert "blush" not in third._owned_look_context.declarations
+    assert third._owned_look_context.filters.max_price_krw == 10000
+    assert not third.products
+    assert not third.memory_proposal
+
+
+@pytest.mark.anyio
+async def test_bounded_owned_read_never_guesses_declarations_from_natural_language():
+    catalog = FilteredCatalog()
+    req = request([], "블러셔는 없어")
+    response = await execute_owned_look(req, catalog, prepared_read=True)
+    assert not response._owned_look_context.declarations
+    assert not response.products
+    assert all(i.status == "ownership_unknown" for i in response._owned_look_outcome.items)
+    assert not catalog.option_calls
+
+
+@pytest.mark.anyio
+async def test_additional_owned_request_does_not_accept_unverified_current_price():
+    from app.schemas.consultation_request import OwnedZoneChange
+    from app.schemas.owned_look_context import OwnedLookFilters
+
+    catalog = FilteredCatalog()
+    catalog.look.items = [item for item in catalog.look.items if item.product_id == "lip-a"]
+    req = request([owned("lip-a", "lip-a-shade")], "추가 요청")
+    response = await execute_owned_look(
+        req,
+        catalog,
+        prepared_read=True,
+        declaration_changes=(OwnedZoneChange(zone="blush", status="missing", quote="추가 요청"),),
+        read_filters=OwnedLookFilters(price_basis="current_offer"),
+    )
+    assert catalog.option_calls and not response.products
+    assert not response.owned_look_options.selections
+
+
+@pytest.mark.anyio
+async def test_unbound_owned_declaration_is_rejected_before_catalog_read():
+    from app.schemas.consultation_request import OwnedZoneChange
+
+    catalog = FilteredCatalog()
+    with pytest.raises(ValueError, match="Unbound"):
+        await execute_owned_look(
+            request([]),
+            catalog,
+            prepared_read=True,
+            declaration_changes=(OwnedZoneChange(zone="blush", status="missing", quote="unbound"),),
+        )
+    assert not catalog.look_calls and not catalog.searches
+
+
+@pytest.mark.anyio
 async def test_budget_ingredient_keep_change_release_actual_tool_inputs(record_property):
     catalog = FilteredCatalog()
     req = request([owned("lip-a", "lip-a-shade")], "블러셔는 없어. 2만원 이하, 향료 제외.")

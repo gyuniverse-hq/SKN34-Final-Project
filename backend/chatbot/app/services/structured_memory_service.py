@@ -3,6 +3,7 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
@@ -130,7 +131,7 @@ async def issue_group(
     locale: str,
     drafts: list[StructuredMemoryValue],
     prior: bool,
-) -> None:
+) -> Literal["proposed", "already_saved", "not_proposed"]:
     current = await session.scalar(
         select(ChatMessage).where(
             ChatMessage.conversation_id == room_id,
@@ -141,6 +142,7 @@ async def issue_group(
     if current is None:
         raise ValueError("Missing source for structured memory")
     source_ids = [current.id]
+    blocked = False
     if prior and not drafts:
         previous = await session.scalar(
             select(ChatMessage)
@@ -164,7 +166,7 @@ async def issue_group(
                 .limit(1)
             )
             if legacy_blocked is not None:
-                return
+                return "not_proposed"
             rejected = (
                 select(ChatMemoryProposalItem.semantic_key)
                 .join(ChatMemorySource, ChatMemorySource.item_id == ChatMemoryProposalItem.id)
@@ -183,15 +185,19 @@ async def issue_group(
                 )
             )
             excluded = set(await session.scalars(rejected.union(revoked)))
+            blocked = any(draft.key in excluded for draft in drafts)
             drafts = [draft for draft in drafts if draft.key not in excluded]
             source_ids.append(previous.id)
     choices = []
+    duplicates = 0
+    ambiguous = blocked
     skin_types: dict[str | None, set[str]] = {}
     for draft in drafts:
         if draft.key == "skin.type":
             skin_types.setdefault(draft.context, set()).add(draft.value["type"])
     for draft in drafts:
         if draft.key == "skin.type" and len(skin_types[draft.context]) != 1:
+            ambiguous = True
             continue
         if any(
             draft.key == choice.key
@@ -201,10 +207,12 @@ async def issue_group(
         ):
             continue
         duplicate, target = await _match(session, owner, draft)
-        if not duplicate:
+        if duplicate:
+            duplicates += 1
+        else:
             choices.append((draft, target))
     if not choices:
-        return
+        return "already_saved" if duplicates and not ambiguous else "not_proposed"
 
     repo = MemoryRepository(session)
     epoch = await repo.owner_epoch(owner)
@@ -244,6 +252,7 @@ async def issue_group(
         for source in source_ids
     )
     await session.flush()
+    return "proposed"
 
 
 def _record(

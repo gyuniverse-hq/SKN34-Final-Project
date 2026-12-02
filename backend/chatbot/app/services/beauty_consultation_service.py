@@ -30,7 +30,7 @@ from app.schemas.chat import (
     ProductEvidence,
     ProductRef,
 )
-from app.schemas.memory import AppliedSkinTypeMemory
+from app.schemas.memory import AppliedColorMemory, AppliedSkinTypeMemory
 from app.schemas.supervisor import (
     ConditionCheck,
     EvidenceRef,
@@ -40,6 +40,9 @@ from app.schemas.supervisor import (
     ToolResult,
 )
 from app.services.consultation_memory import (
+    _color_preference,
+    _matching_color_shade,
+    has_catalog_color_preference,
     inventory_mode,
     prompt_memories,
     rank_catalog_by_memory,
@@ -47,6 +50,8 @@ from app.services.consultation_memory import (
     verified_inventory_matches,
 )
 from app.services.g1_catalog_tool import InvalidShadeSelection
+from app.services.ingredient_evidence_policy import ingredient_condition_verdict
+from app.services.memory_registry import normalize
 from app.services.skincare_recommendation_tool import SkincareRecommendationTool
 
 CONTEXT_TTL_SECONDS = 600
@@ -2325,6 +2330,27 @@ async def _ingredient_consultation(req, plan, catalog, filters):
         if pid in context.candidate_ids
     }
     filtering = plan.intent in {"search", "refine"}
+
+    def current_condition(result, condition):
+        if filtering or condition.verdict == "ERROR":
+            return condition.verdict
+        if condition.verdict != "UNKNOWN":
+            # Mixed lookups already retain each verified child decision; one unknown
+            # child must not erase a different child's confirmed fact.
+            same = (result.product_id, result.option_id, result.shade_id) == (
+                condition.product_id,
+                condition.option_id,
+                condition.shade_id,
+            ) and result.synthetic == condition.synthetic
+            return condition.verdict if same else "UNKNOWN"
+        return ingredient_condition_verdict(result, condition)
+
+    def current_result(result):
+        if filtering or not result.conditions:
+            return result.verdict
+        verdicts = {current_condition(result, c) for c in result.conditions}
+        return next((v for v in ("NOT_MATCH", "ERROR", "UNKNOWN") if v in verdicts), "MATCH")
+
     fragrance_filter = filtering and context.filters.fragrance_free
     conditions = (
         filters.ingredient_conditions
@@ -2528,7 +2554,8 @@ async def _ingredient_consultation(req, plan, catalog, filters):
         not fragrance_filter
         and bool(results)
         and all(
-            r.verified and all(c.verdict in {"MATCH", "NOT_MATCH"} for c in r.conditions)
+            r.verified
+            and all(current_condition(r, c) in {"MATCH", "NOT_MATCH"} for c in r.conditions)
             for r in results
         )
     )
@@ -2551,8 +2578,9 @@ async def _ingredient_consultation(req, plan, catalog, filters):
             and not plan.compare_ordinals
         ):
             condition = result.conditions[0]
-            if condition.operator == "includes" and condition.verdict in {"MATCH", "NOT_MATCH"}:
-                observation = "들어 있어요" if condition.verdict == "MATCH" else "들어 있지 않아요"
+            verdict = current_condition(result, condition)
+            if condition.operator == "includes" and verdict in {"MATCH", "NOT_MATCH"}:
+                observation = "들어 있어요" if verdict == "MATCH" else "들어 있지 않아요"
                 lines.append(f"{shade_name}에는 {condition.ingredient_name} 성분이 {observation}.")
                 continue
         if result.conditions and (
@@ -2561,13 +2589,14 @@ async def _ingredient_consultation(req, plan, catalog, filters):
             locale_index = ["ko", "en", "ja", "zh"].index(req.locale)
             parts = {}
             for index, condition in enumerate(result.conditions):
-                if condition.verdict == "ERROR":
+                verdict = current_condition(result, condition)
+                if verdict == "ERROR":
                     message = labels[4]
                     issue = INGREDIENT_ISSUES.get(condition.reason)
                     if issue:
                         message += " " + issue[locale_index]
-                elif condition.verdict in {"MATCH", "NOT_MATCH"}:
-                    message = labels[5 if condition.verdict == "MATCH" else 6]
+                elif verdict in {"MATCH", "NOT_MATCH"}:
+                    message = labels[5 if verdict == "MATCH" else 6]
                 elif condition.reason == "mapping_not_verified":
                     message = labels[1]
                 elif condition.reason == "evidence_not_reviewed":
@@ -2576,7 +2605,7 @@ async def _ingredient_consultation(req, plan, catalog, filters):
                     message = labels[3 if result.ingredient_coverage == "partial" else 14]
                 else:
                     message = labels[13]
-                key = (None if condition.verdict == "UNKNOWN" else index, message)
+                key = (None if verdict == "UNKNOWN" else index, message)
                 parts.setdefault(key, []).append(condition.ingredient_name)
             text = " ".join(
                 f"{', '.join(names)}: {message}" for (_, message), names in parts.items()
@@ -2676,7 +2705,7 @@ async def _ingredient_consultation(req, plan, catalog, filters):
             product_id=r.product_id,
             shade_id=r.shade_id,
             evidence_id=r.evidence_id,
-            verdict=r.verdict,
+            verdict=current_result(r),
             reason=r.reason,
         )
         for r in results
@@ -2702,26 +2731,94 @@ async def _ingredient_consultation(req, plan, catalog, filters):
     )
 
 
-async def _recommend_with_skin_type(req, plan, catalog, filters, skincare):
-    selection = skincare_recommendation_request(req)
+async def _recommend_with_skin_type(
+    req,
+    plan,
+    catalog,
+    filters,
+    skincare,
+    *,
+    recommendation=None,
+    allow_user_profile=False,
+    candidate_references=None,
+):
+    if (
+        allow_user_profile
+        and recommendation is not None
+        and recommendation.pending_memory is None
+        and (
+            recommendation.goals
+            or (
+                recommendation.skin_type_source == "user"
+                and recommendation.skin_type in {"dry", "oily"}
+            )
+        )
+    ):
+        from app.schemas.skincare_recommendation import SkincareToolInput
+
+        selection = (
+            None,
+            SkincareToolInput(
+                intent_mode="goal_based" if recommendation.goals else "profile_only",
+                goals=list(recommendation.goals),
+                skin_type=recommendation.skin_type,
+            ),
+        )
+    else:
+        selection = skincare_recommendation_request(req, recommendation=recommendation)
     if selection is None:
         return None
+    if recommendation is not None and recommendation.product_requirement is not None:
+        if (
+            req._product_requirement is not None
+            and (req._product_requirement.kind or req._product_requirement.name_term)
+            and req._product_requirement != recommendation.product_requirement
+        ):
+            raise ApiError(400, "Conflicting product requirements", "invalid_specialist_input")
+        req = req.model_copy(deep=True)
+        req._product_requirement = recommendation.product_requirement
     memory, tool_input = selection
     try:
         result = await skincare.recommend(tool_input)
     except UpstreamError:
         return None
-    # A candidate must have an explicit goal and a profile contribution from V4.
+    # Profile-only evidence must match the actual supplied profile, not an invented concern.
     # This contract identifies unshaded options by product and exact source option ID.
+    profile_goal = {"dry": "dryness", "oily": "oiliness"}.get(tool_input.skin_type)
+    # Apply the existing product-kind contract before the six-option verification limit.
+    from app.schemas.consultation_task import ProductRequirement
+    from app.services.product_search_contract import inspect_candidates
+
+    accepted, _, _ = inspect_candidates(
+        [m.product for m in result.overall_top10],
+        req._product_requirement or ProductRequirement(),
+    )
+    accepted_ids = {p.id for p in accepted}
     scope = [
         IngredientSelection(product_id=match.product.id, option_id=match.option_id)
         for match in result.overall_top10
-        if not match.product.shades
+        if match.product.id in accepted_ids
+        and not match.product.shades
+        and (
+            candidate_references is None
+            or any(
+                ref.product_id == match.product.id
+                and (ref.option_id is None or ref.option_id == match.option_id)
+                and ref.shade_id is None
+                for ref in candidate_references
+            )
+        )
         and any(
-            reason.goal in tool_input.goals and "conversation" in reason.sources
+            (reason.goal == profile_goal and "skinProfile" in reason.sources)
+            if tool_input.intent_mode == "profile_only"
+            else (reason.goal in tool_input.goals and "conversation" in reason.sources)
             for reason in match.reasons
         )
-        and any("skinProfile" in reason.sources for reason in match.reasons)
+        and (
+            tool_input.intent_mode != "profile_only"
+            and tool_input.skin_type is None
+            or any("skinProfile" in reason.sources for reason in match.reasons)
+        )
     ][:6]
     if not scope:
         return None
@@ -2742,14 +2839,81 @@ async def _recommend_with_skin_type(req, plan, catalog, filters, skincare):
         and (item.product_id, item.option_id) in allowed
         for item in response.option_search.items
     ):
+        if (
+            allow_user_profile
+            and response.option_search
+            and any(
+                item.group == "REFERENCE_ONLY" and (item.product_id, item.option_id) in allowed
+                for item in response.option_search.items
+            )
+        ):
+            return response
         return None
     if req.locale != "ko":
-        response.answer = TEXT[req.locale]["found"].format(count=len(response.products))
+        matching_ids = {
+            i.product_id
+            for i in response.option_search.items
+            if i.group == "ELIGIBLE" and i.product_id in displayed
+        }
+        response.answer = TEXT[req.locale]["found"].format(count=len(matching_ids))
+        if matching_ids != displayed or response.option_search.status == "PARTIAL":
+            response.answer += {
+                "en": " Some conditions or candidates remain unverified; see the option checks.",
+                "ja": " 一部の条件や候補は未確認です。オプション別の確認結果をご覧ください。",
+                "zh": " 部分条件或候选仍未核实，请查看各选项的核查结果。",
+            }[req.locale]
     if memory is not None:
         response.applied_memories = [
             AppliedSkinTypeMemory(memory_id=memory.id, version=memory.version)
         ]
     return response
+
+
+def option_price_matches_basis(item, expected_basis):
+    price = item.price
+    if (
+        price is None
+        or not price.source_ref
+        or not price.source_version
+        or price.requested_basis != expected_basis
+        or expected_basis == "current_offer"
+    ):
+        return False
+    checks = [
+        c
+        for c in item.checks
+        if c.condition == "price"
+        and c.verdict == "MATCH"
+        and c.source_ref in {None, price.source_ref}
+        and c.source_version in {None, price.source_version}
+    ]
+    if not checks:
+        return False
+    if price.observed_basis == expected_basis:
+        return True
+    return (
+        expected_basis == "catalog_reference"
+        and price.observed_basis == "collected_snapshot"
+        and (price.observed_at is not None or price.observed_at_raw is not None)
+        and any(
+            c.reason == "registered_option_reference"
+            and c.source_ref == price.source_ref
+            and c.source_version == price.source_version
+            for c in checks
+        )
+    )
+
+
+def option_search_query(message, filters, requirement):
+    """The literal Catalog query; internal task identity remains a separate typed condition."""
+    from app.services.product_search_contract import KIND_TERMS
+
+    terms = KIND_TERMS.get(requirement.kind, ()) if requirement else ()
+    return (
+        filters.query
+        or (requirement.name_term if requirement else None)
+        or next((t for t in terms if t.casefold() in message.casefold()), terms[0] if terms else "")
+    )
 
 
 async def _option_search(req, plan, catalog, filters, *, candidate_scope=None):
@@ -2769,24 +2933,23 @@ async def _option_search(req, plan, catalog, filters, *, candidate_scope=None):
     if candidate_scope is not None:
         ids = [item.product_id for item in candidate_scope]
         scope = candidate_scope
-    if not filters.category and not filters.query and ids is None:
+    requirement = req._product_requirement
+    if (
+        not filters.category
+        and not filters.query
+        and ids is None
+        and not (requirement and (requirement.kind or requirement.name_term))
+    ):
         return _reply(
             "검색할 상품 종류나 이름을 알려 주세요.",
             previous or _context(filters, [], int(time.time())),
         )
     filters.price_basis = filters.price_basis or "catalog_reference"
-    from app.services.product_search_contract import KIND_TERMS, assess_options
+    from app.services.product_search_contract import assess_options
 
-    # Server binding of a typed requirement; do not persist it as a user identity query.
-    kind = req._product_requirement.kind if req._product_requirement else None
-    terms = KIND_TERMS.get(kind, ())
-    kind_query = next(
-        (t for t in terms if t.casefold() in req.message.casefold()), terms[0] if terms else ""
-    )
+    # Server binding of a typed requirement; canonical task identity is kept separately.
     payload = OptionSearchRequest(
-        query=filters.query
-        or (req._product_requirement.name_term if req._product_requirement else None)
-        or kind_query,
+        query=option_search_query(req.message, filters, req._product_requirement),
         category=filters.category,
         product_type=filters.product_type,
         product_ids=ids,
@@ -2845,6 +3008,55 @@ async def _option_search(req, plan, catalog, filters, *, candidate_scope=None):
         response.tool_result.reason = "ingredient_name_confirmation"
         return response
     result, assessment = assess_options(result, req._product_requirement)
+    applied = []
+    if plan.scope == "catalog" and filters.category in {"lip", "cheek"}:
+        # Rank only checked sale options; a different shade on the same product is not evidence.
+        eligible_shades = {}
+        for item in result.items:
+            if item.group == "ELIGIBLE":
+                eligible_shades.setdefault(item.product_id, set()).add(item.shade_id)
+        candidates = [
+            p.model_copy(
+                update={
+                    "shades": [
+                        shade for shade in p.shades if shade.id in eligible_shades.get(p.id, set())
+                    ]
+                }
+            )
+            for p in result.products
+        ]
+        ranked, applied = rank_catalog_by_memory(
+            req,
+            candidates,
+            filters.category,
+            6,
+            allow_matte=False,
+            allow_color=not (
+                plan.shade_name or filters.unsupported_conditions or req.screen_context
+            ),
+        )
+        if (
+            not applied
+            and has_catalog_color_preference(req)
+            and not (plan.shade_name or filters.unsupported_conditions or req.screen_context)
+        ):
+            memory = _color_preference(req, filters.category, normalize(req.message))
+            matches = [
+                match
+                for p in ranked
+                if memory is not None
+                and (match := _matching_color_shade(p, memory.structured.value["family"]))
+            ]
+            if matches:
+                applied = [
+                    AppliedColorMemory(
+                        memory_id=memory.id,
+                        version=memory.version,
+                        matches=matches,
+                    )
+                ]
+        by_id = {p.id: p for p in result.products}
+        result = result.model_copy(update={"products": [by_id[p.id] for p in ranked]})
     # Incomplete empty scans must not replace the last usable server result set.
     incomplete_empty = not result.products and (
         not result.checked_scope.exhaustive or result.checked_scope.unidentified_options > 0
@@ -2895,6 +3107,8 @@ async def _option_search(req, plan, catalog, filters, *, candidate_scope=None):
             answer += " 앱 등록 가격으로 예산에 맞는 옵션은 참고로 보여드려요."
         else:
             answer += " 확인이 필요한 조건이 남은 옵션은 참고로 보여드려요."
+        if not result.products:
+            answer = "확인한 후보의 필수 조건을 모두 검증하지 못해 상품 카드는 표시하지 않았어요."
     violations = list(
         dict.fromkeys(
             (
@@ -2949,6 +3163,7 @@ async def _option_search(req, plan, catalog, filters, *, candidate_scope=None):
     )
     response._product_assessment = assessment
     response.option_search = result
+    response.applied_memories = applied
     response.tool_result.conditions = [
         ConditionCheck(
             condition=c.condition,
@@ -2965,3 +3180,146 @@ async def _option_search(req, plan, catalog, filters, *, candidate_scope=None):
     response.tool_result.status = "partial" if result.status == "PARTIAL" else "success"
     response.tool_result.reason = "option_search"
     return response
+
+
+async def execute_product_read(
+    req, operation, plan, catalog, filters, references, *, skincare=None, recommendation=None
+):
+    """Run a compiled read without interpreting shopping intent or session state."""
+    now = int(time.time())
+    targets = list(references)
+    ids = [r.product_id for r in targets]
+    context = req.chat_context or _context(filters, ids, now)
+    if operation == "search":
+        return await _option_search(req, plan, catalog, filters)
+    if operation == "recommend_profile":
+        if skincare is None or recommendation is None:
+            return None
+        return await _recommend_with_skin_type(
+            req,
+            plan,
+            catalog,
+            filters,
+            skincare,
+            recommendation=recommendation,
+            allow_user_profile=True,
+            candidate_references=targets if targets else None,
+        )
+    expected = 2 if operation in {"compare", "ingredient_compare"} else 1
+    if len(targets) != expected or len(set(ids)) != expected:
+        return _reply(TEXT[req.locale]["clarify"], context)
+    request = req.model_copy(deep=True)
+    request.screen_context = None
+    request.ar_context = None
+    request.chat_context = _context(
+        filters,
+        ids,
+        now,
+        selected=ids[0] if expected == 1 else None,
+        shades={r.product_id: r.shade_id for r in targets if r.shade_id},
+    )
+    products = []
+    for target in targets:
+        product = await catalog.get_product(target.product_id)
+        if product is None or product.id != target.product_id:
+            return _reply(TEXT[req.locale]["missing"], context)
+        if target.shade_id and target.shade_id not in {s.id for s in product.shades}:
+            return _reply(TEXT[req.locale]["clarify"], context)
+        if target.option_id:
+            option = await catalog.get_product_option(target.product_id, target.option_id)
+            if (
+                option is None
+                or (option.product_id, option.option_id) != (target.product_id, target.option_id)
+                or (target.shade_id is not None and option.ar_shade_id != target.shade_id)
+            ):
+                return _reply(TEXT[req.locale]["clarify"], context)
+        products.append(product)
+    if operation in {"ingredient_check", "ingredient_compare"}:
+        plan = plan.model_copy(
+            update={
+                "intent": "detail",
+                "scope": "previous",
+                "query": None,
+                "compare_ordinals": [1, 2] if expected == 2 else [],
+                "ordinal": None,
+                "persist_ingredient_conditions": False,
+            }
+        )
+        response = await _ingredient_consultation(request, plan, catalog, filters)
+        if any(
+            target.option_id is not None
+            and result.product_id == target.product_id
+            and result.option_id != target.option_id
+            for target in targets
+            for result in response.ingredient_results or []
+        ):
+            return _reply(TEXT[req.locale]["clarify"], context)
+        response.chat_context = context.model_copy(deep=True)
+        return response
+    if operation == "price" and targets[0].option_id:
+        target = targets[0]
+        result = await catalog.search_options(
+            OptionSearchRequest(
+                product_ids=ids,
+                option_scope=[
+                    IngredientSelection(
+                        product_id=target.product_id,
+                        option_id=target.option_id,
+                        shade_id=target.shade_id,
+                    )
+                ],
+                price_basis=filters.price_basis or "collected_snapshot",
+            )
+        )
+        matching = [
+            i
+            for i in result.items
+            if (i.product_id, i.option_id, i.shade_id)
+            == (target.product_id, target.option_id, target.shade_id)
+        ]
+        item = matching[0] if len(matching) == 1 else None
+        price = item.price if item else None
+        known = item is not None and option_price_matches_basis(
+            item,
+            filters.price_basis or "collected_snapshot",
+        )
+        basis = (
+            {
+                "ko": {"collected_snapshot": "수집 당시", "catalog_reference": "앱 등록 기준"},
+                "en": {"collected_snapshot": "collected", "catalog_reference": "catalog reference"},
+                "ja": {"collected_snapshot": "収集時点の", "catalog_reference": "アプリ登録基準の"},
+                "zh": {"collected_snapshot": "采集时的", "catalog_reference": "应用登记基准的"},
+            }[req.locale].get(price.observed_basis, "")
+            if known
+            else ""
+        )
+        answer = {
+            "ko": f"선택한 옵션의 {basis} 기록 가격은 {price.amount_krw:,}원입니다."
+            if known
+            else "선택한 옵션의 요청한 기준 가격은 확인하지 못했어요.",
+            "en": f"The selected option's {basis} price is KRW {price.amount_krw:,}."
+            if known
+            else "The requested price basis for this option is unverified.",
+            "ja": f"選択したオプションの{basis}記録価格は{price.amount_krw:,}ウォンです。"
+            if known
+            else "このオプションのご指定の基準価格は未確認です。",
+            "zh": f"所选选项{basis}记录价格为{price.amount_krw:,}韩元。"
+            if known
+            else "该选项所请求基准的价格尚未核实。",
+        }[req.locale]
+        response = _reply(answer, context, products, "product_detail")
+        response.option_search = result
+        return response
+    words = TEXT[req.locale]
+    if operation in {"price", "compare"}:
+        answer = "\n\n".join(
+            _price_summary(p, words, requested_basis=filters.price_basis or "catalog_reference")
+            for p in products
+        )
+    else:
+        product = products[0]
+        answer = (
+            f"{product.brand} {product.name}\n"
+            f"{words['description']}: {product.description[:350] or words['unknown']}"
+        )
+    return _reply(answer, context, products, "product_detail")

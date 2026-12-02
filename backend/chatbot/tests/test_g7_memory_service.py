@@ -154,17 +154,37 @@ def test_sale_option_memory_identity_does_not_merge_legacy_or_other_option(other
     assert _same_value("inventory.product", left, {**left, "shadeId": "updated-ar"})
 
 
-def test_explicit_option_memory_extracts_selected_option_without_ar():
+@pytest.mark.parametrize(
+    "message",
+    [
+        "이 옵션을 가지고 있다고 기억해줘",
+        "이 제품을 갖고 있어. 다음 상담에서도 기억해줘.",
+        "선택한 상품을 가지고 있어. 기억해줘.",
+        "I own this product. Please remember this.",
+    ],
+)
+def test_explicit_option_memory_extracts_selected_option_without_ar(message):
     from app.schemas.catalog import CatalogProductOption
     from app.services.memory_registry import extract_values, with_verified_option
     from tests.test_g8_owned_look import product
 
-    (draft,) = extract_values("이 옵션을 가지고 있다고 기억해줘", "ko")
+    (draft,) = extract_values(message, "ko")
     option = CatalogProductOption(productId="lip-a", optionId="sale-a", name="Option A")
     resolved = with_verified_option(draft, product("lip-a", "lip"), option, "ko")
     assert resolved.value["optionId"] == "sale-a"
     assert "shadeId" not in resolved.value
     assert with_verified_option(draft, product("other", "lip"), option, "ko") == draft
+    assert with_verified_option(draft, product("lip-a", "lip"), None, "ko") == draft
+
+
+def test_named_other_product_does_not_bind_selected_option():
+    from app.schemas.catalog import CatalogProductOption
+    from app.services.memory_registry import extract_values, with_verified_option
+    from tests.test_g8_owned_look import product
+
+    (draft,) = extract_values("다른 브랜드 립을 가지고 있어. 기억해줘", "ko")
+    option = CatalogProductOption(productId="lip-a", optionId="sale-a", name="Option A")
+    assert with_verified_option(draft, product("lip-a", "lip"), option, "ko") == draft
 
 
 @pytest.mark.anyio

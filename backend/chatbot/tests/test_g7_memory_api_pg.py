@@ -35,6 +35,195 @@ AUTH = {"Authorization": "Bearer ok-memory"}
 OTHER = {"Authorization": "Bearer ok-other"}
 
 
+def test_selected_product_deictic_requires_explicit_option_memory_approval(memory_api, monkeypatch):
+    from tests.test_g8_owned_look import Catalog as OwnedCatalog
+
+    client, chat = memory_api
+    monkeypatch.setattr(get_settings(), "g7_structured_memory_enabled", True)
+    chat._catalog = OwnedCatalog()
+    room = new_room(client, {"type": "product", "productId": "lip-a", "optionId": "sale-a"})
+    message = "이 제품을 갖고 있어. 다음 상담에서도 기억해줘."
+    request_id = str(uuid4())
+    first = ask(
+        client, room, 0, message, request_id, structured=True, request_type="beauty_consultation"
+    )
+    path = "/api/chat/v2/memory-proposals"
+    groups = client.get(path, headers=AUTH, params={"conversationId": room}).json()
+    (group,) = groups
+    (item,) = group["items"]
+    assert item["key"] == "inventory.product"
+    assert item["value"]["productId"] == "lip-a"
+    assert item["value"]["optionId"] == "sale-a"
+    assert "shadeId" not in item["value"]
+    assert client.get("/api/chat/v2/memories", headers=AUTH).json()["memories"] == []
+    decision = {
+        "requestId": str(uuid4()),
+        "decisions": [
+            {
+                "itemId": item["itemId"],
+                "expectedVersion": item["version"],
+                "action": "approve",
+                "confirmed": True,
+            }
+        ],
+    }
+    decision_path = f"{path}/{group['groupId']}/decisions"
+    assert client.post(decision_path, headers=OTHER, json=decision).status_code == 404
+    stale = {
+        **decision,
+        "decisions": [{**decision["decisions"][0], "expectedVersion": item["version"] + 1}],
+    }
+    assert client.post(decision_path, headers=AUTH, json=stale).status_code == 409
+    assert client.get("/api/chat/v2/memories", headers=AUTH).json()["memories"] == []
+    saved = client.post(decision_path, headers=AUTH, json=decision)
+    assert saved.status_code == 200, saved.text
+    memory_id = saved.json()["items"][0]["memoryId"]
+    dsn = make_url(URL).set(drivername="postgresql").render_as_string(hide_password=False)
+    with psycopg.connect(dsn) as conn:
+        value = conn.execute(
+            "SELECT value_json FROM chat_memories WHERE id=%s", (memory_id,)
+        ).fetchone()[0]
+    assert value["productId"] == "lip-a" and value["optionId"] == "sale-a"
+    restored = client.get(f"/api/chat/conversations/{room}", headers=AUTH)
+    assert restored.status_code == 200
+    assert restored.json()["context"]["product"]["selectedOptionId"] == "sale-a"
+    assert client.get(f"/api/chat/conversations/{room}", headers=OTHER).status_code == 404
+    replay = ask(
+        client, room, 0, message, request_id, structured=True, request_type="beauty_consultation"
+    )
+    assert replay["answer"] == first["answer"]
+    assert len(client.get("/api/chat/v2/memories", headers=AUTH).json()["memories"]) == 1
+    partial = ask(
+        client,
+        room,
+        1,
+        "이 제품을 갖고 있어. 나는 건성이야. 기억해줘.",
+        structured=True,
+        request_type="beauty_consultation",
+    )
+    from app.services.conversation_service import _MEMORY_OUTCOME_REPLIES
+
+    assert partial["answer"] == _MEMORY_OUTCOME_REPLIES["not_proposed"]["ko"]
+    assert len(client.get("/api/chat/v2/memories", headers=AUTH).json()["memories"]) == 1
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "duplicate",
+        "mixed",
+        "changed",
+        "deleted",
+        "other_owner",
+        "ambiguous",
+        "failure",
+        "empty",
+    ],
+)
+@pytest.mark.parametrize("locale", ["ko", "en", "ja", "zh"])
+def test_memory_ack_matches_actual_result_and_replay(memory_api, monkeypatch, variant, locale):
+    from app.services.conversation_service import _MEMORY_OUTCOME_REPLIES, _STRUCTURED_MEMORY_REPLY
+
+    client, _ = memory_api
+    monkeypatch.setattr(get_settings(), "g7_structured_memory_enabled", True)
+    original = new_room(client)
+    first = ask(client, original, 0, "나는 건성이야. 기억해줘", structured=True)
+    assert first["answer"] == _MEMORY_OUTCOME_REPLIES["proposed"]["ko"]
+    path = "/api/chat/v2/memory-proposals"
+    (group,) = client.get(path, headers=AUTH, params={"conversationId": original}).json()
+    (item,) = group["items"]
+    approval = client.post(
+        f"{path}/{group['groupId']}/decisions",
+        headers=AUTH,
+        json={
+            "requestId": str(uuid4()),
+            "decisions": [
+                {
+                    "itemId": item["itemId"],
+                    "expectedVersion": item["version"],
+                    "action": "approve",
+                    "confirmed": True,
+                }
+            ],
+        },
+    )
+    assert approval.status_code == 200, approval.text
+    memory = client.get("/api/chat/v2/memories", headers=AUTH).json()["memories"][0]
+    if variant == "changed":
+        edited = client.patch(
+            f"/api/chat/v2/memories/{memory['id']}",
+            headers=AUTH,
+            json={
+                "requestId": str(uuid4()),
+                "expectedVersion": memory["version"],
+                "confirmed": True,
+                "value": "oily",
+                "locale": "ko",
+            },
+        )
+        assert edited.status_code == 200, edited.text
+    if variant == "deleted":
+        assert (
+            client.delete(
+                f"/api/chat/v2/memories/{memory['id']}",
+                headers={**AUTH, "Idempotency-Key": str(uuid4())},
+            ).status_code
+            == 204
+        )
+    if variant == "failure":
+
+        async def fail(*args, **kwargs):
+            raise ValueError("synthetic proposal failure")
+
+        monkeypatch.setattr("app.services.conversation_service.issue_group", fail)
+    headers = OTHER if variant == "other_owner" else AUTH
+    created = client.post(
+        "/api/chat/conversations",
+        headers=headers,
+        json={
+            "requestId": str(uuid4()),
+            "entry": {"type": "general"},
+        },
+    )
+    assert created.status_code == 201
+    room = created.json()["conversationId"]
+    message = {
+        "mixed": "나는 건성이야. 코랄 립을 좋아해. 기억해줘",
+        "ambiguous": "나는 건성이면서 지성이야. 기억해줘",
+        "empty": "아무거나 기억해줘",
+    }.get(variant, "나는 건성이야. 기억해줘")
+    body = {
+        "conversationId": room,
+        "expectedConversationVersion": 0,
+        "requestId": str(uuid4()),
+        "message": message,
+        "locale": locale,
+        "structuredMemory": True,
+    }
+    response = client.post("/api/chat", headers=headers, json=body)
+    assert response.status_code == 200, response.text
+    expected = (
+        _STRUCTURED_MEMORY_REPLY[locale]
+        if variant == "failure"
+        else _MEMORY_OUTCOME_REPLIES[
+            "already_saved"
+            if variant == "duplicate"
+            else "not_proposed"
+            if variant in {"ambiguous", "empty"}
+            else "proposed"
+        ][locale]
+    )
+    assert response.json()["answer"] == expected
+    detail = client.get(f"/api/chat/conversations/{room}", headers=headers)
+    assert detail.status_code == 200 and detail.json()["messages"][-1]["text"] == expected
+    replay = client.post("/api/chat", headers=headers, json=body)
+    assert replay.status_code == 200 and replay.json()["answer"] == expected
+    groups = client.get(path, headers=headers, params={"conversationId": room}).json()
+    assert bool(groups) is (variant in {"mixed", "changed", "deleted", "other_owner"})
+    memories = client.get("/api/chat/v2/memories", headers=headers).json()["memories"]
+    assert len(memories) == (0 if variant in {"deleted", "other_owner"} else 1)
+
+
 class RecordingChat:
     def __init__(self):
         self.calls = []

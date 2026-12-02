@@ -10,6 +10,7 @@ from app.core.errors import UpstreamError
 from app.schemas.catalog import IngredientSelection, OptionSearchRequest
 from app.schemas.chat import ChatResponse, ProductRef
 from app.schemas.consultation_answer import AnswerTarget, ConsultationAnswer
+from app.schemas.consultation_request import OwnedZoneChange
 from app.schemas.owned_look_consultation import (
     OwnedLookBinding,
     OwnedLookCoverage,
@@ -297,10 +298,34 @@ def next_context(req, recipe_version, *, declaration_message=None):
     )
 
 
-async def execute_owned_look(req, catalog, *, trace=None):
+async def execute_owned_look(
+    req,
+    catalog,
+    *,
+    trace=None,
+    prepared=None,
+    show_guidance=None,
+    prepared_read=False,
+    read_filters=None,
+    declaration_changes=(),
+):
     """Called by the parent after routing. G7 owns permission, version fences and storage."""
-    if not may_consult_owned_look(req):
+    bounded = prepared_read or prepared is not None
+    if declaration_changes and not bounded:
+        raise ValueError("Structured declarations require a bounded read")
+    changes = tuple(OwnedZoneChange.model_validate(c.model_dump()) for c in declaration_changes)
+    if len({c.zone for c in changes}) != len(changes) or any(
+        c.quote not in req.message for c in changes
+    ):
+        raise ValueError("Unbound or conflicting owned declaration")
+    if not bounded and not may_consult_owned_look(req):
         return None
+    if bounded and (not get_settings().g8_enabled or req.locale != "ko"):
+        return ChatResponse(
+            answer="현재 이 보유품 상담을 지원하지 않습니다.",
+            products=[],
+            style_status="unsupported",
+        )
     if (
         not req.structured_memory
         or req._g7_execution is None
@@ -459,125 +484,187 @@ async def execute_owned_look(req, catalog, *, trace=None):
             style._owned_look_context = next_context(req, req._owned_look_context.recipe_version)
         return style
     verified_recipe = recipe.basis == "reviewed_recipe" and recipe.review_status == "verified"
-    bound_answers = [(q, quote) for q, quote in req._question_answers if q.input_key == "ownership"]
-    # Question answers are applied only after validating their exact recipe target.
-    answered = {quote.strip().rstrip(".!?") for _, quote in bound_answers}
-    remaining = (
-        "\n".join(
-            clause
-            for clause in re.split(r"(?<=[.!?])\s+|\n+", req.message)
-            if clause.strip().rstrip(".!?") not in answered
+    if bounded:
+        refs = owned_look_interpreter.snapshot(
+            recipe,
+            prepared.references.recommendations
+            if prepared is not None and prepared.references is not None
+            else (),
         )
-        if bound_answers
-        else req.message
-    )
-    declaration_message, item_updates = _scoped_declarations(remaining, recipe)
-    owned_state = next_context(req, recipe.recipe_version, declaration_message=declaration_message)
-    refs = owned_look_interpreter.snapshot(recipe)
-    audit = None
-    plan = None
-    answer_plans = []
-    for question, quote in bound_answers:
-        if (
-            question.recipe_version != refs.recipe_version
-            or question.need_id not in {t.target_id for t in refs.targets}
-            or question.ownership_scope not in {"product", "option"}
+        if prepared is not None and (
+            (prepared.kind, prepared.look_id, prepared.recipe_version)
+            != (req.style_context.kind, req.style_context.look_id, recipe.recipe_version)
+            or prepared.references is None
+            or prepared.references != refs
         ):
             response = style.model_copy(
                 update={
-                    "answer": "룩의 상품 정보가 달라졌어요. 상품명과 호수를 다시 확인해 주세요.",
+                    "answer": "룩의 등록 상품 정보가 달라졌어요. 보유 대상을 다시 확인해 주세요.",
                     "products": [],
                     "result_type": "clarification",
                 }
             )
-            response._owned_look_context = req._owned_look_context
-            response._preserve_parent_context = True
             response._task_results = list(task_results)
             return response
-        answer_plan, answer_audit = await owned_look_interpreter.interpret(
-            quote, refs, question, req._owned_look_llm, answering_question=True
-        )
-        if answer_audit["status"] == "deferred":
-            continue
-        if answer_plan.action == "clarify":
-            response = style.model_copy(
-                update={
-                    "answer": answer_plan.question,
-                    "products": [],
-                    "result_type": "clarification",
-                }
+        if prepared is None:
+            owned_state = OwnedLookContext(
+                kind=req.style_context.kind,
+                look_id=req.style_context.look_id,
+                recipe_version=recipe.recipe_version,
+                references=refs,
             )
-            response._owned_look_context = req._owned_look_context
-            response._preserve_parent_context = True
-            response._owned_look_interpretation = answer_audit
-            response._task_results = list(task_results)
-            return response
-        answer_plans.append((answer_plan, quote))
-    extra_statements = (
-        [
-            clause
-            for clause in re.split(r"(?<=[.!?])\s+|\n+", declaration_message)
-            if _self_declaration(clause)
-            and re.search(r"보유|갖고|가지고|(?:있|없)(?:어|고|습니다)", clause)
-        ]
-        if bound_answers
-        else []
-    )
-    reference_message = (
-        "\n".join(extra_statements)
-        if extra_statements
-        else (declaration_message if bound_answers else req.message)
-    )
-    if extra_statements or (
-        req._owned_look_reference
-        and (not bound_answers or owned_look_interpreter.needs_reference(reference_message))
-    ):
-        previous_refs = req._owned_look_context.references if req._owned_look_context else None
-        if (
-            previous_refs is None
-            or previous_refs.recipe_version != refs.recipe_version
-            or previous_refs.targets != refs.targets
-        ):
-            plan = owned_look_interpreter.clarification(
-                refs.version, "상품 목록이 바뀌었어요. 상품명과 호수를 다시 알려주세요."
-            )
-            audit = {
-                "configured": bool(req._owned_look_llm and req._owned_look_llm.configured),
-                "invocations": 0,
-                "status": "stale_or_missing_snapshot",
-            }
         else:
-            plan, audit = await owned_look_interpreter.interpret(
-                reference_message,
-                previous_refs,
-                req._consultation_parent.question if req._consultation_parent else None,
-                req._owned_look_llm,
+            owned_state = prepared.model_copy(deep=True)
+            owned_state.version += 1
+        if read_filters is not None:
+            owned_state.filters = read_filters.model_copy(deep=True)
+        declaration_message, audit = "", None
+        item_updates = {}
+        plan = None
+        for change in changes:
+            if change.action == "clear":
+                owned_state.declarations.pop(change.zone, None)
+            else:
+                owned_state.declarations[change.zone] = OwnershipDeclaration(
+                    status=change.status,
+                    quote=change.quote,
+                    scope="zone",
+                    confirmed_current=True,
+                )
+    else:
+        bound_answers = [
+            (q, quote) for q, quote in req._question_answers if q.input_key == "ownership"
+        ]
+        # Question answers are applied only after validating their exact recipe target.
+        answered = {quote.strip().rstrip(".!?") for _, quote in bound_answers}
+        remaining = (
+            "\n".join(
+                clause
+                for clause in re.split(r"(?<=[.!?])\s+|\n+", req.message)
+                if clause.strip().rstrip(".!?") not in answered
             )
-        if plan.action == "clarify":
-            # No partial mutation when interpretation is ambiguous or rejected.
-            state = req._owned_look_context.model_copy(deep=True)
-            if state.recipe_version != refs.recipe_version:
-                state = next_context(req, refs.recipe_version, declaration_message="")
-            state.references = refs
-            response = style.model_copy(
-                update={"answer": plan.question, "products": [], "result_type": "clarification"}
+            if bound_answers
+            else req.message
+        )
+        declaration_message, item_updates = _scoped_declarations(remaining, recipe)
+        owned_state = next_context(
+            req, recipe.recipe_version, declaration_message=declaration_message
+        )
+        refs = owned_look_interpreter.snapshot(recipe)
+        audit = None
+        plan = None
+        answer_plans = []
+        for question, quote in bound_answers:
+            if (
+                question.recipe_version != refs.recipe_version
+                or question.need_id not in {t.target_id for t in refs.targets}
+                or question.ownership_scope not in {"product", "option"}
+            ):
+                response = style.model_copy(
+                    update={
+                        "answer": (
+                            "룩의 상품 정보가 달라졌어요. 상품명과 호수를 다시 확인해 주세요."
+                        ),
+                        "products": [],
+                        "result_type": "clarification",
+                    }
+                )
+                response._owned_look_context = req._owned_look_context
+                response._preserve_parent_context = True
+                response._task_results = list(task_results)
+                return response
+            answer_plan, answer_audit = await owned_look_interpreter.interpret(
+                quote, refs, question, req._owned_look_llm, answering_question=True
             )
-            response._task_results = list(task_results)
-            response._owned_look_context = state
-            response._owned_look_interpretation = audit
-            return response
-    changed_zones = declaration_updates(declaration_message)[0]
-    for target in refs.targets:
-        if target.zone in changed_zones:
-            owned_state.exceptions.pop(target.target_id, None)
-            owned_state.item_declarations.pop(target.target_id, None)
-            owned_state.product_declarations.pop(target.product_id, None)
-    if plan:
-        apply_reference_plan(owned_state, refs, plan, reference_message)
-    for answer_plan, quote in answer_plans:
-        apply_reference_plan(owned_state, refs, answer_plan, quote)
-    owned_state.references = refs
+            if answer_audit["status"] == "deferred":
+                continue
+            if answer_plan.action == "clarify":
+                response = style.model_copy(
+                    update={
+                        "answer": answer_plan.question,
+                        "products": [],
+                        "result_type": "clarification",
+                    }
+                )
+                response._owned_look_context = req._owned_look_context
+                response._preserve_parent_context = True
+                response._owned_look_interpretation = answer_audit
+                response._task_results = list(task_results)
+                return response
+            answer_plans.append((answer_plan, quote))
+        extra_statements = (
+            [
+                clause
+                for clause in re.split(r"(?<=[.!?])\s+|\n+", declaration_message)
+                if _self_declaration(clause)
+                and re.search(r"보유|갖고|가지고|(?:있|없)(?:어|고|습니다)", clause)
+            ]
+            if bound_answers
+            else []
+        )
+        reference_message = (
+            "\n".join(extra_statements)
+            if extra_statements
+            else (declaration_message if bound_answers else req.message)
+        )
+        if extra_statements or (
+            req._owned_look_reference
+            and (not bound_answers or owned_look_interpreter.needs_reference(reference_message))
+        ):
+            previous_refs = req._owned_look_context.references if req._owned_look_context else None
+            if (
+                previous_refs is None
+                or previous_refs.recipe_version != refs.recipe_version
+                or previous_refs.targets != refs.targets
+            ):
+                plan = owned_look_interpreter.clarification(
+                    refs.version, "상품 목록이 바뀌었어요. 상품명과 호수를 다시 알려주세요."
+                )
+                audit = {
+                    "configured": bool(req._owned_look_llm and req._owned_look_llm.configured),
+                    "invocations": 0,
+                    "status": "stale_or_missing_snapshot",
+                }
+            else:
+                plan, audit = await owned_look_interpreter.interpret(
+                    reference_message,
+                    previous_refs,
+                    req._consultation_parent.question if req._consultation_parent else None,
+                    req._owned_look_llm,
+                )
+            if plan.action == "clarify":
+                # No partial mutation when interpretation is ambiguous or rejected.
+                state = req._owned_look_context.model_copy(deep=True)
+                if state.recipe_version != refs.recipe_version:
+                    state = next_context(req, refs.recipe_version, declaration_message="")
+                state.references = refs
+                response = style.model_copy(
+                    update={"answer": plan.question, "products": [], "result_type": "clarification"}
+                )
+                response._task_results = list(task_results)
+                response._owned_look_context = state
+                response._owned_look_interpretation = audit
+                return response
+        changed_zones = declaration_updates(declaration_message)[0]
+        for target in refs.targets:
+            if target.zone in changed_zones:
+                owned_state.exceptions.pop(target.target_id, None)
+                owned_state.item_declarations.pop(target.target_id, None)
+                owned_state.product_declarations.pop(target.product_id, None)
+        if plan:
+            apply_reference_plan(owned_state, refs, plan, reference_message)
+        for answer_plan, quote in answer_plans:
+            apply_reference_plan(owned_state, refs, answer_plan, quote)
+        owned_state.references = refs
     declarations = owned_state.declarations
+    supplemental_zones = {
+        zone
+        for zone, declaration in declarations.items()
+        if bounded
+        and declaration.confirmed_current
+        and declaration.status == "missing"
+        and not any(link.zone == zone or link.consultation_zone == zone for link in recipe.products)
+    }
     absences = {zone: d.quote for zone, d in declarations.items() if d.status == "missing"}
     released_zones = {
         zone for zone, value in declaration_updates(declaration_message)[0].items() if value is None
@@ -586,6 +673,7 @@ async def execute_owned_look(req, catalog, *, trace=None):
     for zone in dict.fromkeys(
         [step.zone for step in recipe.steps]
         + [p.consultation_zone for p in recipe.products if p.consultation_zone in ORDER]
+        + sorted(supplemental_zones)
     ):
         # Each exact option is a separate coverage target, even within one zone.
         # Repeated listings of the same option are consolidated; usage steps stay attached.
@@ -641,7 +729,9 @@ async def execute_owned_look(req, catalog, *, trace=None):
                 and m not in owned_here
                 and not any(_owns_link(m, p) for p in _exact_links(recipe, zone))
             ]
-            if link is None or link not in _exact_links(recipe, zone):
+            if link is None and zone in supplemental_zones:
+                state, reason = "confirmed_missing", "사용자가 추가로 요청한 부위의 상품입니다."
+            elif link is None or link not in _exact_links(recipe, zone):
                 state, reason = (
                     "evidence_missing",
                     "이 부위에 연결된 정확한 상품·옵션은 아직 확인하지 못했어요.",
@@ -770,6 +860,31 @@ async def execute_owned_look(req, catalog, *, trace=None):
     for gap in n1.coverage:
         if gap.status != "confirmed_missing" or unsupported_conditions:
             continue
+        if gap.product_id is None and gap.zone in supplemental_zones:
+            category = {
+                "lip": "lip",
+                "blush": "cheek",
+                "foundation": "base",
+                "contour": "base",
+                "highlighter": "base",
+                "brow": "eye",
+                "eyeshadow": "eye",
+                "eyeliner": "eye",
+                "mascara": "eye",
+            }[gap.zone]
+            query = {"category": category}
+            product_queries.append({"zone": gap.zone, "origin": "user_additional_request", **query})
+            try:
+                candidates = await catalog.search_products(**query)
+                candidates = [
+                    p for p in candidates if p.category == category and p.makeup_zone == gap.zone
+                ]
+                for product in sorted(candidates, key=lambda p: (p.price_krw, p.id))[:6]:
+                    validate_catalog_product(product)
+                    candidate_rows[product.id] = product
+            except (UpstreamError, ValueError):
+                failures.append("요청한 부위의 추가 후보를 조회하지 못했어요.")
+            continue
         target_ids = list(
             dict.fromkeys(
                 link.product_id
@@ -802,7 +917,11 @@ async def execute_owned_look(req, catalog, *, trace=None):
         products=product_refs,
     )
     option_results, option_requests, option_failures = [], [], []
-    check_options = has_filters(filters) or any(link.option_id for link in recipe.products)
+    check_options = (
+        has_filters(filters)
+        or any(link.option_id for link in recipe.products)
+        or bool(supplemental_zones)
+    )
     if check_options and not unsupported_conditions:
         ids = [p.id for p in p1.products]
         scoped_ids = {link.product_id for link in recipe.products if link.option_id}
@@ -877,8 +996,38 @@ async def execute_owned_look(req, catalog, *, trace=None):
     selected, selected_ids = [], set()
     resolved_needs = set()
     option_refs = {}
+    supplemental_selections = {}
     for gap in n1.coverage:
         if gap.status != "confirmed_missing":
+            continue
+        if gap.product_id is None and gap.zone in supplemental_zones:
+            for batch in option_results:
+                if batch.status == "ERROR" or current_price_unverified:
+                    continue
+                for item in batch.items:
+                    product = candidate_rows.get(item.product_id)
+                    if (
+                        item.group != "ELIGIBLE"
+                        or product is None
+                        or product.makeup_zone != gap.zone
+                    ):
+                        continue
+                    selected_ids.add(product.id)
+                    resolved_needs.add(gap.need_id)
+                    option_refs[(item.product_id, item.shade_id, item.option_id)] = (
+                        OwnedLookOptionRef(
+                            product_id=product.id,
+                            shade_id=item.shade_id,
+                            option_id=item.option_id,
+                            product_name=product.name,
+                            brand=product.brand,
+                            shade_name=item.option_name or item.option_id,
+                        )
+                    )
+                    supplemental_selections[gap.need_id] = item
+                    break
+                if gap.need_id in supplemental_selections:
+                    break
             continue
         for link in _coverage_links(recipe, gap):
             product = candidate_rows.get(link.product_id)
@@ -936,6 +1085,19 @@ async def execute_owned_look(req, catalog, *, trace=None):
                                     ),
                                 )
                             )
+    # Bind the additional need to its actual sale option without adding a video product.
+    coverage = [
+        gap.model_copy(
+            update={
+                "product_id": supplemental_selections[gap.need_id].product_id,
+                "option_id": supplemental_selections[gap.need_id].option_id,
+                "shade_id": supplemental_selections[gap.need_id].shade_id,
+            }
+        )
+        if gap.need_id in supplemental_selections
+        else gap
+        for gap in coverage
+    ]
     selected = [p for p in p1.products if p.id in selected_ids]
     outcome_items = []
     for gap in coverage:
@@ -953,9 +1115,17 @@ async def execute_owned_look(req, catalog, *, trace=None):
                 for batch in option_results
                 if batch.status != "ERROR"
                 for item in batch.items
-                if item.product_id == gap.product_id
-                and item.shade_id == gap.shade_id
-                and (not gap.option_id or item.option_id == gap.option_id)
+                if (
+                    gap.product_id is None
+                    and gap.zone in supplemental_zones
+                    and item.product_id in candidate_rows
+                    and candidate_rows[item.product_id].makeup_zone == gap.zone
+                )
+                or (
+                    item.product_id == gap.product_id
+                    and item.shade_id == gap.shade_id
+                    and (not gap.option_id or item.option_id == gap.option_id)
+                )
             ]
             status = (
                 "excluded"
@@ -1043,7 +1213,11 @@ async def execute_owned_look(req, catalog, *, trace=None):
         owned_state.recipe_version,
     ):
         previous = None
-    show_guidance = bool(re.search(r"순서|방법|따라|구성", req.message))
+    show_guidance = (
+        bool(re.search(r"순서|방법|따라|구성", req.message))
+        if show_guidance is None
+        else show_guidance
+    )
     alternatives = []
     for area in coverage:
         for pid in area.alternative_product_ids:

@@ -27,6 +27,84 @@ from app.services.option_search_service import OptionSearchService, get_option_s
 from tests.conftest import make_product
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("operator,expected", [("includes", "MATCH"), ("excludes", "NOT_MATCH")])
+async def test_family_presence_uses_any_member_and_keeps_original_predicate(
+    setup,
+    operator,
+    expected,
+):
+    from app.schemas.ingredient import IngredientCondition
+
+    service, repo = setup
+    lookup = await repo.lookup("fixture-product", "s1")
+    members = tuple(
+        IngredientIdentity(
+            mfdsIngredientId=i,
+            nameKo=name,
+            sourceHash="a" * 64,
+            matchMethod="standard_name",
+            ruleVersion="fixture-v1",
+        )
+        for i, name in enumerate(("Panthenol", "Other"), 1)
+    )
+    match = OptionIngredientMatch(status="resolved", family_members=members)
+    check = service._ingredient_check(
+        IngredientCondition(
+            productId=lookup.product_id,
+            shadeId=lookup.shade_id,
+            optionId=lookup.option_id,
+            ingredientName="fixture-family",
+            operator=operator,
+        ),
+        lookup,
+        match,
+    )
+    assert check.verdict == expected and check.ingredient_name == "fixture-family"
+    assert check.evidence_id == lookup.evidence.evidence_id
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "positive,negative,conflict",
+    [
+        ("family", "member-a", False),
+        ("member-a", "family", True),
+        ("family", "family", True),
+    ],
+)
+async def test_family_conflicts_respect_any_inclusion_and_all_exclusion(
+    setup,
+    positive,
+    negative,
+    conflict,
+):
+    service, repo = setup
+    members = tuple(
+        IngredientIdentity(
+            mfdsIngredientId=i,
+            nameKo=str(i),
+            sourceHash="a" * 64,
+            matchMethod="standard_name",
+            ruleVersion="fixture-v1",
+        )
+        for i in (1, 2)
+    )
+    repo.name_matches = {
+        "family": OptionIngredientMatch(status="resolved", family_members=members),
+        "member-a": OptionIngredientMatch(members[0], "resolved"),
+    }
+    request = OptionSearchRequest(
+        category="lip",
+        ingredientConditions=[
+            {"ingredientName": positive, "operator": "includes"},
+            {"ingredientName": negative, "operator": "excludes"},
+        ],
+    )
+    _, resolutions = await service._ingredient_names(request.ingredient_conditions)
+    assert any(r.status == "conflict" for r in resolutions) == conflict
+
+
 @pytest.fixture
 def anyio_backend():
     return "asyncio"
@@ -224,15 +302,69 @@ async def test_fragrance_free_rejects_verified_presence_and_never_promotes_absen
 @pytest.mark.parametrize(
     "basis,group",
     [
-        ("catalog_reference", "EXCLUDED"),
+        ("catalog_reference", "ELIGIBLE"),
         ("collected_snapshot", "ELIGIBLE"),
         ("current_offer", "REFERENCE_ONLY"),
     ],
 )
-async def test_price_basis_cannot_be_substituted(setup, basis, group):
+async def test_reference_uses_option_record_without_claiming_a_current_offer(setup, basis, group):
     service, _ = setup
     result = await service.search(request(maxPriceKRW=15000, price_basis=basis))
     assert {i.group for i in result.items} == {group}
+    if basis != "current_offer":
+        assert all(i.price.observed_basis == "collected_snapshot" for i in result.items)
+        assert all(i.price.amount_krw == 10000 for i in result.items)
+
+
+@pytest.mark.anyio
+async def test_product_floor_never_qualifies_a_different_sale_option(setup):
+    service, repo = setup
+    repo.products[0].price_krw = 8000
+
+    async def price(option_id, product_id):
+        assert product_id == "fixture-product"
+        return (
+            option_id,
+            36800 if option_id == "option-s1" else 24000,
+            repo.stamp,
+            "https://example.test/fixture",
+        )
+
+    repo.option_price = AsyncMock(side_effect=price)
+    result = await service.search(request(maxPriceKRW=30000, price_basis="catalog_reference"))
+    assert {i.option_id: i.group for i in result.items} == {
+        "option-s1": "EXCLUDED",
+        "option-s2": "ELIGIBLE",
+    }
+    assert {i.option_id: i.price.amount_krw for i in result.items} == {
+        "option-s1": 36800,
+        "option-s2": 24000,
+    }
+    assert repo.option_price.await_count == 2
+    assert all(i.price.observed_basis == "collected_snapshot" for i in result.items)
+    assert all(i.price.source_ref == "https://example.test/fixture" for i in result.items)
+    assert all(i.checks[-1].reason == "registered_option_reference" for i in result.items)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("missing", ["row", "time", "source", "failure"])
+async def test_reference_budget_requires_option_price_provenance(setup, missing):
+    service, repo = setup
+    repo.products[0].price_krw = 8000
+    repo.option_price = AsyncMock(
+        return_value=None
+        if missing == "row"
+        else (
+            "snapshot",
+            10000,
+            None if missing == "time" else repo.stamp,
+            None if missing == "source" else "fixture://price",
+        ),
+        side_effect=SQLAlchemyError("fixture failure") if missing == "failure" else None,
+    )
+    result = await service.search(request(maxPriceKRW=30000, price_basis="catalog_reference"))
+    assert all(i.group == "REFERENCE_ONLY" for i in result.items)
+    assert all(i.checks[-1].verdict in {"UNKNOWN", "ERROR"} for i in result.items)
 
 
 @pytest.mark.anyio

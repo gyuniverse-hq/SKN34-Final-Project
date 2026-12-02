@@ -1,9 +1,15 @@
 """Synthetic identities and SQL sessions, independent from operating product data."""
 
+from unittest.mock import AsyncMock
+
 import pytest
 from pydantic import ValidationError
 
-from app.repositories.ingredient_identity_repository import IngredientIdentityRepository
+from app.repositories.ingredient_identity_repository import (
+    CERAMIDE_FAMILY,
+    HYALURONIC_FAMILY,
+    IngredientIdentityRepository,
+)
 from app.repositories.ingredient_repository import catalog_fingerprint
 from app.schemas.ingredient import IngredientEntry, IngredientIdentity, IngredientLookupResult
 from app.services.ingredient_service import evaluate_ingredient
@@ -27,6 +33,50 @@ def identity(number, **changes):
         rule_version="fixture-v1",
         **changes,
     )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("query", ["세라마이드", "세라마이드 계열", "ceramides"])
+async def test_ceramide_family_resolves_each_exact_standard_without_guessing(query):
+    repo = IngredientIdentityRepository(None)
+    members = [
+        identity(i + 1).model_copy(update={"name_ko": name})
+        for i, name in enumerate(CERAMIDE_FAMILY)
+    ]
+    repo.resolve = AsyncMock(side_effect=members)
+    match = await repo.resolve_option_name(query)
+    assert match.identity is None and match.status == "resolved"
+    assert match.family_members == tuple(members)
+    assert [call.args[0] for call in repo.resolve.call_args_list] == list(CERAMIDE_FAMILY)
+
+
+@pytest.mark.anyio
+async def test_partial_family_is_not_a_complete_family_or_a_single_ingredient():
+    repo = IngredientIdentityRepository(None)
+    repo.resolve = AsyncMock(side_effect=[identity(i + 1) for i in range(9)] + [None])
+    assert (await repo.resolve_option_name("세라마이드")).status == "unresolved"
+    repo.resolve = AsyncMock(return_value=identity(1))
+    match = await repo.resolve_option_name("세라마이드엔피")
+    assert match.identity == identity(1) and match.family_members == ()
+    repo.resolve.assert_awaited_once_with("세라마이드엔피")
+
+
+@pytest.mark.anyio
+async def test_approved_hyaluronic_general_name_is_a_family_but_canonical_names_are_exact():
+    repo = IngredientIdentityRepository(None)
+    members = [
+        identity(i + 1).model_copy(update={"name_ko": name})
+        for i, name in enumerate(HYALURONIC_FAMILY)
+    ]
+    repo.resolve = AsyncMock(side_effect=members)
+    match = await repo.resolve_option_name("히알루론산")
+    assert match.family_members == tuple(members)
+    assert match.family_name == "히알루론산 계열 (hyaluronic-family-v1)"
+    for member in members:
+        repo.resolve = AsyncMock(return_value=member)
+        exact = await repo.resolve_option_name(member.name_ko)
+        assert exact.identity == member and not exact.family_members
+        repo.resolve.assert_awaited_once_with(member.name_ko)
 
 
 def row(number, oy=101, **changes):

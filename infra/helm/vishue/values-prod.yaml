@@ -55,6 +55,9 @@ supabase:
 chatbot:
   env:
     G1_SUPERVISOR_ENABLED: "true"
+    UNIFIED_CONSULTATION_ENABLED: "true"
+    UNIFIED_STATE_CONTRACT_ENABLED: "false"
+    G8_ENABLED: "true"
     # Neo4j/AuraDB retired (ADR-0012). Knowledge uses RDS pgvector (#261).
     NEO4J_URI: ""
     LLM_MODEL: "gpt-6-luna"

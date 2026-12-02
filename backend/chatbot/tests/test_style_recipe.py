@@ -959,3 +959,74 @@ def test_usage_step_reference_and_duplicates_rejected(usages):
                 for u in usages
             ],
         )
+
+
+@pytest.mark.anyio
+async def test_celebrity_registry_joins_style_search_and_selected_video_lookup(monkeypatch):
+    import unicodedata
+
+    from tests.test_ingredient_consultation import install_http
+
+    original = video().model_dump(mode="json", by_alias=True)
+    celebrity = {
+        "id": "CELEB_NEW",
+        "celebrityId": "artist",
+        "title": unicodedata.normalize("NFD", "봄 화장"),
+        "products": original["products"],
+    }
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.path)
+        if request.url.path == "/api/style-looks":
+            return httpx.Response(200, json={"looks": [original]})
+        if request.url.path == "/api/celebrity-videos":
+            return httpx.Response(200, json={"videos": [celebrity]})
+        return httpx.Response(404)
+
+    install_http(monkeypatch, handler)
+    catalog = CatalogClient("https://catalog.test")
+    rows = await catalog.fetch_consultation_style_looks()
+    assert [r.id for r in rows] == ["ST-A", "CELEB_NEW"]
+    assert rows[1].title == "봄 화장" and len(rows[1].products) == 3
+    selected = await catalog.get_style_look("video", "CELEB_NEW")
+    assert selected == rows[1]
+    assert selected.video_url == "https://www.youtube.com/watch?v=CELEB_NEW"
+    seen.clear()
+    assert (await catalog.get_style_look("video", "ST-A")).id == "ST-A"
+    assert seen == ["/api/style-looks"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["missing", "conflict", "bad_id", "unavailable"])
+async def test_optional_celebrity_source_preserves_legacy_and_rejects_conflicts(monkeypatch, mode):
+    from tests.test_ingredient_consultation import install_http
+
+    original = video().model_dump(mode="json", by_alias=True)
+
+    def handler(request):
+        if request.url.path == "/api/style-looks":
+            return httpx.Response(200, json={"looks": [original]})
+        if mode in {"missing", "unavailable"}:
+            return httpx.Response(404 if mode == "missing" else 503)
+        return httpx.Response(
+            200,
+            json={
+                "videos": [
+                    {
+                        "id": "ST-A" if mode == "conflict" else "invalid/path",
+                        "title": "Different source",
+                        "celebrityId": "artist",
+                        "products": [],
+                    }
+                ]
+            },
+        )
+
+    install_http(monkeypatch, handler)
+    client = CatalogClient("https://catalog.test")
+    if mode == "missing":
+        assert [r.id for r in await client.fetch_consultation_style_looks()] == ["ST-A"]
+    else:
+        with pytest.raises(UpstreamError):
+            await client.fetch_consultation_style_looks()

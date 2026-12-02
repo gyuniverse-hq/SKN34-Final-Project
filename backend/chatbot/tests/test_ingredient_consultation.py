@@ -921,3 +921,77 @@ async def test_production_client_sanitizes_synthetic_upstream_facts(monkeypatch)
     )
     assert result.status == "unknown" and result.verdict == "UNKNOWN"
     assert not result.ingredients and not result.verified
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("operator", ["includes", "excludes"])
+@pytest.mark.parametrize("fault", [None, "identity", "product", "shade", "error"])
+async def test_legacy_fact_answer_uses_complete_list_policy_without_rewriting_source(
+    operator,
+    fault,
+):
+    from unittest.mock import AsyncMock
+
+    from app.schemas.catalog import CatalogIngredients
+    from app.services.beauty_consultation_service import answer_beauty
+
+    raw = evidence(
+        name="향료",
+        operator=operator,
+        verdict="UNKNOWN",
+        reason="absence_not_verifiable",
+        ingredientCoverage="partial",
+        normalizationStatus="unverified",
+        synthetic=False,
+        ingredients=[{"name": "정제수", "sequence": 1}],
+    )
+    identity = {
+        "mfdsIngredientId": 1,
+        "nameKo": "정제수",
+        "sourceHash": "a" * 64,
+        "matchMethod": "standard_name",
+        "ruleVersion": "fixture",
+    }
+    raw["ingredients"][0]["identity"] = identity
+    decision = raw["conditions"][0]
+    decision["synthetic"] = False
+    decision["queryIdentity"] = {**identity, "mfdsIngredientId": 2, "nameKo": "향료"}
+    if fault == "identity":
+        decision["queryIdentity"] = None
+    elif fault == "product":
+        decision["productId"] = "other"
+    elif fault == "shade":
+        decision["shadeId"] = "other-shade"
+    elif fault == "error":
+        raw["status"], raw["verdict"] = "error", "ERROR"
+    source = CatalogIngredients.model_validate(raw)
+    before = source.model_dump_json()
+    catalog = AsyncMock()
+    product = Catalog().products[0]
+    product.shades[0].id = "a-03"
+    catalog.get_product.return_value = product
+    catalog.get_ingredients.return_value = source
+    response = await answer_beauty(
+        request(context()),
+        PlanLlm(
+            intent="detail",
+            scope="previous",
+            ingredient_name="향료",
+            ingredient_operator=operator,
+            ingredient_lookup=True,
+        ),
+        catalog,
+    )
+    assert source.model_dump_json() == before
+    if fault is None:
+        assert response.tool_result.status == "success"
+        expected = "NOT_MATCH" if operator == "includes" else "MATCH"
+        assert any(
+            c.condition == "ingredient" and c.verdict == expected
+            for c in response.tool_result.conditions
+        )
+        assert response.ingredient_results[0].verdict == "UNKNOWN"
+        assert "일부라서" not in response.answer
+    else:
+        assert response.tool_result.status != "success"
+        assert "들어 있지 않아요" not in response.answer
