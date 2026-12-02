@@ -203,3 +203,43 @@ describe('look lip shine is compressed and not stacked on the camera highlight (
     expect(at).toBeLessThan(html.indexOf("'    col += layered + vec3(hl * keepHl * specMask) - cam + specTint * spec"));
   });
 });
+
+describe('look lip coverage lift on a dark bare lip (12-01)', () => {
+  function lift() {
+    const html = FACE_TRACKER_HTML;
+    const start = html.indexOf('  function lookLipDarkLift(');
+    const end = html.indexOf('  // Brow: product hex on the person', start);
+    const tun = html.slice(html.indexOf('lipDarkRatio: ['), html.indexOf('],', html.indexOf('lipDarkRatio: [')) + 1);
+    return new Function(`
+      const TUNING = { ${tun} };
+      function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+      function clamp01(v) { return clamp(Number(v) || 0, 0, 1); }
+      function profileGain(zone, key, max) {
+        const value = zone && zone.applicationProfile && zone.applicationProfile[key];
+        return typeof value === 'number' && Number.isFinite(value) ? clamp(value, 0, max) : 0;
+      }
+      ${html.slice(start, end)}
+      return lookLipDarkLift;
+    `)() as (zone: object | null, lip: number[], skin: number[]) => number;
+  }
+  const skin = [0.4, 0.3, 0.25];
+  const lipAt = (ratio: number) => skin.map((v) => v * ratio);
+  it('is 1 without the look value, on a normal lip and for unmeasured colours', () => {
+    const f = lift();
+    expect(f({ applicationProfile: {} }, lipAt(0.3), skin)).toBe(1);
+    expect(f({ applicationProfile: { lipDarkLift: 1 } }, lipAt(0.52), skin)).toBe(1);
+    expect(f({ applicationProfile: { lipDarkLift: 1 } }, [0, 0, 0], skin)).toBe(1);
+    expect(f(null, lipAt(0.3), skin)).toBe(1);
+  });
+  it('grows as the bare lip gets darker, up to 1 + gain', () => {
+    const f = lift();
+    const z = { applicationProfile: { lipDarkLift: 1 } };
+    expect(f(z, lipAt(0.4), skin)).toBeCloseTo(1.5, 5);
+    expect(f(z, lipAt(0.29), skin)).toBeCloseTo(2, 5);
+    expect(f({ applicationProfile: { lipDarkLift: 0.5 } }, lipAt(0.2), skin)).toBeCloseTo(1.5, 5);
+  });
+  it('multiplies the look lip coverage only', () => {
+    expect(FACE_TRACKER_HTML).toContain('if (lip && lip.applicationProfile) gl.uniform1f(u.uLipCov, clamp01(profileCoverage(lip, lipCoverage(lip, lipMat))');
+    expect(FACE_TRACKER_HTML).toContain('* lookLipDarkLift(lip, Array.from(light.lipColor), Array.from(light.skinColor))));');
+  });
+});

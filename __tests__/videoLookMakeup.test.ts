@@ -159,7 +159,7 @@ describe('the Sullyoon video look finish', () => {
     expect(rendered.lip).toMatchObject({
       hex: '#C8868E',
       geometry: { centerHighlight: 0.22 },
-      applicationProfile: { lipGloss: 1.5, lipColor: 1, coverageMultiplier: 0.35 },
+      applicationProfile: { lipGloss: 1.5, lipColor: 0.85, coverageMultiplier: 0.35, skinAdapt: 0.25, lipDarkLift: 1 },
     });
     expect(rendered.blush).toMatchObject({
       hex: '#E8789A',
@@ -230,7 +230,7 @@ describe('the Sullyoon video look finish', () => {
         if (o?.softLight !== undefined) expect(o.softLight).toBeLessThanOrEqual(8);
         if (o?.glow !== undefined) expect(o.glow).toBeLessThanOrEqual(4);
         if (o?.coverageMultiplier !== undefined) expect(o.coverageMultiplier).toBeLessThanOrEqual(2);
-        for (const key of ['lipGradient', 'lashCurl', 'linerTaper', 'skinWide', 'underEyePearl', 'skinAdapt', 'skinWarmth', 'lightAdapt', 'toneMap', 'noseFlush'] as const) {
+        for (const key of ['lipGradient', 'lashCurl', 'linerTaper', 'skinWide', 'underEyePearl', 'skinAdapt', 'skinWarmth', 'lightAdapt', 'toneMap', 'noseFlush', 'lipDarkLift'] as const) {
           if (o?.[key] !== undefined) {
             expect(o[key]).toBeGreaterThanOrEqual(0);
             expect(o[key]).toBeLessThanOrEqual(1);
