@@ -2,6 +2,9 @@ name: AR recommendation MLflow smoke test
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - test/ar-mlflow-actions
 
 permissions:
   contents: read
