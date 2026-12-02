@@ -379,7 +379,8 @@ def test_request_token_limit_must_be_positive(limit):
         settings(unified_request_token_limit=limit)
 
 
-def test_prices_are_bound_to_the_exact_model_and_usage_accounts_for_cache():
+@pytest.mark.parametrize("unused_ttl", [{}, {"ttl_12h_tokens": 0}])
+def test_prices_are_bound_to_the_exact_model_and_usage_accounts_for_cache(unused_ttl):
     policy = configured_accounting(settings(), "synthetic-model")
     assert configured_accounting(settings(), "other-model") is None
     usage = policy.measure(
@@ -389,7 +390,7 @@ def test_prices_are_bound_to_the_exact_model_and_usage_accounts_for_cache():
             "prompt_tokens_details": {
                 "cached_tokens": 30,
                 "cache_write_tokens": 20,
-                "cache_write_tokens_details": {"ttl_30m_tokens": 20},
+                "cache_write_tokens_details": {"ttl_30m_tokens": 20, **unused_ttl},
             },
         }
     )
@@ -461,6 +462,40 @@ async def test_knowledge_authority_requires_configured_runtime_and_both_tariffs(
             "prompt_tokens": 10,
             "completion_tokens": 1,
             "prompt_tokens_details": {"cache_write_tokens_details": {"ttl_12h_tokens": 2}},
+        },
+        {
+            "prompt_tokens": 10,
+            "completion_tokens": 1,
+            "prompt_tokens_details": {
+                "cache_write_tokens": 2,
+                "cache_write_tokens_details": {"ttl_12h_tokens": 2, "ttl_30m_tokens": 0},
+            },
+        },
+        {
+            "prompt_tokens": 10,
+            "completion_tokens": 1,
+            "prompt_tokens_details": {"cache_write_tokens_details": {"ttl_12h_tokens": False}},
+        },
+        {
+            "prompt_tokens": 10,
+            "completion_tokens": 1,
+            "prompt_tokens_details": {"cache_write_tokens_details": {"ttl_12h_tokens": 0.0}},
+        },
+        {
+            "prompt_tokens": 100,
+            "completion_tokens": 10,
+            "prompt_tokens_details": {
+                "cache_write_tokens": 20,
+                "cache_write_tokens_details": {"ttl_30m_tokens": 20, "ttl_unknown_tokens": 0},
+            },
+        },
+        {
+            "prompt_tokens": 100,
+            "completion_tokens": 10,
+            "prompt_tokens_details": {
+                "cache_write_tokens": 20,
+                "cache_write_tokens_details": {"ttl_30m_tokens": 19, "ttl_12h_tokens": 0},
+            },
         },
     ],
 )

@@ -95,8 +95,9 @@ def configured_accounting(
             or cached + writes > inp
             or any("cache" in key and key not in known and value for key, value in detail.items())
             or not isinstance(ttl, dict)
-            or any(key != "ttl_30m_tokens" for key in ttl)
+            or any(key not in {"ttl_30m_tokens", "ttl_12h_tokens"} for key in ttl)
             or any(type(value) is not int or value < 0 for value in ttl.values())
+            or ttl.get("ttl_12h_tokens", 0) != 0
             or bool(ttl)
             and sum(ttl.values()) != writes
         ):
