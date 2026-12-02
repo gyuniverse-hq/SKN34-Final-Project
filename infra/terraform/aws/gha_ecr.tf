@@ -41,8 +41,13 @@ resource "aws_iam_role" "gha_ecr_push" {
         StringEquals = {
           "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
         }
+        # Unique OIDC claims include org/repo numeric IDs; still limit to approved refs only.
         StringLike = {
-          "token.actions.githubusercontent.com:sub" = "repo:${var.github_repository}:*"
+          "token.actions.githubusercontent.com:sub" = [
+            "repo:${var.github_repository}:ref:refs/heads/main",
+            "repo:${var.github_repository}:ref:refs/heads/develop",
+            "repo:${var.github_repository}:environment:production",
+          ]
         }
       }
     }]
