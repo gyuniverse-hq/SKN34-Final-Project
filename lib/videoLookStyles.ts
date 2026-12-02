@@ -75,10 +75,15 @@ export const VIDEO_LOOK_STYLES: Readonly<Record<string, Partial<Record<MakeupZon
       // Expo Go 11-17: a light pigment layer lifted the lip above the wearer's own (grey-lilac, floating), so the pigment stays
       // thin. 12-01: the video lip is warmer and lighter than #B87884 rendered (a* -2.3, b* -3.1); the final lip core sits
       // +2.1 L over the bare lip, this renders -0.4 (before -2.1).
+      // 12-01 Expo Go (user: purple on a darker lip): the full hue swap (lipColor 1) put a cool pink at the dark lip's low
+      // luminance, which reads mauve. Hue swap 0.85, a little more warm pigment (skinAdapt 0.25) and lipDarkLift on dark lips.
+      // Headless lip-vs-cheek Lab gap to the video lip: normal bare lip 2.19 -> 1.74 (hue 17 -> 20 deg, video 20), darkened
+      // bare lip 8.12 -> 3.06 (lip - cheek L -21.5 -> -16.8, video -13.8).
       hex: '#C8868E',
       geometry: { centerHighlight: 0.22 },
       overrides: {
-        coverageMultiplier: 0.35, lipColor: 1, lipGradient: 0.5, lipGloss: 1.5, skinAdapt: 0.15, skinWarmth: 0, lightAdapt: 0.7,
+        coverageMultiplier: 0.35, lipColor: 0.85, lipGradient: 0.5, lipGloss: 1.5, skinAdapt: 0.25, skinWarmth: 0, lightAdapt: 0.7,
+        lipDarkLift: 1,
         material: { roughness: 0.04, specular: 2.0 },
       },
     },

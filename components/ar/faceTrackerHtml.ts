@@ -170,6 +170,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     // 11-26 (user: 0.1 still spills past the lip line, the bow included; below 0.15 / 0.1 everywhere): one value per upper
     // point j = 1..9 (185, 40, 39, 37, 0, 267, 269, 270, 409). Bow and centre 0.05, beside the bow 0.03, sloped sides and
     // next to the corners 0 (at 0.2 the sides were 4-8 px over the worn lipstick, at 0 already within -3..+4 px).
+    lipDarkRatio: [0.5, 0.3],   // look lipDarkLift: bare lip / skin linear luminance where the lift starts and is full (12-01: a normal bare lip measured 0.52, a dark one 0.29)
     lipUpperGrow: [0, 0, 0.03, 0.05, 0.05, 0.05, 0.03, 0, 0],
     lipUpperGrowStart: 0.1,     // every upper point when a face is first found; each settles to lipUpperGrow (below)
     lipUpperGrowSettleS: 1.5,   // seconds to settle where the camera edge rays around that point are confident (4x elsewhere)
@@ -913,6 +914,17 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     const multiplier = zone && zone.applicationProfile && zone.applicationProfile.coverageMultiplier;
     if (typeof multiplier !== 'number' || !Number.isFinite(multiplier)) return original;
     return clamp01(original * clamp(multiplier, 0, 2));
+  }
+  // Video look lip only (applicationProfile.lipDarkLift 0..1, 12-01, user: the Karina lip read purple on a darker lip): the
+  // multiple to add to the lip coverage when the wearer's measured bare lip is dark against the skin (linear luminance
+  // ratio lip / skin: TUNING.lipDarkRatio[0] and above = 0, [1] and below = the full lift). Absent or unmeasured = 1.
+  function lookLipDarkLift(zone, lipRgb, skinRgb) {
+    const gain = profileGain(zone, 'lipDarkLift', 1);
+    const ok = (v) => Array.isArray(v) && v.length === 3 && v.every((x) => Number.isFinite(x) && x > 0);
+    if (gain <= 0.001 || !ok(lipRgb) || !ok(skinRgb)) return 1;
+    const L = (v) => 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+    const [from, to] = TUNING.lipDarkRatio;
+    return 1 + gain * clamp01((from - L(lipRgb) / L(skinRgb)) / (from - to));
   }
   // Brow: product hex on the person's landmark ring. Hair alpha is the camera, not a stock map.
   // Liner: every style is the same band + wing from the geometry numbers (lib/linerLooks.ts). The line is one
@@ -6557,7 +6569,8 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         gl.uniform1f(u.uSkinMeanLum, shown.skinMeanLum);
         gl.uniform3f(u.uLipAlbedo, lipAlb[0], lipAlb[1], lipAlb[2]);
         gl.uniform1f(u.uLipCov, lip ? lipCoverage(lip, lipMat) : 0);
-        if (lip && lip.applicationProfile) gl.uniform1f(u.uLipCov, profileCoverage(lip, lipCoverage(lip, lipMat)));
+        if (lip && lip.applicationProfile) gl.uniform1f(u.uLipCov, clamp01(profileCoverage(lip, lipCoverage(lip, lipMat))
+          * lookLipDarkLift(lip, Array.from(light.lipColor), Array.from(light.skinColor))));
         const careMat = careAny ? material(careAny) : null;
         gl.uniform1f(u.uLipGlossCov, lip ? (careOver ? Math.max(lipCoverage(lip, lipMat), lipGlossCoverage(careOver, careMat)) : lipGlossCoverage(lip, lipMat)) : 0);
         gl.uniform1f(u.uGlossRough, careOver ? Math.min(lipMat.roughness, careMat.roughness) : lipMat.roughness);
