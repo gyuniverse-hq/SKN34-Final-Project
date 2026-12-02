@@ -1,5 +1,9 @@
 # EKS: follows main. A merge to main publishes images, then a bump PR updates values-prod.yaml;
 # merging that PR is the deploy. Rollback = revert the bump commit.
+#
+# Do not set helm.parameters for image.tag (or other values-prod keys) on the live Application.
+# Live parameter overrides pin the cluster away from Git and break the bump-PR deploy path.
+# Cluster-only tweaks belong in values-prod.yaml (committed) instead.
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:

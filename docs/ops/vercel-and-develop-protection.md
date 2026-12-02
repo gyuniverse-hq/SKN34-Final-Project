@@ -1,17 +1,29 @@
-# Vercel production · develop 보호 (수동 적용)
+# Vercel production · develop 보호
 
-에이전트는 운영에 직접 적용하지 않습니다. 로컬 검증 후 담당자가 아래를 실행하세요.
+## Vercel production → `main` (자동 배포)
 
-## Vercel production → `main`
+`vishue-web`은 **루트 `vercel.json`** 기준으로 빌드합니다 (`installCommand`/`buildCommand`가 `web/`을 prefix).
+Root Directory를 `web`으로 두면 `package-lock.json`을 못 찾아 `missing_lock_file`로 실패합니다.
 
-1. Vercel 프로젝트 `vishue-web` → Settings → Git  
-2. Production Branch를 `main`으로 설정  
-3. Deployments에서 `main` 최신 커밋으로 Production Redeploy  
-4. 확인: production alias의 commit SHA가 `origin/main`과 동일
+### 현재 막힌 원인 (2026-12-02)
+
+- GitHub 저장소 webhooks가 비어 있고, Vercel 팀의 linked Git 프로젝트에 `vishue-web`이 없습니다.
+- MCP `create_git_project`도 **GitHub integration 미설치**로 400을 반환했습니다.
+- 그래서 `main` 병합(#347) 후 자동 Production 배포가 돌지 않았고, 수동 Redeploy로만 올렸습니다.
+
+### 담당자가 한 번 할 일
+
+1. Vercel 대시보드 → 팀 → **Integrations → GitHub** 설치(또는 재연결). 조직 `gyuniverse-hq`와 저장소 `SKN34-Final-Project`에 권한을 줍니다.
+2. 프로젝트 `vishue-web` → Settings → Git  
+   - Connect `gyuniverse-hq/SKN34-Final-Project`  
+   - Production Branch = `main`  
+   - Root Directory = **비움**(저장소 루트). `web`으로 두지 말 것.
+3. (선택) Ignored Build Step: `web/`·루트 `vercel.json`이 안 바뀌면 스킵해도 됨. 기본은 매 `main` 푸시마다 배포.
+4. Deployments에서 `main` 최신 커밋으로 Production Redeploy 한 뒤, production alias commit SHA가 `origin/main`과 같은지 확인.
 
 ```bash
-# 참고용 (실제 배포는 대시보드 권장)
 gh api repos/gyuniverse-hq/SKN34-Final-Project/commits/main --jq .sha
+gh api repos/gyuniverse-hq/SKN34-Final-Project/hooks --jq 'length'   # Git 연결 후 0이 아니어야 함
 ```
 
 ## develop 삭제 방지

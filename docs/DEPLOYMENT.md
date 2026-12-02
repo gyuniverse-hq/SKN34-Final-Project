@@ -347,8 +347,10 @@ API 배포 시 마이그레이션 `0045`가 적용되어야 합니다. Toss 테�
 **4. values와 GitHub 설정**
 
 - `values-prod.yaml`에서 "set before first deploy" 표시가 붙은 값을 채워 PR로 올립니다. 대상은 Supabase 공개 값, `LLM_MODEL`, `gateway.hostname`입니다.
-- GitHub Secrets에 `DEPLOY_PR_TOKEN`을 추가합니다. 이 저장소에 contents·pull requests 쓰기 권한만 준 fine-grained PAT입니다. 없으면 태그 갱신 PR에서 CI가 돌지 않아 `ci-ok`가 끝나지 않습니다.
-- GHCR 패키지 `vishue-api`, `vishue-chatbot`을 공개로 두거나, pull secret을 만들고 `image.pullSecrets`에 지정합니다.
+- GitHub Secrets에 `DEPLOY_PR_TOKEN`을 추가합니다. 이 저장소에 contents·pull requests 쓰기 권한만 준 fine-grained PAT입니다. 없으면 `images` 워크플로의 bump 단계가 바로 실패합니다. (`GITHUB_TOKEN`으로 연 PR은 조직 설정과 무관하게 required check(`ci-ok`)가 돌지 않습니다.)
+- GitHub Secrets에 `AWS_ROLE_TO_ASSUME`=`arn:aws:iam::027099020675:role/vishue-gha-ecr-push`를 넣습니다. 없으면 이미지는 GHCR에만 올라가고, 운영(`values-prod.yaml`의 ECR)에는 없어 Argo가 새 태그를 못 받습니다. 역할·OIDC는 `infra/terraform/aws/gha_ecr.tf`입니다.
+- Argo CD Application `vishue-prod`에 `image.tag` 등 `helm.parameters` 오버라이드를 두지 마세요. Git의 `values-prod.yaml`만 따르게 해야 bump PR 병합이 바로 반영됩니다.
+- GHCR 패키지 `vishue-api`, `vishue-chatbot`을 공개로 두거나, pull secret을 만들고 `image.pullSecrets`에 지정합니다. (운영 pull은 현재 ECR.)
 - 도메인이 생기면 `api.<도메인>`을 게이트웨이 NLB(`kubectl get svc -n envoy-gateway-system`)로 연결하고, cert-manager로 인증서를 만든 뒤 `gateway.tls`를 켭니다.
 
 **5. 운영 데이터 넣기**
@@ -387,10 +389,10 @@ pwsh -File infra/scripts/resume-prod.ps1 -ScaleNodes -StartRds -Yes -GatewayUrl 
 
 ### 배포와 롤백
 
-1. `develop` → `main` PR이 병합되면 `images.yml`이 `sha-<커밋>` 태그로 이미지를 발행합니다.
-2. 같은 워크플로가 `values-prod.yaml`의 `image.tag`를 바꾸는 PR(`chore: 운영 이미지 태그를 … 로 갱신`)을 엽니다.
-3. 그 PR을 병합하면 Argo CD가 감지해서 롤링 배포합니다. 새 Pod가 `/readyz`를 통과해야 이전 Pod가 내려갑니다(`maxUnavailable: 0`).
-4. 롤백은 태그 갱신 커밋을 revert하는 PR로 합니다. 클러스터에서 직접 `kubectl`로 고치면 Argo CD의 selfHeal이 Git 상태로 되돌립니다.
+1. `develop` → `main` PR이 병합되면 `images.yml`이 `sha-<커밋>` 태그로 이미지를 **GHCR + ECR**(secret 있을 때)에 발행합니다.
+2. 같은 워크플로가 `DEPLOY_PR_TOKEN`으로 `values-prod.yaml`의 `image.tag`를 바꾸는 PR(`chore: 운영 이미지 태그를 … 로 갱신`)을 엽니다.
+3. 그 PR을 병합하면 Argo CD가 Git 값만 보고 롤링 배포합니다. 새 Pod가 `/readyz`를 통과해야 이전 Pod가 내려갑니다(`maxUnavailable: 0`).
+4. 롤백은 태그 갱신 커밋을 revert하는 PR로 합니다. 클러스터에서 `helm.parameters`로 `image.tag`를 덮어쓰지 마세요 — selfHeal이 Git과 어긋난 핀을 유지합니다.
 
 마이그레이션은 배포 중에 이전 버전 Pod와 함께 돌아도 깨지지 않게 작성합니다(확장 → 배포 → 정리). dev(Render)에서 먼저 확인된 변경만 `main`으로 올립니다. 자세한 원칙은 [`ARCHITECTURE.md`의 운영 원칙](ARCHITECTURE.md#운영-원칙)을 참고하세요.
 
