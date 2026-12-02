@@ -394,6 +394,8 @@ def test_unified_v2_condition_followup_topic_change_and_replay_use_one_g7_commit
         unified_state_contract_enabled=True,
         g8_enabled=True,
         g1_supervisor_enabled=True,
+        # Synthetic rates amplify the prompt reservation; test storage, not that ceiling.
+        unified_request_cost_limit_usd="1",
     )
     for key in (
         "unified_consultation_enabled",
@@ -402,6 +404,7 @@ def test_unified_v2_condition_followup_topic_change_and_replay_use_one_g7_commit
         "g1_supervisor_enabled",
         "unified_pricing_model",
         "unified_model_rates_usd_per_million",
+        "unified_request_cost_limit_usd",
     ):
         monkeypatch.setattr(get_settings(), key, getattr(cfg, key))
     raw = option_result(("크림",))

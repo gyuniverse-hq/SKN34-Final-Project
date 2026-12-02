@@ -1023,6 +1023,9 @@ class SkincareHttpFixture:
     def __call__(self, request):
         if request.url.path == "/api/products":
             return httpx.Response(200, json={"products": list(self.products.values())})
+        if request.method == "GET" and request.url.path.startswith("/api/products/"):
+            item = self.products.get(request.url.path.removeprefix("/api/products/"))
+            return httpx.Response(200, json={"product": item}) if item else httpx.Response(404)
         body = json.loads(request.content)
         if request.url.path == "/api/recommendations/skincare/v4":
             self.v4_calls.append(body)
@@ -1083,15 +1086,18 @@ class SkincareHttpFixture:
                     {
                         "condition": "price",
                         "verdict": "MATCH" if amount <= body["maxPriceKRW"] else "NOT_MATCH",
-                        "reason": "reference_price",
+                        "reason": "registered_option_reference"
+                        if body["priceBasis"] == "catalog_reference"
+                        else "collected_snapshot",
                         **source,
                     }
                 )
                 price = {
                     "requestedBasis": body["priceBasis"],
-                    "observedBasis": "catalog_reference",
+                    "observedBasis": "collected_snapshot",
                     "amountKRW": amount,
                     "checkedAt": stamp,
+                    "observedAt": stamp,
                     **source,
                 }
             for condition in body["ingredientConditions"]:

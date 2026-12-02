@@ -439,7 +439,9 @@ async def test_reg_t05_explanation_withdrawal_keeps_internal_knowledge_and_kind(
         "검수 대상 " * 400,
     ],
 )
-def test_rag_verifier_descriptions_stay_in_coverage_and_out_of_answer(description):
+def test_rag_verifier_descriptions_stay_in_coverage_and_out_of_answer(description, monkeypatch):
+    # These contract checks do not require a downloaded tokenizer vocabulary.
+    monkeypatch.setattr("app.services.knowledge_service.tokens", len)
     evidence, _, _ = verify_selection([SELECTED], {"C1": HIT})
     draft = {"claims": [{"claim": "자료의 확인된 부분", "citations": ["E1"]}], "limitations": ""}
     audit = verification(
@@ -458,7 +460,9 @@ def test_rag_verifier_descriptions_stay_in_coverage_and_out_of_answer(descriptio
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("missing", [False, True])
-async def test_rag_trace_uses_bounded_reasons_and_keeps_required_coverage(missing):
+async def test_rag_trace_uses_bounded_reasons_and_keeps_required_coverage(missing, monkeypatch):
+    monkeypatch.setattr("app.services.knowledge_service.tokens", len)
+
     class VerifiedModel(Model):
         async def run(self, stage, *args):
             result = await super().run(stage, *args)
