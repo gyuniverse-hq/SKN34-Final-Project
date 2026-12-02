@@ -12,10 +12,6 @@ def ingredient_condition_verified(
         and result.synthetic == condition.synthetic
         and (result.product_id, result.option_id, result.shade_id)
         == (condition.product_id, condition.option_id, condition.shade_id)
-        and (
-            condition.reason not in {"ingredient_absent", "ingredient_absent_registered_list"}
-            or condition.query_identity is not None
-        )
     )
 
 

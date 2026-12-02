@@ -816,6 +816,8 @@ async def test_shared_ingredient_policy_preserves_source_and_blocks_invalid_evid
         setattr(condition, invalid + "_id", "different")
     elif invalid == "identity":
         condition.query_identity = None
+        source.verdict = condition.verdict = "UNKNOWN"
+        source.reason = condition.reason = "ingredient_identity_unresolved"
     elif invalid == "review":
         source.review_status = "unreviewed"
     elif invalid == "error":
