@@ -1114,8 +1114,12 @@ class ChatService:
         deadline = req._parent_deadline or time.monotonic() + get_settings().g8_deadline_seconds
         try:
             async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
-                choice = await compound_graph.interpret(
-                    req, self._llm, previous, product_context=product_context
+                choice = (
+                    await compound_graph.interpret(req, self._llm, previous)
+                    if product_context is None
+                    else await compound_graph.interpret(
+                        req, self._llm, previous, product_context=product_context
+                    )
                 )
         except TimeoutError as exc:
             raise ApiError(504, "Consultation planning timed out", "compound_plan_timeout") from exc
