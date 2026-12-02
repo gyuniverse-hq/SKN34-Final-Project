@@ -30,6 +30,9 @@ def cached_session_response(state):
     response = ChatResponse.model_validate(state.last_response)
     response.supervisor = state.last_supervisor
     response.tool_result = state.last_tool_result
+    response._native_product_read = (
+        state.native_product_read.model_copy(deep=True) if state.native_product_read else None
+    )
     return response
 
 
@@ -103,6 +106,12 @@ async def load_session_scope(
             else:
                 load_error = exc
         if state:
+            if state.native_product_read and state.native_product_read.requires_memory:
+                raise ApiError(
+                    409,
+                    "Recommendation memory needs revalidation",
+                    "consultation_state_transition_required",
+                )
             if state.last_request_id == request_id:
                 if state.last_fingerprint != fingerprint:
                     raise ApiError(409, "Request ID content changed", "chat_request_conflict")
@@ -117,6 +126,11 @@ async def load_session_scope(
                 )
             if ref.state_version != state.state_version or ref.result_set_id != state.result_set_id:
                 raise ApiError(409, "Chat result set changed", "chat_session_conflict")
+            incoming._native_product_read = (
+                state.native_product_read.model_copy(deep=True)
+                if state.native_product_read
+                else None
+            )
     return LoadedSession(state, ref, request_id, fingerprint, conversation_id, load_error)
 
 
@@ -181,6 +195,7 @@ async def store_session_reply(
         result_set_id=session_ref.result_set_id,
         state_version=session_ref.state_version,
         context=canonical,
+        native_product_read=response._native_product_read,
         evidence_refs=list(evidence_refs.values()),
         created_at=state.created_at if state else now,
         result_created_at=created,

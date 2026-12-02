@@ -12,7 +12,7 @@ from pydantic import TypeAdapter, ValidationError
 from app.core.config import get_settings
 from app.core.errors import ApiError
 from app.core.request_budget import BudgetExceeded, BudgetSnapshot, RequestBudget
-from app.schemas.chat import ChatRequest, ChatResponse
+from app.schemas.chat import ChatRequest, ChatResponse, NativeProductRead
 from app.schemas.consultation_execution import (
     ExecutionAuthority,
     MemorySelection,
@@ -1280,6 +1280,34 @@ class UnifiedConsultationService:
                     if context.selected_product_id not in displayed:
                         context.selected_product_id = context.selected_option_id = None
                     response.chat_context = context
+                    if product_task.operation in {"search", "recommend_profile"}:
+                        profile = product_task.recommendation_input
+                        recommendation = (
+                            SkincareToolInput(
+                                intent_mode="goal_based" if profile.goals else "profile_only",
+                                goals=list(profile.goals),
+                                skin_type=profile.skin_type,
+                            )
+                            if profile is not None
+                            else None
+                        )
+                        response._native_product_read = NativeProductRead(
+                            operation=product_task.operation,
+                            product_requirement=(
+                                ProductRequirement.model_validate(requirement)
+                                if requirement
+                                else None
+                            ),
+                            recommendation_input=recommendation,
+                            requires_memory=any(
+                                c.origin == "approved_memory"
+                                for c in product_task.effective_conditions
+                            )
+                            or bool(profile and profile.skin_type_source == "approved_memory"),
+                            unsupported_requirements=tuple(
+                                r.text for r in product_task.unresolved_requirements
+                            ),
+                        )
             self._event(packet, "complete", outcome="executed")
             return retain_state(response, decision, tuple(results.values()))
         except (ContractViolation, ValidationError) as exc:
@@ -1307,7 +1335,7 @@ class UnifiedConsultationService:
         if incoming._g7_execution is not None and incoming._server_consultation_state is not None:
             return await self._answer(incoming, principal_key)
         ref = incoming.chat_context.session if incoming.chat_context else None
-        if ref is None and (sessions is None or incoming.request_type != "beauty_consultation"):
+        if ref is None and sessions is None:
             return await self._answer(incoming, principal_key)
         if sessions is None:
             raise ApiError(503, "Chat session is unavailable", "chat_session_unavailable")
@@ -1319,7 +1347,8 @@ class UnifiedConsultationService:
             return loaded.replayed
         request = incoming.model_copy(deep=True)
         request._g7_execution = incoming._g7_execution
-        request.chat_context = loaded.state.context.model_copy(deep=True) if loaded.state else None
+        if loaded.state is not None:
+            request.chat_context = loaded.state.context.model_copy(deep=True)
         pending = loaded.state.pending_clarification if loaded.state else None
         active_pending = None
         if incoming.clarification_id:

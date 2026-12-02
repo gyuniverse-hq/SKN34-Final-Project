@@ -398,13 +398,18 @@ async def test_native_repository_rejects_expiry_before_any_restoration():
 
 
 @pytest.mark.parametrize("fault", ["owner", "token", "version", "result_set"])
-async def test_legacy_compatibility_checks_session_before_any_legacy_execution(fault, monkeypatch):
+@pytest.mark.parametrize("minimal_context", [False, True])
+async def test_legacy_compatibility_checks_session_before_any_legacy_execution(
+    fault, minimal_context, monkeypatch
+):
     monkeypatch.setattr("app.services.chat_service.legacy_owner_access", access)
     _, repo, context = await seeded_session()
     service, model, catalog = price_service("UNIFIED", repo)
     legacy = AsyncMock(return_value=ChatResponse(answer="must not run", products=[]))
     monkeypatch.setattr(service, "_answer", legacy)
     context.filters.max_price_krw = 20000
+    if minimal_context:
+        context.filters = BeautyFilters()
     req = request(request_type="beauty_consultation", chat_context=context)
     principal = "guest:other" if fault == "owner" else OWNER
     if fault == "token":

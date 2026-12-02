@@ -73,6 +73,11 @@ unsupportedProductConditions에 지원하지 않는 제형·사용 조건을 명
 knowledge/clarify에서는 goal을 절대 생성하지 않는다. 미지원 상품 조건을 담으려고
 goal.goals에 임의의 dryness 등을 추가하면 안 된다. unsupportedProductConditions만 사용한다.
 recentMessages의 상황 확인에 답한 경우 원래 설명·상품 요청을 유지한다.
+existingProductFilters는 검증된 기존 상품 세션의 검색 조건이며 복합 상담 목표가 아니다.
+그 상품의 예산·성분·종류 등 검색 조건 변경이나 설명 출력 철회만 요청하면
+action=other, goal=null로 기존 상품 상담에 돌려보낸다. 과거 설명을 새로 실행하지 않는다.
+현재 요청이 새 관리 설명과 적합한 제품 추천을 함께 요구하면 기존 start 규칙을 적용한다.
+기존 상품 필터로 피부 고민·피부 타입·복합 상담 목표를 만들어 넣지 않는다.
 사용자가 확인한 목표로 start하고 question에 원래 상황과 확인된 정보를 함께 담는다.
 기존 목표가 있고 사용자가 목표, 설명만 요청, 제품 재요청, 예산,
 제외 성분 또는 조회 범위를 조정하면 refine.
@@ -114,7 +119,7 @@ def is_search_condition_change(message):
     )
 
 
-def may_plan(req, *, previous=False):
+def may_plan(req, *, previous=False, product_owner=False):
     return bool(
         getattr(get_settings(), "g8_enabled", False)
         and req.locale == "ko"
@@ -136,16 +141,19 @@ def may_plan(req, *, previous=False):
                 and (_ADVICE.search(req.message) or EXECUTION_REQUEST.search(req.message))
             )
             or _CONDITION_CHANGE.search(req.message)
-            or any(
-                turn.role == "user" and _SHOP.search(turn.text) and _ADVICE.search(turn.text)
-                for turn in req.recent_messages
+            or (
+                not product_owner
+                and any(
+                    turn.role == "user" and _SHOP.search(turn.text) and _ADVICE.search(turn.text)
+                    for turn in req.recent_messages
+                )
             )
         )
     )
 
 
-async def interpret(req, llm, previous: CompoundContext | None):
-    if not may_plan(req, previous=previous is not None):
+async def interpret(req, llm, previous: CompoundContext | None, *, product_context=None):
+    if not may_plan(req, previous=previous is not None, product_owner=product_context is not None):
         return None
     choose = getattr(llm, "complete_with_tools", None)
     if choose is None or not llm.configured:
@@ -160,6 +168,11 @@ async def interpret(req, llm, previous: CompoundContext | None):
                     "utterance": req.message,
                     "recentMessages": [turn.model_dump() for turn in req.recent_messages],
                     "previousGoal": previous.goal.model_dump(by_alias=True) if previous else None,
+                    "existingProductFilters": product_context.filters.model_dump(
+                        mode="json", by_alias=True
+                    )
+                    if product_context is not None
+                    else None,
                     "previousKnowledgeConditions": [
                         {"ingredientName": p.ingredient_name, "operator": p.operator}
                         for p in previous.knowledge_search.conditions

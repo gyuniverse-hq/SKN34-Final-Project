@@ -26,6 +26,7 @@ from app.schemas.chat import (
     ChatResponse,
     FragranceSearchSummary,
     IngredientFilter,
+    NativeProductRead,
     PendingClarification,
     ProductEvidence,
     ProductRef,
@@ -1061,6 +1062,17 @@ async def interpret_beauty(
                     "content": PLAN_PROMPT
                     + (PRODUCT_REQUIREMENT_PROMPT if req._product_contract_required else "")
                     + (
+                        "\nserverProductRead is validated prior input, not new user intent. "
+                        "A budget or ingredient refinement keeps its recommendation goals and "
+                        "product requirement. Do not convert them into query words. Only an "
+                        "independent new product request is search/catalog. If the user changes "
+                        "or withdraws a stored skin goal/type that this schema cannot express, "
+                        "retain that request in unsupportedConditions instead of dropping it "
+                        "or silently retaining a contradicted profile."
+                        if req._native_product_read
+                        else ""
+                    )
+                    + (
                         "\nparentTask is trusted server routing metadata, not product evidence. "
                         "Its operation identifies this independent delegated task. For search "
                         "with no prior context, interpret the named category as a new catalog "
@@ -1115,6 +1127,16 @@ async def interpret_beauty(
                     "content": json.dumps(
                         {
                             "message": req.message,
+                            **(
+                                {
+                                    "serverProductRead": req._native_product_read.model_dump(
+                                        mode="json",
+                                        by_alias=True,
+                                    )
+                                }
+                                if req._native_product_read
+                                else {}
+                            ),
                             "pendingComparisonQuestion": req._comparison_question.model_dump(
                                 mode="json", by_alias=True
                             )
@@ -1402,6 +1424,37 @@ async def execute_beauty(
             "옵션 검색 결과의 최저가 정렬은 아직 지원하지 않습니다. 확인할 상품을 선택해 주세요.",
             req.chat_context or _context(effective_filters, [], int(time.time())),
         )
+    native_read = req._native_product_read
+    if native_read is not None and plan.intent in {"search", "refine"}:
+        if native_read.requires_memory or native_read.unsupported_requirements:
+            raise ApiError(
+                409,
+                "Stored recommendation requires its full contract",
+                "consultation_state_transition_required",
+            )
+        if effective_filters.unsupported_conditions:
+            return _reply(
+                "변경하신 조건을 현재 추천 입력으로 확인할 수 없어 기존 조건을 바꾸지 않았어요.",
+                previous or _context(effective_filters, [], int(time.time())),
+            )
+        if native_read.operation == "recommend_profile":
+            if skincare is None:
+                raise ApiError(503, "Recommendation is unavailable", "chatbot_unavailable")
+            personalized = await _recommend_with_skin_type(
+                req,
+                plan,
+                catalog,
+                effective_filters,
+                skincare,
+                allow_user_profile=True,
+            )
+            if personalized is None:
+                raise ApiError(
+                    503,
+                    "Required recommendation could not be verified",
+                    "recommendation_unavailable",
+                )
+            return personalized
     if (
         skincare is not None
         and not owned_mode
@@ -2743,6 +2796,12 @@ async def _recommend_with_skin_type(
     candidate_references=None,
 ):
     if (
+        req._native_product_read is not None
+        and req._native_product_read.operation == "recommend_profile"
+        and not req._native_product_read.requires_memory
+    ):
+        selection = (None, req._native_product_read.recommendation_input.model_copy(deep=True))
+    elif (
         allow_user_profile
         and recommendation is not None
         and recommendation.pending_memory is None
@@ -2866,6 +2925,12 @@ async def _recommend_with_skin_type(
         response.applied_memories = [
             AppliedSkinTypeMemory(memory_id=memory.id, version=memory.version)
         ]
+    response._native_product_read = NativeProductRead(
+        operation="recommend_profile",
+        product_requirement=req._product_requirement,
+        recommendation_input=tool_input.model_copy(deep=True),
+        requires_memory=memory is not None,
+    )
     return response
 
 

@@ -700,7 +700,15 @@ class ChatService:
         legacy_context = (
             self._unified is not None and not protected and requires_legacy_context(req)
         )
-        if legacy_context:
+        native_ref = (
+            self._unified is not None
+            and not protected
+            and req._server_consultation_state is None
+            and req.chat_context is not None
+            and req.chat_context.session is not None
+        )
+        loaded = None
+        if legacy_context or native_ref:
             if not principal_key or not principal_key.startswith(("user:", "guest:")):
                 raise ApiError(401, "Chat principal required", "consultation_principal_required")
             receipt = req._g7_execution
@@ -733,17 +741,58 @@ class ChatService:
                     return loaded.replayed
                 if loaded.state is None:
                     raise ApiError(409, "Chat session changed", "chat_session_conflict")
-            if receipt is None:
+                restored = req.model_copy(deep=True)
+                restored.chat_context = loaded.state.context.model_copy(deep=True)
+                legacy_context = legacy_context or requires_legacy_context(restored)
+            if legacy_context and receipt is None:
                 from app.services.conversation_context import revalidate_request
 
                 # Validate the supplied identity without rewriting the request or its replay hash.
                 await revalidate_request(self, req.model_copy(deep=True))
-            else:
+            elif receipt is not None:
                 await receipt.check_active()
 
         if self._unified is not None and not protected and not legacy_context:
             return await self._unified.answer(
                 req, principal_key, sessions=self._sessions, owner_access=legacy_owner_access
+            )
+
+        if (
+            legacy_context
+            and loaded is not None
+            and loaded.state is not None
+            and req.request_type in {"chat", "beauty_consultation"}
+            and req.style_context is None
+            and not req.style_search
+            and not req.style_conditions
+            and not req.previous_style_candidates
+            and req.previous_style_selection is None
+            and req.excluded_style is None
+            and not (
+                req.screen_context and (req.screen_context.look_id or req.screen_context.style_id)
+            )
+            and all(
+                item is None
+                for item in (
+                    req._consultation_parent,
+                    req._compound_context,
+                    req._owned_look_context,
+                    req._product_style_context,
+                )
+            )
+        ):
+            # A validated native session owns this follow-up; it is not an empty G8 plan.
+            restored = req.model_copy(deep=True)
+            restored.chat_context = loaded.state.context.model_copy(deep=True)
+            previous = loaded.state.context.compound
+            return finalize_result(
+                await self._answer_session(
+                    req,
+                    principal_key,
+                    consider_compound=compound_graph.may_plan(
+                        restored, previous=previous is not None, product_owner=previous is None
+                    ),
+                )
             )
 
         response = finalize_result(await self._answer(req, principal_key))
@@ -1061,11 +1110,13 @@ class ChatService:
         query = _grounded_look_query(req.message, look.title, plan.query)
         return plan.model_copy(update={"category": category, "query": query})
 
-    async def _try_compound(self, req, context, decision, previous):
+    async def _try_compound(self, req, context, decision, previous, *, product_context=None):
         deadline = req._parent_deadline or time.monotonic() + get_settings().g8_deadline_seconds
         try:
             async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
-                choice = await compound_graph.interpret(req, self._llm, previous)
+                choice = await compound_graph.interpret(
+                    req, self._llm, previous, product_context=product_context
+                )
         except TimeoutError as exc:
             raise ApiError(504, "Consultation planning timed out", "compound_plan_timeout") from exc
         if choice is None:
@@ -1484,6 +1535,12 @@ class ChatService:
             req.style_context = None
         # Client candidate lists/filters are never promoted into a server-owned snapshot.
         req.chat_context = state.context.model_copy(deep=True) if state else None
+        if req._native_product_read is not None:
+            requirement = req._native_product_read.product_requirement
+            req._product_requirement = requirement.model_copy(deep=True) if requirement else None
+            req._product_contract_required = bool(
+                requirement and (requirement.kind or requirement.name_term)
+            )
         if resolved_target:
             req.chat_context.selected_product_id = resolved_target
             if req.screen_context and req.screen_context.product_id != resolved_target:
@@ -1534,7 +1591,13 @@ class ChatService:
             previous = incoming._compound_context
             if incoming._g7_execution is None and state:
                 previous = state.context.compound
-            response = await self._try_compound(req, context, decision, previous)
+            response = await self._try_compound(
+                req,
+                context,
+                decision,
+                previous,
+                product_context=state.context if state and previous is None else None,
+            )
             if response is not None:
                 if incoming._g7_execution is not None:
                     # G7 owns the completed response and restores exact options without Redis.
@@ -1750,6 +1813,24 @@ class ChatService:
                 and not slots.selection
             )
         )
+        if req._native_product_read is not None and slots.intent in {"search", "refine"}:
+            if slots.intent == "search" and independent:
+                req._native_product_read = None
+                req._product_requirement = None
+                req._product_contract_required = False
+            else:
+                requirement = req._native_product_read.product_requirement
+                req._product_requirement = (
+                    requirement.model_copy(deep=True) if requirement else None
+                )
+                req._product_contract_required = bool(
+                    requirement and (requirement.kind or requirement.name_term)
+                )
+                if req._product_contract_required and slots.product_requirement is None:
+                    from app.schemas.consultation_task import ProductRequirementChange
+
+                    # A missing delta retains the validated server input, never a guessed type.
+                    slots.product_requirement = ProductRequirementChange(operation="keep")
         if (
             g2_enabled
             and not state
@@ -1848,6 +1929,11 @@ class ChatService:
             request_id=request_id,
             model_turn=model_turn,
         )
+        if req._native_product_read is not None and response._native_product_read is None:
+            continuation = req._native_product_read.model_copy(deep=True)
+            if response._product_assessment and response._product_assessment.status == "completed":
+                continuation.product_requirement = response._product_assessment.requirement
+            response._native_product_read = continuation
         if restored_price:
             # A historical card lookup does not create a new search capability.
             response.chat_context = None

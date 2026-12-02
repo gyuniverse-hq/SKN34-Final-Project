@@ -52,9 +52,9 @@ class Model:
             )
         return output, {"prompt_tokens": 100, "completion_tokens": 20}
 
-    async def complete_with_tools(self, messages, tools, *, required_tool, max_output_tokens):
-        text, usage = await self.complete_with_usage(messages, max_output_tokens=max_output_tokens)
+    async def complete_with_tools(self, messages, tools, *, required_tool, max_output_tokens=None):
         assert required_tool == "write_final_answer"
+        text, usage = await self.complete_with_usage(messages, max_output_tokens=max_output_tokens)
         return {
             "choices": [
                 {
@@ -179,6 +179,67 @@ def application(monkeypatch, model, catalog):
     return app
 
 
+def test_native_product_owner_ignores_old_explanation_but_keeps_new_compound_requests(monkeypatch):
+    from app.schemas.chat import BeautyContext, BeautyFilters
+    from app.services import compound_consultation_graph as graph
+
+    monkeypatch.setattr(get_settings(), "g8_enabled", True)
+    monkeypatch.setattr(get_settings(), "g1_supervisor_enabled", True)
+    request = ChatRequest(
+        message="예산만 바꾸고 설명은 제외해줘.",
+        locale="ko",
+        request_type="beauty_consultation",
+        chat_context=BeautyContext(issued_at=0, filters=BeautyFilters(query="크림")),
+        recent_messages=[
+            {"id": "previous", "role": "user", "text": "관리법을 설명하고 크림을 추천해줘."}
+        ],
+    )
+    assert graph.may_plan(request)
+    assert not graph.may_plan(request, product_owner=True)
+    request.message = "피부 당김의 관리법을 설명하고 적합한 제품도 추천해줘."
+    assert graph.may_plan(request, product_owner=True)
+
+
+@pytest.mark.anyio
+async def test_native_product_refinement_is_not_an_invented_skin_goal(monkeypatch):
+    from app.schemas.chat import BeautyContext, BeautyFilters
+    from app.services import compound_consultation_graph as graph
+
+    monkeypatch.setattr(get_settings(), "g8_enabled", True)
+    request = ChatRequest(
+        message="크림의 예산만 바꾸고 설명은 빼줘.", locale="ko", request_type="beauty_consultation"
+    )
+    context = BeautyContext(issued_at=0, filters=BeautyFilters(query="크림", max_price_krw=20000))
+    model = AsyncMock()
+    model.configured = True
+    model.complete_with_tools.return_value = (
+        {
+            "choices": [
+                {
+                    "message": {
+                        "tool_calls": [
+                            {
+                                "function": {
+                                    "name": "plan_skin_consultation",
+                                    "arguments": json.dumps(
+                                        {"scope": "consultation", "action": "other", "goal": None},
+                                    ),
+                                }
+                            },
+                        ]
+                    }
+                }
+            ]
+        },
+        0,
+    )
+    assert await graph.interpret(request, model, None, product_context=context) is None
+    material = json.loads(model.complete_with_tools.call_args.args[0][1]["content"])
+    assert material["previousGoal"] is None
+    assert material["existingProductFilters"]["query"] == "크림"
+    assert material["existingProductFilters"]["maxPriceKRW"] == 20000
+
+
 @pytest.mark.anyio
 async def test_actual_chat_dependency_reaches_unified_without_legacy_reclassification(monkeypatch):
     model = Model(
@@ -203,9 +264,24 @@ async def test_actual_chat_dependency_reaches_unified_without_legacy_reclassific
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("identity", ["kind", "name_term", "missing"])
-async def test_combined_request_reaches_explanation_and_product_read(monkeypatch, identity):
+@pytest.mark.parametrize(
+    "identity,operation",
+    [
+        ("kind", "search"),
+        ("name_term", "search"),
+        ("missing", "search"),
+        ("kind", "recommend_profile"),
+    ],
+)
+async def test_combined_request_reaches_explanation_and_product_read(
+    monkeypatch,
+    identity,
+    operation,
+):
     from datetime import datetime
+
+    from app.repositories.chat_session_repository import ChatSessionRepository
+    from tests.test_chat_sessions import RedisDouble
 
     question = (
         "오후에 피부가 건조하고 화장이 들떠. 원인과 관리법을 설명하고 2만원 이하 크림도 찾아줘."
@@ -236,8 +312,9 @@ async def test_combined_request_reaches_explanation_and_product_read(monkeypatch
                 TaskProposal(
                     task_id="P",
                     capability="product",
-                    operation="search",
-                    source_quotes=("2만원 이하 크림도 찾아줘.",),
+                    operation=operation,
+                    source_quotes=(("피부가 건조하고",) if operation == "recommend_profile" else ())
+                    + ("2만원 이하 크림도 찾아줘.",),
                     conditions=(
                         {
                             "field": "max_price_krw",
@@ -257,6 +334,24 @@ async def test_combined_request_reaches_explanation_and_product_read(monkeypatch
                         )
                         if identity != "missing"
                         else ()
+                    )
+                    + (
+                        (
+                            {
+                                "field": "skin_goals",
+                                "action": "set",
+                                "value": ["dryness"],
+                                "quote": "피부가 건조하고",
+                            },
+                            {
+                                "field": "category",
+                                "action": "set",
+                                "value": "skincare",
+                                "quote": "크림",
+                            },
+                        )
+                        if operation == "recommend_profile"
+                        else ()
                     ),
                 ),
             ),
@@ -272,7 +367,25 @@ async def test_combined_request_reaches_explanation_and_product_read(monkeypatch
     price_check.source_version = raw.items[0].price.source_version
     catalog.search_options.return_value = raw
     catalog.get_product.return_value = raw.products[0]
+    catalog.search_products.return_value = raw.products
+    skincare = None
+    if operation == "recommend_profile":
+        from app.schemas.skincare_recommendation import SkincareRecommendation
+        from tests.test_skincare_recommendation_tool import match, payload
+
+        row = match("dryness")
+        row["product"].update(raw.products[0].model_dump(by_alias=True))
+        row["optionId"] = raw.items[0].option_id
+        data = payload(("dryness",), matches=[row])
+        data["byConcern"]["dryness"] = [row]
+        skincare = AsyncMock()
+        skincare.recommend.return_value = SkincareRecommendation.model_validate(data)
+        monkeypatch.setattr(
+            "app.services.chat_service.SkincareRecommendationTool", lambda _: skincare
+        )
     app = application(monkeypatch, model, catalog)
+    repository = ChatSessionRepository(RedisDouble())
+    app.dependency_overrides[get_chat_sessions] = lambda: repository
     monkeypatch.setattr(get_settings(), "g8_enabled", True)
     monkeypatch.setattr(get_settings(), "g1_supervisor_enabled", True)
     legacy_answer = ChatService._answer
@@ -299,6 +412,9 @@ async def test_combined_request_reaches_explanation_and_product_read(monkeypatch
     assert reads["general"]["data"]["general_guidance"].startswith("건조할 때는")
     conditions = {c["field"]: c["value"] for c in reads["product"]["conditions"]}
     assert conditions["max_price_krw"] == 20000
+    if skincare is not None:
+        assert skincare.recommend.await_count == 1
+        assert conditions["skin_goals"] == ["dryness"]
     if identity == "missing":
         catalog.search_options.assert_not_awaited()
         assert reads["product"]["outcome"] == "needs_input"
@@ -314,7 +430,7 @@ async def test_combined_request_reaches_explanation_and_product_read(monkeypatch
         assert public["filters"]["query"] == "크림"
         assert public["filters"]["maxPriceKRW"] == 20000
         assert public["candidateIds"] == [p["id"] for p in result.json()["products"]]
-        assert public.get("session") is None
+        assert public["session"] and result.json()["sessionStatus"] == "stored"
         monkeypatch.setattr(ChatService, "_answer", legacy_answer)
         model.complete = AsyncMock(
             return_value=json.dumps(
@@ -333,15 +449,62 @@ async def test_combined_request_reaches_explanation_and_product_read(monkeypatch
                 "/api/chat",
                 headers=GUEST,
                 json={
-                    "message": "예산을 3만원 이하로 바꿔줘.",
+                    "message": "예산을 3만원 이하로 바꾸고, 원인 설명은 이제 빼줘.",
                     "locale": "ko",
                     "requestType": "beauty_consultation",
                     "chatContext": public,
+                    "recentMessages": [
+                        {"id": "first-user", "role": "user", "text": question},
+                        {
+                            "id": "first-assistant",
+                            "role": "assistant",
+                            "text": result.json()["answer"],
+                        },
+                    ],
                 },
             )
         assert followup.status_code == 200, followup.text
         assert catalog.search_options.call_args.args[0].max_price_krw == 30000
         assert catalog.search_options.call_args.args[0].query == "크림"
+        assert len(model.calls) == 3
+        if skincare is not None:
+            assert skincare.recommend.await_count == 2
+            assert all(c.args[0].goals == ["dryness"] for c in skincare.recommend.await_args_list)
+            assert catalog.search_options.call_args.args[0].product_ids == [raw.products[0].id]
+            model.complete.return_value = json.dumps(
+                {
+                    "intent": "search",
+                    "scope": "catalog",
+                    "query": "크림",
+                    "category": "skincare",
+                    "optionSearch": True,
+                    "clearFilters": ["maxPriceKRW"],
+                }
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                independent = await client.post(
+                    "/api/chat",
+                    headers=GUEST,
+                    json={
+                        "message": "앞 조건은 모두 빼고 크림을 새로 검색해줘.",
+                        "locale": "ko",
+                        "requestType": "beauty_consultation",
+                        "chatContext": followup.json()["chatContext"],
+                    },
+                )
+            assert independent.status_code == 200, independent.text
+            assert skincare.recommend.await_count == 2
+            assert catalog.search_options.call_args.args[0].product_ids is None
+            assert catalog.search_options.call_args.args[0].max_price_krw is None
+            session = ChatResponse.model_validate(independent.json()).chat_context.session
+            from app.schemas.chat import ChatSessionState
+
+            stored = ChatSessionState.model_validate_json(
+                await repository.client.get(repository.key(session.session_id))
+            )
+            assert stored.native_product_read is None
     assert "conversation" not in result.json() and "memoryProposal" not in result.json()
 
 
