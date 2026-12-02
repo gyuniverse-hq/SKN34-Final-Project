@@ -23,6 +23,7 @@ api:
     LOG_LEVEL: INFO
     CATALOG_CACHE_SECONDS: "300"
     ADMIN_ENABLED: "true"
+    ADMIN_MLFLOW_INTERNAL_URL: "http://vishue-mlflow.vishue:5000"
     ADMIN_LIP_EVAL_DIR: "/data/lip-eval"
     # In-cluster chatbot health for admin Ops (Phase B).
     CHATBOT_BASE_URL: "http://vishue-chatbot:8000"

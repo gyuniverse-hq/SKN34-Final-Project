@@ -3,11 +3,14 @@
 import argparse
 import asyncio
 import json
+import os
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from app.core.ar_palette_artifacts import CLASSIFIER, RANKER
 from app.services.ar_palette_search import SEARCH_METHODS
+from app.services.ar_palette_tracking_service import DEFAULT_EXPERIMENT, track_report
 from app.services.ar_palette_training_service import (
     experiment_report,
     export_dataset,
@@ -123,6 +126,21 @@ def main():
                     **times,
                 )
             )
+    tracking_uri = os.environ.get("MLFLOW_TRACKING_URI")
+    if tracking_uri:
+        try:
+            run_id = track_report(
+                args.command,
+                report,
+                args.output,
+                tracking_uri=tracking_uri,
+                experiment_name=os.environ.get("MLFLOW_EXPERIMENT_NAME") or DEFAULT_EXPERIMENT,
+                code_revision=getattr(args, "code_revision", None) or os.environ.get("GITHUB_SHA"),
+            )
+        except Exception as error:
+            print(f"MLflow tracking failed ({type(error).__name__})", file=sys.stderr)
+            raise
+        print(f"MLflow run ID: {run_id}", file=sys.stderr)
     print(json.dumps(report, sort_keys=True, ensure_ascii=False))
 
 

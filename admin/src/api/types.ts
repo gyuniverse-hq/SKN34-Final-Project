@@ -279,6 +279,58 @@ export interface OpsChatbot {
   error: string | null;
 }
 
+export interface OpsMlflowTraining {
+  startedAtMs: number;
+  status: string | null;
+  skipReason: string | null;
+  offlineResult: string | null;
+  baselineNdcgAt3: number | null;
+  candidateNdcgAt3: number | null;
+  baselineHitAt1: number | null;
+  candidateHitAt1: number | null;
+  datasetSha256: string | null;
+  modelSha256: string | null;
+  baseline: string | null;
+  dataAsOf: string | null;
+  rows: number | null;
+  developmentRows: number | null;
+  validationRows: number | null;
+  evaluationRows: number | null;
+}
+
+export interface OpsMlflow {
+  status: "ready" | "unconfigured" | "unavailable";
+  training: OpsMlflowTraining | null;
+  syntheticTraining: OpsMlflowTraining | null;
+  ab: {
+    startedAtMs: number;
+    experimentId: string | null;
+    result: string | null;
+    aSessions: number | null;
+    bSessions: number | null;
+    aPurchaseRate: number | null;
+    bPurchaseRate: number | null;
+    purchaseLift: number | null;
+    start: string | null;
+    end: string | null;
+    aPurchases: number | null;
+    bPurchases: number | null;
+    purchaseLiftCiLow: number | null;
+    purchaseLiftCiHigh: number | null;
+  } | null;
+}
+
+export interface OpsMlflowHistory {
+  status: OpsMlflow["status"];
+  nextPageToken: string | null;
+  runs: {
+    runId: string;
+    source: "db" | "synthetic";
+    training: OpsMlflowTraining | null;
+    ab: OpsMlflow["ab"];
+  }[];
+}
+
 export interface OpsSystem {
   env: string;
   adminEnabled: boolean;

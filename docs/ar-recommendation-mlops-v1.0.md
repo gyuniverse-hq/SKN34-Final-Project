@@ -141,7 +141,25 @@ uv run --group recommendation python -m app.jobs.ar_palette_ml train --dataset .
 - 랭커의 오프라인 판정 기준은 `train --min-ndcg`와 `--min-lift`로 사전에 설정한다. 후속 후보가 운영 ML과 비교할 때는 `--baseline <운영-번들-경로>`를 함께 전달한다. 기준을 지정하지 않은 실행에서는 점수만 보고한다. 1위 적중률 기준이 필요한 학습에는 `--min-hit`을 사용한다.
 - `train`의 기본값은 `--model-type ranker --search-method random`이다. 검증 점수와 설정별 결과는 `metrics.json`, 모델 종류와 선택한 탐색 방식은 `manifest.json`에 기록한다. 기존 분류기를 다시 학습할 때는 `--model-type classifier`를 사용하고 Optuna로 탐색할 때는 `--search-method optuna`를 지정한다.
 - 첫 실험과 후속 실험의 구매 A/B 집계는 `experiment --id <실험-ID> --start <시작> --end <종료> --as-of <기준시각> --purchase-window-hours <구매-관찰시간> --min-sessions <그룹별-표본> --min-lift <최소-개선폭> --output <보고서-경로>`로 실행한다. 개선 폭은 비율 차이로 지정한다. 예를 들어 `0.01`은 1%p다. JSON의 `purchase_metrics.session_to_purchase_lift`가 판정에 사용한 B−A 차이이고, 최상위 `lift`는 담기율 차이다. 구매 관찰 시간을 생략하면 담기 지표를 확인할 수 있으며 판정은 `pending`이다. 운영 전환은 검토 후 버전 경로를 변경하고, 롤백은 이전 경로나 `legacy` 모드를 사용한다.
-- RDS에서는 DB 연결과 읽기 권한을 실행 환경에 맞춰 설정한다. 추천 API와 학습 작업이 같은 입력 스냅샷을 볼 수 있도록 접근 제한된 영속 저장소를 연결한다. GitHub Actions는 같은 명령을 예약 실행하고, MLflow는 모델·입력 계약·평가 지표를 등록하는 단계로 붙인다. 실사용 원시 데이터셋과 회원별 행은 학습 작업의 저장 경계 안에서 관리한다.
+- RDS에서는 DB 연결과 읽기 권한을 실행 환경에 맞춰 설정한다. 추천 API와 학습 작업이 같은 입력 스냅샷을 볼 수 있도록 접근 제한된 영속 저장소를 연결한다. 실사용 원시 데이터셋과 회원별 행은 학습 작업의 저장 경계 안에서 관리한다.
+
+### MLflow 실행 기록
+
+`backend/api`에서 실행하는 기존 명령에 `--group tracking`을 추가하고 `MLFLOW_TRACKING_URI`를 설정하면 같은 실행 결과가 MLflow에도 기록된다. 기본 실험 이름은 `ar-palette-recommendation`이며 `MLFLOW_EXPERIMENT_NAME`으로 바꿀 수 있다. 인증이 있는 서버에서는 실행 환경의 비밀 설정으로 `MLFLOW_TRACKING_TOKEN` 또는 `MLFLOW_TRACKING_USERNAME`과 `MLFLOW_TRACKING_PASSWORD`를 전달한다.
+
+```powershell
+$env:MLFLOW_TRACKING_URI = 'http://127.0.0.1:5000'
+$env:MLFLOW_EXPERIMENT_NAME = 'ar-palette-recommendation-smoke'
+uv run --locked --group recommendation --group tracking python -m app.jobs.ar_palette_ml synthetic --output ../../ml/data/ar-recommendation/synthetic.json
+```
+
+- `synthetic`과 `export`는 노출·담기 집계를 기록한다. `train`은 건너뛴 사유 또는 오프라인 평가 지표와 후보 번들의 `manifest.json`, `metrics.json`, `model.cbm`을 기록한다.
+- `experiment`는 A/B 그룹별 세션·담기·구매 수, 전환율, 개선 폭과 신뢰구간, 기존 판정 결과를 기록한다. 측정 전인 값은 지표를 생략한다.
+- MLflow 기록에 실패하면 명령은 오류로 종료하고, 생성한 결과 파일은 지정한 경로에 남긴다. 학습된 후보는 현재 번들 경로와 구매 A/B 검토 절차를 통해 적용한다.
+- 관리자 페이지의 **추천 집계**는 직원 권한이 필요한 `GET /api/admin/ops/mlflow`로 최근 학습과 구매 A/B 결과를 조회한다. 운영 실험과 합성 검증 실험의 최신 학습을 **실사용 데이터**, **합성 데이터** 배지로 표시한다. 구매 A/B는 운영 실험의 실사용 집계를 표시한다. 운영 차트의 `api.env.ADMIN_MLFLOW_INTERNAL_URL`이 서버 간 연결 주소다.
+- **실행 이력**에서 **학습 실행**과 **구매 A/B**를 선택하고 행을 펼쳐 상세 결과를 본다. 학습 상세는 저장된 데이터셋·모델 해시와 표본 수를 표시하고 같은 실행의 평가셋에서 기준과 후보 점수를 비교한다. A/B 상세는 실험 기간, 그룹별 세션과 구매율, 판정을 표시한다.
+
+워크플로가 기본 브랜치에 반영되면 GitHub Actions에서 **AR recommendation MLflow smoke test**를 수동 실행해 합성 데이터 생성과 학습을 같은 Tracking 서버에서 확인할 수 있다. 저장소 변수 `MLFLOW_TRACKING_URI`에 러너가 접속 가능한 주소를 지정한다. EKS 내부 주소 `http://vishue-mlflow.vishue:5000`을 쓰려면 클러스터 네트워크와 DNS를 사용할 수 있는 Linux 러너가 필요하다. 그 러너의 라벨은 저장소 변수 `MLFLOW_RUNNER`에 설정한다. 워크플로의 실험 이름은 `ar-palette-recommendation-smoke`다. 운영 `export`, `train`, `experiment`는 DB와 스냅샷에 접근할 수 있고 `tracking` 의존성 그룹이 설치된 배치 환경에서 실행한다.
 
 ### v1.2 목업 비교 결과
 

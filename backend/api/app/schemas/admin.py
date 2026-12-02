@@ -525,3 +525,59 @@ class OpsSystem(Contract):
     cors_origin_count: int
     mlflow_url: str | None = None
     mlflow_hint: str | None = None
+
+
+class OpsMlflowTraining(Contract):
+    started_at_ms: int
+    status: str | None = None
+    skip_reason: str | None = None
+    offline_result: str | None = None
+    baseline_ndcg_at_3: float | None = None
+    candidate_ndcg_at_3: float | None = None
+    baseline_hit_at_1: float | None = None
+    candidate_hit_at_1: float | None = None
+    dataset_sha256: str | None = None
+    model_sha256: str | None = None
+    baseline: str | None = None
+    data_as_of: datetime | None = None
+    rows: int | None = None
+    development_rows: int | None = None
+    validation_rows: int | None = None
+    evaluation_rows: int | None = None
+
+
+class OpsMlflowAb(Contract):
+    started_at_ms: int
+    experiment_id: str | None = None
+    result: str | None = None
+    a_sessions: int | None = None
+    b_sessions: int | None = None
+    a_purchase_rate: float | None = None
+    b_purchase_rate: float | None = None
+    purchase_lift: float | None = None
+    start: datetime | None = None
+    end: datetime | None = None
+    a_purchases: int | None = None
+    b_purchases: int | None = None
+    purchase_lift_ci_low: float | None = None
+    purchase_lift_ci_high: float | None = None
+
+
+class OpsMlflow(Contract):
+    status: Literal["ready", "unconfigured", "unavailable"]
+    training: OpsMlflowTraining | None = None
+    synthetic_training: OpsMlflowTraining | None = None
+    ab: OpsMlflowAb | None = None
+
+
+class OpsMlflowRun(Contract):
+    run_id: str
+    source: Literal["db", "synthetic"]
+    training: OpsMlflowTraining | None = None
+    ab: OpsMlflowAb | None = None
+
+
+class OpsMlflowHistory(Contract):
+    status: Literal["ready", "unconfigured", "unavailable"]
+    runs: list[OpsMlflowRun] = Field(default_factory=list)
+    next_page_token: str | None = None

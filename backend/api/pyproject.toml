@@ -32,6 +32,9 @@ recommendation = [
     "catboost>=1.2.10",
     "optuna>=4.4,<6",
 ]
+tracking = [
+    "mlflow-skinny==3.17.2",
+]
 
 [tool.uv]
 package = false

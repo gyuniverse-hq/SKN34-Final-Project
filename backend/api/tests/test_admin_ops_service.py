@@ -1,5 +1,6 @@
 """Admin Ops summary service unit checks (no live chatbot)."""
 
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -8,6 +9,179 @@ import pytest
 
 from app.core.config import Settings
 from app.services.admin_ops_service import AdminOpsService
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("has_production", [False, True])
+async def test_mlflow_keeps_synthetic_training_separate_from_production(
+    monkeypatch, has_production
+):
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/experiments/get-by-name"):
+            name = request.url.params["experiment_name"]
+            if name == "ar-palette-recommendation-smoke":
+                return httpx.Response(200, json={"experiment": {"experiment_id": "8"}})
+            assert name == "ar-palette-recommendation"
+            if has_production:
+                return httpx.Response(200, json={"experiment": {"experiment_id": "7"}})
+            return httpx.Response(404, json={"error_code": "RESOURCE_DOES_NOT_EXIST"})
+        assert request.url.path.endswith("/runs/search")
+        body = json.loads(request.content)
+        assert body["max_results"] == 1
+        assert "attributes.status = 'FINISHED'" in body["filter"]
+        if "tags.`ar.data_source` = 'synthetic'" in body["filter"]:
+            assert body["experiment_ids"] == (["7", "8"] if has_production else ["8"])
+            assert "tags.`ar.stage` = 'train'" in body["filter"]
+            tags = {"ar.status": "candidate_created"}
+            metrics = {"candidate_ndcg_at_3": 1}
+        elif "tags.`ar.stage` = 'train'" in body["filter"]:
+            assert has_production and body["experiment_ids"] == ["7"]
+            assert "tags.`ar.data_source` = 'db'" in body["filter"]
+            tags = {"ar.status": "candidate_created", "ar.offline_result": "passed"}
+            metrics = {"baseline_ndcg_at_3": 0.6, "candidate_ndcg_at_3": 0.8}
+        else:
+            assert has_production and body["experiment_ids"] == ["7"]
+            assert "tags.`ar.data_source` = 'db'" in body["filter"]
+            assert "tags.`ar.stage` = 'experiment'" in body["filter"]
+            tags = {"ar.experiment": "pilot", "ar.ab_result": "pending"}
+            metrics = {"A.sessions": 10, "B.sessions": 11, "A.session_to_purchase_rate": 0.0}
+        return httpx.Response(
+            200,
+            json={
+                "runs": [
+                    {
+                        "info": {"start_time": "1795584000000", "artifact_uri": "internal-path"},
+                        "data": {
+                            "tags": [
+                                {"key": key, "value": value}
+                                for key, value in {**tags, "member": "private-member"}.items()
+                            ],
+                            "metrics": [
+                                {"key": key, "value": value} for key, value in metrics.items()
+                            ],
+                        },
+                    }
+                ]
+            },
+        )
+
+    client_class = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kw: client_class(transport=httpx.MockTransport(respond), **kw),
+    )
+    service = AdminOpsService(MagicMock(), Settings(admin_mlflow_internal_url="http://mlflow:5000"))
+    result = (await service.mlflow()).model_dump(by_alias=True)
+    assert result["status"] == "ready"
+    assert result["syntheticTraining"]["candidateNdcgAt3"] == 1
+    if has_production:
+        assert result["training"]["candidateNdcgAt3"] == 0.8
+        assert result["ab"]["result"] == "pending"
+        assert result["ab"]["aPurchaseRate"] == 0.0
+        assert result["ab"]["bPurchaseRate"] is None
+    else:
+        assert result["training"] is None and result["ab"] is None
+    assert "private-member" not in repr(result)
+    assert "internal-path" not in repr(result)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("code", "payload", "status"),
+    [
+        (404, {"error_code": "RESOURCE_DOES_NOT_EXIST"}, "ready"),
+        (503, {"detail": "private upstream diagnostics"}, "unavailable"),
+    ],
+)
+async def test_mlflow_distinguishes_empty_experiment_from_unavailable(
+    monkeypatch, code, payload, status
+):
+    client_class = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda _: httpx.Response(code, json=payload))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client_class(transport=transport, **kw))
+    service = AdminOpsService(MagicMock(), Settings(admin_mlflow_internal_url="http://mlflow:5000"))
+    assert (await service.mlflow()).model_dump() == {
+        "status": status,
+        "training": None,
+        "synthetic_training": None,
+        "ab": None,
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stage", ["train", "experiment"])
+async def test_mlflow_history_paginates_through_allowed_experiments(monkeypatch, stage):
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            name = request.url.params["experiment_name"]
+            return httpx.Response(
+                200, json={"experiment": {"experiment_id": "8" if name.endswith("-smoke") else "7"}}
+            )
+        body = json.loads(request.content)
+        assert body["page_token"] == "previous"
+        assert body["max_results"] == 10
+        assert body["order_by"] == ["attributes.start_time DESC"]
+        assert f"tags.`ar.stage` = '{stage}'" in body["filter"]
+        if stage == "train":
+            assert body["experiment_ids"] == ["7", "8"]
+            source, status = "synthetic", {"ar.status": "candidate_created"}
+            params = {"dataset_sha256": "a" * 64, "model_sha256": "b" * 64}
+            metrics = {"evaluation.rows": 18, "baseline_hit_at_1": 0, "candidate_hit_at_1": 1}
+        else:
+            assert (
+                body["experiment_ids"] == ["7"] and "tags.`ar.data_source` = 'db'" in body["filter"]
+            )
+            source, status = "db", {"ar.ab_result": "pending", "ar.experiment": "pilot"}
+            params = {"start": "2026-11-01T00:00:00+00:00"}
+            metrics = {"A.sessions": 5, "B.sessions": 6}
+        return httpx.Response(
+            200,
+            json={
+                "next_page_token": "next",
+                "runs": [
+                    {
+                        "info": {"run_id": "run1", "start_time": 1795584000000},
+                        "data": {
+                            "tags": [
+                                {"key": k, "value": v}
+                                for k, v in {**status, "ar.data_source": source}.items()
+                            ],
+                            "params": [
+                                {"key": k, "value": v}
+                                for k, v in {**params, "raw_data": "private-row"}.items()
+                            ],
+                            "metrics": [{"key": k, "value": v} for k, v in metrics.items()],
+                        },
+                    }
+                ],
+            },
+        )
+
+    client_class = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kw: client_class(transport=httpx.MockTransport(respond), **kw),
+    )
+    service = AdminOpsService(MagicMock(), Settings(admin_mlflow_internal_url="http://mlflow:5000"))
+    result = (await service.mlflow_history(stage, "previous")).model_dump(
+        by_alias=True, mode="json"
+    )
+    assert result["status"] == "ready" and result["nextPageToken"] == "next"
+    run = result["runs"][0]
+    assert run["runId"] == "run1"
+    if stage == "train":
+        assert run["source"] == "synthetic" and run["ab"] is None
+        assert run["training"]["datasetSha256"] == "a" * 64
+        assert run["training"]["evaluationRows"] == 18
+        assert run["training"]["candidateHitAt1"] == 1
+    else:
+        assert run["source"] == "db" and run["training"] is None
+        assert run["ab"]["start"] == "2026-11-01T00:00:00Z"
+        assert run["ab"]["result"] == "pending"
+        assert run["ab"]["purchaseLift"] is None
+    assert "private-row" not in repr(result)
 
 
 @pytest.mark.anyio

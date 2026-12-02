@@ -16,6 +16,7 @@ from fastapi import Depends
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.clients.mlflow_client import ar_run_history, latest_ar_runs
 from app.core.config import Settings, get_settings
 from app.core.db import get_session
 from app.core.errors import ApiError
@@ -41,10 +42,16 @@ from app.schemas.admin import (
     OpsChatbotTraffic,
     OpsExperiments,
     OpsExperimentsPatch,
+    OpsMlflow,
+    OpsMlflowAb,
+    OpsMlflowHistory,
+    OpsMlflowRun,
+    OpsMlflowTraining,
     OpsModelUsage,
     OpsProbe,
     SkincareServingSummary,
 )
+from app.services.ar_palette_tracking_service import DEFAULT_EXPERIMENT
 from app.services.member_service import TERMS_VERSION
 from app.services.runtime_experiments import EXPERIMENTS_KEY, load_effective, merge
 
@@ -74,6 +81,60 @@ def _mlflow_url(value: str | None) -> str | None:
     if re.fullmatch(r"https?://[A-Za-z0-9._:~%/?#\[\]@!$&'()*+,;=-]{1,300}", url):
         return url
     return None
+
+
+def _mlflow_values(run: dict, group: str) -> dict:
+    return {entry["key"]: entry["value"] for entry in run["data"].get(group, [])}
+
+
+def _mlflow_training(run: dict | None) -> OpsMlflowTraining | None:
+    if run is None:
+        return None
+    tags = _mlflow_values(run, "tags")
+    metrics = _mlflow_values(run, "metrics")
+    params = _mlflow_values(run, "params")
+    return OpsMlflowTraining(
+        started_at_ms=run["info"]["start_time"],
+        status=_version_label(tags.get("ar.status")),
+        skip_reason=_version_label(tags.get("ar.skip_reason")),
+        offline_result=_version_label(tags.get("ar.offline_result")),
+        baseline_ndcg_at_3=metrics.get("baseline_ndcg_at_3"),
+        candidate_ndcg_at_3=metrics.get("candidate_ndcg_at_3"),
+        baseline_hit_at_1=metrics.get("baseline_hit_at_1"),
+        candidate_hit_at_1=metrics.get("candidate_hit_at_1"),
+        dataset_sha256=_version_label(params.get("dataset_sha256")),
+        model_sha256=_version_label(params.get("model_sha256")),
+        baseline=_version_label(params.get("baseline")),
+        data_as_of=params.get("data_as_of"),
+        rows=metrics.get("rows"),
+        development_rows=metrics.get("development.rows"),
+        validation_rows=metrics.get("validation.rows"),
+        evaluation_rows=metrics.get("evaluation.rows"),
+    )
+
+
+def _mlflow_ab(run: dict | None) -> OpsMlflowAb | None:
+    if run is None:
+        return None
+    tags = _mlflow_values(run, "tags")
+    metrics = _mlflow_values(run, "metrics")
+    params = _mlflow_values(run, "params")
+    return OpsMlflowAb(
+        started_at_ms=run["info"]["start_time"],
+        experiment_id=_version_label(tags.get("ar.experiment")),
+        result=_version_label(tags.get("ar.ab_result")),
+        a_sessions=metrics.get("A.sessions"),
+        b_sessions=metrics.get("B.sessions"),
+        a_purchase_rate=metrics.get("A.session_to_purchase_rate"),
+        b_purchase_rate=metrics.get("B.session_to_purchase_rate"),
+        purchase_lift=metrics.get("session_to_purchase_lift"),
+        start=params.get("start"),
+        end=params.get("end"),
+        a_purchases=metrics.get("A.purchase_sessions"),
+        b_purchases=metrics.get("B.purchase_sessions"),
+        purchase_lift_ci_low=metrics.get("session_to_purchase_lift_ci95.low"),
+        purchase_lift_ci_high=metrics.get("session_to_purchase_lift_ci95.high"),
+    )
 
 
 def _parse_bound(value: str | None, *, end: bool) -> datetime | None:
@@ -153,6 +214,50 @@ class AdminOpsService:
             source=effective.source,
             updated_at=effective.updated_at,
         )
+
+    async def mlflow(self) -> OpsMlflow:
+        uri = self.settings.admin_mlflow_internal_url
+        if not uri:
+            return OpsMlflow(status="unconfigured")
+        try:
+            training, synthetic, ab = await latest_ar_runs(uri, DEFAULT_EXPERIMENT)
+            training_summary = _mlflow_training(training)
+            synthetic_summary = _mlflow_training(synthetic)
+            ab_summary = _mlflow_ab(ab)
+        except (httpx.HTTPError, httpx.InvalidURL, KeyError, TypeError, ValueError, AttributeError):
+            return OpsMlflow(status="unavailable")
+        return OpsMlflow(
+            status="ready",
+            training=training_summary,
+            synthetic_training=synthetic_summary,
+            ab=ab_summary,
+        )
+
+    async def mlflow_history(self, stage: str, page_token: str | None) -> OpsMlflowHistory:
+        uri = self.settings.admin_mlflow_internal_url
+        if not uri:
+            return OpsMlflowHistory(status="unconfigured")
+        try:
+            records, next_page_token = await ar_run_history(
+                uri, DEFAULT_EXPERIMENT, stage, page_token
+            )
+            runs = []
+            for record in records:
+                source = _mlflow_values(record, "tags").get("ar.data_source")
+                run_id = _version_label(record["info"].get("run_id"))
+                if source not in ("db", "synthetic") or not run_id:
+                    continue
+                runs.append(
+                    OpsMlflowRun(
+                        run_id=run_id,
+                        source=source,
+                        training=_mlflow_training(record) if stage == "train" else None,
+                        ab=_mlflow_ab(record) if stage == "experiment" else None,
+                    )
+                )
+            return OpsMlflowHistory(status="ready", runs=runs, next_page_token=next_page_token)
+        except (httpx.HTTPError, httpx.InvalidURL, KeyError, TypeError, ValueError, AttributeError):
+            return OpsMlflowHistory(status="unavailable")
 
     async def save_experiments(self, body: OpsExperimentsPatch, actor_id: str) -> OpsExperiments:
         payload = {

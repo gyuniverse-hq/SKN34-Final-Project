@@ -1,0 +1,43 @@
+name: AR recommendation MLflow smoke test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic:
+    runs-on: ${{ vars.MLFLOW_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend/api
+    env:
+      MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
+      MLFLOW_EXPERIMENT_NAME: ar-palette-recommendation-smoke
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check tracking server configuration
+        run: |
+          if [[ -z "$MLFLOW_TRACKING_URI" ]]; then
+            echo "::error::Set the MLFLOW_TRACKING_URI repository variable to a server reachable from this runner."
+            exit 1
+          fi
+      - uses: astral-sh/setup-uv@v10.3.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/api/uv.lock
+      - name: Generate and train on synthetic data
+        env:
+          MLFLOW_TRACKING_TOKEN: ${{ secrets.MLFLOW_TRACKING_TOKEN }}
+        run: |
+          work_dir="$(mktemp -d "$RUNNER_TEMP/ar-mlflow.XXXXXX")"
+          trap 'rm -rf -- "$work_dir"' EXIT
+          uv run --locked --group recommendation --group tracking python -m app.jobs.ar_palette_ml \
+            synthetic --output "$work_dir/dataset.json"
+          uv run --locked --group recommendation --group tracking python -m app.jobs.ar_palette_ml \
+            train --dataset "$work_dir/dataset.json" --output "$work_dir/bundle" \
+            --code-revision "$GITHUB_SHA"

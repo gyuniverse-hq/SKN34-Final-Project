@@ -312,7 +312,7 @@ def train_dataset(
     rows = data["rows"]
     if baseline is None and data["source"] == "db":
         rows = [row for row in rows if row["policy_version"].split(":")[-1] in ("rule", "fallback")]
-    summary = summarize(rows)
+    summary = {"source": data["source"], **summarize(rows)}
     days = collection_days(data, rows) if data["source"] == "db" else None
     if days is not None and days < MIN_COLLECTION_DAYS:
         return {
@@ -392,6 +392,7 @@ def train_dataset(
         )
     report = {
         "status": "candidate_created",
+        "source": data["source"],
         "model_type": model_type,
         "baseline": champion_id,
         "offline_pass": passes,

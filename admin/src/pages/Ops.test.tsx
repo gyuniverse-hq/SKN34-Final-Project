@@ -2,8 +2,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { api } from "../api/client";
+import { demoResponse } from "../api/demo";
 import type { OpsChatbot } from "../api/types";
-import { OpsChatbotPage } from "./Ops";
+import { OpsChatbotPage, OpsRecommendationsPage } from "./Ops";
 
 vi.mock("../api/client", () => ({ api: vi.fn() }));
 
@@ -29,6 +30,64 @@ function renderOps(data: OpsChatbot) {
 }
 
 afterEach(() => vi.clearAllMocks());
+
+it("관리자 추천 집계에서 MLflow의 최근 학습과 구매 A/B 결과를 표시한다", async () => {
+  vi.mocked(api).mockImplementation(async (path) => {
+    if (path === "/ops/mlflow") return {
+      status: "ready",
+      training: {
+        startedAtMs: 1795584000000, status: "skipped", skipReason: "insufficient_collection_days",
+        offlineResult: null, baselineNdcgAt3: null, candidateNdcgAt3: null,
+      },
+      syntheticTraining: {
+        startedAtMs: 1795597200000, status: "candidate_created", skipReason: null,
+        offlineResult: "unconfigured", baselineNdcgAt3: 0.63, candidateNdcgAt3: 1,
+      },
+      ab: {
+        startedAtMs: 1795584000000, experimentId: "pilot", result: "pending",
+        aSessions: 10, bSessions: 15, aPurchaseRate: 0, bPurchaseRate: null, purchaseLift: null,
+      },
+    };
+    if (path === "/ops/recommendations") return {
+      counts: { recommendationImpressions: 0, skincareEvents: 0, cartRecommendationVisits: 0 },
+    };
+    if (path === "/ops/skincare-serving") return { configured: false };
+    return { arPaletteMode: "legacy", arPaletteExperiment: "", cartRecommendationExperiment: "", source: "env" };
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><OpsRecommendationsPage /></QueryClientProvider>);
+
+  const panel = within(screen.getByRole("region", { name: "추천 모델 이력" }));
+  const real = within(await panel.findByRole("region", { name: "실사용 데이터" }));
+  const synthetic = within(panel.getByRole("region", { name: "합성 데이터" }));
+  expect(real.getByText("관찰 기간 부족")).toBeInTheDocument();
+  expect(synthetic.getByText("후보 생성")).toBeInTheDocument();
+  expect(synthetic.getByText("0.6300 → 1.0000")).toBeInTheDocument();
+  expect(panel.getByText("판정 대기")).toBeInTheDocument();
+  expect(panel.getByText("10 / 0.00%")).toBeInTheDocument();
+  expect(panel.getByText("15 / 미집계")).toBeInTheDocument();
+});
+
+it("학습 실행 상세와 구매 A/B 이력을 전환한다", async () => {
+  vi.mocked(api).mockImplementation(async path => demoResponse(path));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><OpsRecommendationsPage /></QueryClientProvider>);
+
+  const first = await screen.findByText("같은 평가셋에서 기준 추천과 후보 비교");
+  const trainingDetails = first.closest("details")!;
+  expect(trainingDetails).not.toHaveAttribute("open");
+  expect(within(trainingDetails).getByText("합성 데이터")).toBeInTheDocument();
+  fireEvent.click(trainingDetails.querySelector("summary")!);
+  expect(trainingDetails).toHaveAttribute("open");
+  expect(within(trainingDetails).getByText("1위 적중률")).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "구매 A/B" }));
+  const abDetails = (await screen.findByText("demo-ab")).closest("details")!;
+  fireEvent.click(abDetails.querySelector("summary")!);
+  expect(within(abDetails).getByText("판정 대기")).toBeInTheDocument();
+  expect(within(abDetails).getByText("24 / 미기록 / 미집계")).toBeInTheDocument();
+  expect(screen.queryByText("같은 평가셋에서 기준 추천과 후보 비교")).toBeNull();
+});
 
 it("챗봇 운영 상태를 읽고 기존 새로고침으로 다시 조회한다", async () => {
   renderOps({ ...status, langfuseProjectUrl: "https://cloud.langfuse.com/project/example" });
