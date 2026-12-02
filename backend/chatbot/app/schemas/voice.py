@@ -13,3 +13,7 @@ TranscriptionKeyword = Annotated[
 class ArTranscriptionContext(ArModel):
     language: Locale = "ko"
     keywords: list[TranscriptionKeyword] = Field(default_factory=list, max_length=24)
+
+
+class ArSpeechRequest(ArModel):
+    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]

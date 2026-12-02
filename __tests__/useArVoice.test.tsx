@@ -1,13 +1,19 @@
 import React from 'react';
 import renderer, { act } from 'react-test-renderer';
 import { Alert } from 'react-native';
+import type { AudioStatus } from 'expo-audio';
 import { useArVoice } from '@/hooks/useArVoice';
 import { apiPostOwned } from '@/lib/api';
 import type { Language } from '@/lib/i18n/languages';
 import * as Speech from 'expo-speech';
 
 const mockDelete = jest.fn();
+const mockWrite = jest.fn();
 const mockRelease = jest.fn();
+const mockPlay = jest.fn();
+const mockRemovePlayer = jest.fn();
+const mockRemoveListener = jest.fn();
+let mockPlaybackStatus: (status: Partial<AudioStatus>) => void;
 const mockStopRecording = jest.fn(async () => {});
 const mockPermission = jest.fn(async () => ({ granted: true }));
 const mockOnText = jest.fn(async (_text: string) => '이 색 어때요?');
@@ -16,14 +22,25 @@ let mockLanguage: Language = 'ko';
 let mockKeywords: string[] = [];
 jest.mock('@/lib/api', () => ({ apiPostOwned: jest.fn(), subscribeArIdentityChange: () => () => {} }));
 jest.mock('@/lib/i18n', () => ({ useI18n: () => ({ language: mockLanguage, t: (k: string) => k }) }));
-jest.mock('expo-file-system', () => ({ File: class {
+jest.mock('expo-file-system', () => ({ Paths: { cache: 'file:///cache' }, File: class {
   exists = true;
+  uri = 'file:///cache/reply.wav';
+  create() {}
+  write = mockWrite;
   delete = mockDelete;
   async arrayBuffer() { return new ArrayBuffer(8); }
 } }));
 jest.mock('expo-audio', () => ({
   requestRecordingPermissionsAsync: () => mockPermission(),
   setAudioModeAsync: async () => {},
+  createAudioPlayer: () => ({
+    play: mockPlay,
+    remove: mockRemovePlayer,
+    addListener: (_event: string, listener: typeof mockPlaybackStatus) => {
+      mockPlaybackStatus = listener;
+      return { remove: mockRemoveListener };
+    },
+  }),
   RecordingPresets: { HIGH_QUALITY: { ios: {}, android: {} } },
   AudioModule: { AudioRecorder: class {
     uri = 'file:///command.m4a';
@@ -132,6 +149,71 @@ it('sends speech after a pause, waits for TTS, and hears a second request withou
   expect(mockOnText).toHaveBeenCalledTimes(2);
   expect(Speech.speak).toHaveBeenCalledTimes(2);
   expect(context(1)).toEqual({ language: 'en', keywords: ['말린 장미'] });
+});
+
+const memberOwner = { kind: 'user' as const, id: 'member' };
+
+async function finishMemberUtterance() {
+  await act(async () => { voice.microphone(); });
+  await levels(-90, 1800);
+  await levels(-25, 400);
+  await levels(-90, 1300);
+}
+
+it.each([200, 204])('plays the matching output for a signed-in user when the server returns %s', async status => {
+  const wav = new ArrayBuffer(48);
+  const post = jest.mocked(apiPostOwned);
+  post.mockResolvedValueOnce({ data: { text: '립 발라줘' }, owner: memberOwner });
+  post.mockImplementationOnce(async (path, body, options) => {
+    expect(path).toBe('/api/chat/ar-control/speech');
+    expect(body).toEqual({ text: '이 색 어때요?' });
+    expect(options?.expectedOwner).toEqual(memberOwner);
+    const response = new Response(status === 200 ? wav : null, {
+      status,
+      headers: status === 200 ? { 'Content-Type': 'audio/wav' } : {},
+    });
+    return { data: await options?.readResponse?.(response), owner: memberOwner };
+  });
+  await finishMemberUtterance();
+  if (status === 204) {
+    expect(Speech.speak).toHaveBeenCalledTimes(1);
+    expect(mockPlay).not.toHaveBeenCalled();
+    return;
+  }
+  expect(mockWrite).toHaveBeenCalledWith(wav);
+  expect(mockPlay).toHaveBeenCalledTimes(1);
+  expect(Speech.speak).not.toHaveBeenCalled();
+  await act(async () => { mockPlaybackStatus({ playing: true }); });
+  expect(voice.phase).toBe('aiSpeaking');
+  await act(async () => { mockPlaybackStatus({ didJustFinish: true }); });
+  expect(voice.phase).toBe('recording');
+  expect(mockRemoveListener).toHaveBeenCalledTimes(1);
+  expect(mockRemovePlayer).toHaveBeenCalledTimes(1);
+  expect(mockDelete).toHaveBeenCalledTimes(2);
+});
+
+it('aborts a pending member reply on mute and resumes listening', async () => {
+  const post = jest.mocked(apiPostOwned);
+  post.mockResolvedValueOnce({ data: { text: '립 발라줘' }, owner: memberOwner });
+  post.mockImplementationOnce(() => new Promise(() => {}));
+  await finishMemberUtterance();
+  const signal = post.mock.calls[1][2]?.signal;
+  expect(signal?.aborted).toBe(false);
+  await act(async () => { voice.toggleSound(); });
+  expect(signal?.aborted).toBe(true);
+  expect(voice.phase).toBe('recording');
+  expect(Speech.speak).not.toHaveBeenCalled();
+  expect(mockPlay).not.toHaveBeenCalled();
+});
+
+it('keeps the visible reply and resumes listening when member speech fails', async () => {
+  const post = jest.mocked(apiPostOwned);
+  post.mockResolvedValueOnce({ data: { text: '립 발라줘' }, owner: memberOwner });
+  post.mockRejectedValueOnce(new Error('Speech unavailable'));
+  await finishMemberUtterance();
+  expect(voice.notice).toBe('ar.voice.speechFailed');
+  expect(voice.phase).toBe('recording');
+  expect(Speech.speak).not.toHaveBeenCalled();
 });
 
 it('drops a silent segment and a transcript arriving after the conversation ends', async () => {
