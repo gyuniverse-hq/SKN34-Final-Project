@@ -8,7 +8,8 @@ mlflow:
     limits:
       memory: 2Gi
 arMlflowSmoke:
-  imageTag: "sha-e1dfe40"
+  # Empty = do not create the one-shot Job. Set a sha-… tag only after that API image is in ECR.
+  imageTag: ""
 
 env: production
 
@@ -36,8 +37,8 @@ api:
     lipEval:
       enabled: true
       size: 20Gi
-      # Empty = cluster default (often gp2/gp3). Prefer RWX/EFS if api replicas > 1.
-      storageClassName: ""
+      # EKS default StorageClass in this camp account. Prefer RWX/EFS if api replicas > 1.
+      storageClassName: "gp2"
       mountPath: /data/lip-eval
 
 image:

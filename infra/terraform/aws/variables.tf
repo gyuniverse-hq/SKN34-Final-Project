@@ -51,3 +51,9 @@ variable "redis_node_type" {
   type        = string
   default     = "cache.t4g.micro"
 }
+
+variable "github_repository" {
+  description = "owner/name of the GitHub repo allowed to assume the ECR push role via OIDC."
+  type        = string
+  default     = "gyuniverse-hq/SKN34-Final-Project"
+}
