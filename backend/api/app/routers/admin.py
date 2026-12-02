@@ -1,3 +1,4 @@
+from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Query, UploadFile
@@ -22,6 +23,8 @@ from app.schemas.admin import (
     OpsChatbot,
     OpsExperiments,
     OpsExperimentsPatch,
+    OpsMlflow,
+    OpsMlflowHistory,
     OpsModelUsage,
     OpsRecommendations,
     OpsSystem,
@@ -288,6 +291,24 @@ async def ops_experiments(
     service: AdminOpsService = Depends(get_admin_ops_service),
 ):
     return await service.experiments()
+
+
+@router.get("/ops/mlflow", response_model=OpsMlflow)
+async def ops_mlflow(
+    user=Depends(staff_user),
+    service: AdminOpsService = Depends(get_admin_ops_service),
+):
+    return await service.mlflow()
+
+
+@router.get("/ops/mlflow/history", response_model=OpsMlflowHistory)
+async def ops_mlflow_history(
+    stage: Literal["train", "experiment"] = "train",
+    page_token: str | None = Query(None, alias="pageToken", max_length=2048),
+    user=Depends(staff_user),
+    service: AdminOpsService = Depends(get_admin_ops_service),
+):
+    return await service.mlflow_history(stage, page_token)
 
 
 @router.put("/ops/experiments", response_model=OpsExperiments)

@@ -93,7 +93,7 @@ export default function HomeScreen() {
             loading={skinMatch.checking || (skinMatch.visible && skinMatch.products.isPending)}
             error={skinMatch.failed || (skinMatch.visible && skinMatch.products.isError)}
             emptyMessage={t('home.skinMatchEmpty')}
-            onAction={() => router.push(skinMatch.needsSubscription ? '/membership' : '/skin-consent')}
+            onAction={() => router.push(skinMatch.needsSubscription ? '/membership' : '/skin-analysis')}
             onRetry={() => skinMatch.failed ? skinMatch.retry() : skinMatch.products.refetch()}
             onPressProduct={openProduct} />
           <Text style={styles.disclaimer}>{t('home.disclaimer')}</Text>

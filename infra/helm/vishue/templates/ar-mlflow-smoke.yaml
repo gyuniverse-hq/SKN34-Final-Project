@@ -1,0 +1,58 @@
+{{- with .Values.arMlflowSmoke.imageTag }}
+{{- $tag := . }}
+{{- if not $.Values.mlflow.enabled }}
+{{- fail "arMlflowSmoke.imageTag requires mlflow.enabled" }}
+{{- end }}
+{{- if not (regexMatch "^sha-[0-9a-f]{7,40}$" $tag) }}
+{{- fail "arMlflowSmoke.imageTag must be an immutable sha tag" }}
+{{- end }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "vishue.fullname" $ | trunc 34 | trimSuffix "-" }}-ar-mlflow-smoke-{{ trunc 11 $tag }}
+  labels:
+    {{- include "vishue.labels" $ | nindent 4 }}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels:
+        {{- include "vishue.selector" (dict "root" $ "component" "ar-mlflow-smoke") | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      {{- include "vishue.imagePullSecrets" $ | nindent 6 }}
+      {{- include "vishue.podSecurityContext" $ | nindent 6 }}
+      containers:
+        - name: train
+          {{- $image := printf "%s:%s" $.Values.api.image $tag }}
+          {{- with $.Values.image.registry }}
+          {{- $image = printf "%s/%s" . $image }}
+          {{- end }}
+          image: {{ $image | quote }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          workingDir: /tmp
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              python -m app.jobs.ar_palette_ml synthetic --output /tmp/dataset.json
+              python -m app.jobs.ar_palette_ml train --dataset /tmp/dataset.json --output /tmp/bundle
+              python -c 'import json; assert json.load(open("/tmp/bundle/manifest.json"))["source"] == "synthetic"'
+          env:
+            - name: PYTHONPATH
+              value: /app
+            - name: MLFLOW_TRACKING_URI
+              value: {{ printf "http://%s-mlflow:5000" (include "vishue.fullname" $) | quote }}
+            - name: MLFLOW_EXPERIMENT_NAME
+              value: ar-palette-recommendation-smoke
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { cpu: "1", memory: 1Gi }
+          {{- include "vishue.containerSecurityContext" $ | nindent 10 }}
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: tmp
+          emptyDir: { sizeLimit: 128Mi }
+{{- end }}

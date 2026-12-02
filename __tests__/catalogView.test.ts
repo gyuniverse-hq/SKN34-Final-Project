@@ -1,6 +1,6 @@
 import { buildCartLines } from '@/hooks/useCartLines';
 import { joinRecommendations } from '@/hooks/useSimilarRecommendations';
-import { canTryOn, pickShade, resolveShade } from '@/lib/catalog';
+import { canTryOn, collapseDuplicateCatalogListings, pickShade, resolveShade } from '@/lib/catalog';
 import { findOffer, isSafeExternalUrl } from '@/lib/externalLink';
 import { addCompareItem, MAX_COMPARE } from '@/store/compareStore';
 import type { Product, ShoppingOffer } from '@/types';
@@ -42,6 +42,23 @@ describe('catalog availability', () => {
     expect(canTryOn(product('b', [], { makeupZone: null, category: 'skincare' }))).toBe(false);
     expect(canTryOn(product('c', []))).toBe(false);
     expect(canTryOn(product('m', ['black'], { makeupZone: 'mascara' }))).toBe(false);
+  });
+});
+
+describe('catalog listing duplicates', () => {
+  const listing = { name: '피지오겔 DMT 페이셜 보습장벽 크림 150ml', volume: '150ml', priceKRW: 22900 };
+  const primary = product('oy-a000000012881', [], listing);
+  const duplicate = product('oy-a000000232185', [], { ...listing, imageUrl: 'other-image' });
+  const distinct = product('other-product', [], listing);
+
+  it('shows one card for the verified duplicate and keeps unrelated products in order', () => {
+    expect(collapseDuplicateCatalogListings([duplicate, distinct, primary])).toEqual([distinct, primary]);
+  });
+
+  it('keeps a listing visible when it is the only result or has a different price', () => {
+    expect(collapseDuplicateCatalogListings([duplicate])).toEqual([duplicate]);
+    const discounted = { ...duplicate, priceKRW: 19900 };
+    expect(collapseDuplicateCatalogListings([primary, discounted])).toEqual([primary, discounted]);
   });
 });
 

@@ -2,6 +2,7 @@ import React from 'react';
 import { StyleSheet, Text } from 'react-native';
 import renderer, { act } from 'react-test-renderer';
 import SkinRecommendationsScreen from '@/app/skin-recommendations';
+import { Button } from '@/components/ui/Button';
 import { apiPost } from '@/lib/api';
 import { useSkinPreviewStore } from '@/store/skinPreviewStore';
 import { offerAction } from '@/lib/confirm';
@@ -56,6 +57,16 @@ it('opens report information by default and keeps the sticky tabs in a horizonta
   } finally { await act(async () => { screen.unmount(); }); }
 });
 
+
+it('opens general product search from the browse-all action', async () => {
+  let screen!: renderer.ReactTestRenderer;
+  try {
+    await act(async () => { screen = renderer.create(<SkinRecommendationsScreen />); });
+    const browse = screen.root.find(node => node.type === Button && node.props.label === 'skinFlow.skip');
+    await act(async () => { browse.props.onPress(); });
+    expect(mockPush).toHaveBeenLastCalledWith({ pathname: '/search', params: {} });
+  } finally { await act(async () => { screen?.unmount(); }); }
+});
 
 it.each([5, 10])('displays %i rule-based products in API order and opens the last product', async limit => {
   const matches = Array.from({ length: limit }, (_, index) => ({

@@ -20,6 +20,7 @@ import {
   type ProductDiscoveryOrder,
 } from "./api";
 import { AppGuideButton } from "./AppGuide";
+import { PartnerBand, PartnersPage } from "./ArWidgetInquiry";
 import { isStaffSession, loginPath, signOut, STAFF_HOME } from "./auth";
 import { cartTotal, loadCart, saveCart } from "./cart";
 import { LoginPage } from "./Login";
@@ -102,10 +103,17 @@ function Shell({
       <main className="main">{children}</main>
       <footer className="site-footer">
         <div className="site-footer-inner">
-          <p className="footer-brand">
-            VISHUE<span className="brand-dot">.</span>
-          </p>
-          <p>가상 메이크업은 앱에서, 쇼핑은 웹에서.</p>
+          <div className="footer-main">
+            <div>
+              <p className="footer-brand">
+                VISHUE<span className="brand-dot">.</span>
+              </p>
+              <p>가상 메이크업은 앱에서, 쇼핑은 웹에서.</p>
+            </div>
+            <nav className="footer-nav" aria-label="파트너">
+              <Link to="/partners">파트너</Link>
+            </nav>
+          </div>
         </div>
       </footer>
     </div>
@@ -352,6 +360,7 @@ function ShopHome() {
           </Fragment>
         );
       })}
+      <PartnerBand />
     </>
   );
 }
@@ -452,7 +461,9 @@ function ChartPage() {
   const { kind } = useParams();
   const chart = kind === "skincare" || kind === "new" ? kind : "makeup";
 
-  useEffect(() => window.scrollTo({ top: 0, left: 0 }), [chart]);
+  useEffect(() => {
+    window.scrollTo({ top: 0, left: 0 });
+  }, [chart]);
 
   return (
     <>
@@ -824,6 +835,7 @@ export function App() {
           <Shell cartCount={count} email={auth.email} signedIn={signedIn} isStaff={isStaff}>
             <Routes>
               <Route path="/" element={<Home />} />
+              <Route path="/partners" element={<PartnersPage />} />
               <Route path="/charts/:kind" element={<ChartPage />} />
               <Route path="/products/:id" element={<ProductDetail onAdd={onAdd} />} />
               <Route

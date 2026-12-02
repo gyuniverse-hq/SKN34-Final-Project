@@ -16,6 +16,10 @@ mlflow:
     timeoutSeconds: 3
     failureThreshold: 18
 
+# A published API sha tag opts in to a one-time synthetic job.
+arMlflowSmoke:
+  imageTag: ""
+
 env: production
 admin:
   enabled: false

@@ -1,8 +1,9 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { Redirect, Stack, useRouter } from 'expo-router';
+import { Stack, useFocusEffect, useRouter } from 'expo-router';
 import { useQueryClient } from '@tanstack/react-query';
 import { skinAccessKey, useSkinAccess } from '@/hooks/useSkinAccess';
 import { ApiError } from '@/lib/api';
+import { notify, offerAction } from '@/lib/confirm';
 import { registerSkinReport } from '@/lib/skinRegistration';
 import type { SkinProfileV4 } from '@/types/skin';
 import { useCameraPermissions } from 'expo-camera';
@@ -16,19 +17,49 @@ import { SkinCaptureGuide } from '@/components/skin/SkinCaptureGuide';
 import { SkinSurvey } from '@/components/skin/SkinSurvey';
 import { theme } from '@/constants/theme';
 import { useMemberCameraConsent } from '@/hooks/useMemberCameraConsent';
+import { useOwnedSkinProfile } from '@/hooks/useOwnedSkinProfile';
 import { useSkinAnalysis } from '@/hooks/useSkinAnalysis';
 import { useI18n } from '@/lib/i18n';
 import { skinAnalysisSupported, skinAnalysisUsesWebView } from '@/lib/skinAnalysis';
 
 export default function SkinAnalysisScreen() {
+  return skinAnalysisSupported ? <SupportedSkinAnalysis /> : <UnavailableSkinAnalysis />;
+}
+
+function UnavailableSkinAnalysis() {
+  const router = useRouter();
+  const { t } = useI18n();
+  const { profile, loading } = useOwnedSkinProfile();
+  useFocusEffect(useCallback(() => {
+    if (loading) return;
+    if (profile) {
+      router.dismissTo('/skin-recommendations');
+      return;
+    }
+    notify(t('skinFlow.consent.captureOff'));
+    if (router.canGoBack()) router.back();
+    else router.replace('/(tabs)');
+  }, [loading, profile, router, t]));
+
+  return <>
+    <Stack.Screen options={{ headerShown: false }} />
+    <ActivityIndicator color={theme.colors.rose} />
+  </>;
+}
+
+function SupportedSkinAnalysis() {
   const access = useSkinAccess();
   const cameraChoice = useMemberCameraConsent();
   if (cameraChoice.loading) return <ActivityIndicator color={theme.colors.rose} />;
-  if (cameraChoice.member && !cameraChoice.granted) return <Redirect href="/skin-consent" />;
-  return <AnalysisSession key={access.owner} access={access} />;
+  return <AnalysisSession key={access.owner} access={access}
+    guest={!cameraChoice.member} needsTermsReview={cameraChoice.member && !cameraChoice.granted} />;
 }
 
-function AnalysisSession({ access }: { access: ReturnType<typeof useSkinAccess> }) {
+function AnalysisSession({ access, guest, needsTermsReview }: {
+  access: ReturnType<typeof useSkinAccess>;
+  guest: boolean;
+  needsTermsReview: boolean;
+}) {
   const { t } = useI18n();
   const router = useRouter();
   const usedFreeAnalysis = useRef(false);
@@ -44,9 +75,11 @@ function AnalysisSession({ access }: { access: ReturnType<typeof useSkinAccess> 
     }
     void cache.invalidateQueries({ queryKey: skinAccessKey(access.owner) });
   };
-  const [permission, requestPermission] = useCameraPermissions();
+  const [, requestCameraPermission, getCameraPermission] = useCameraPermissions({ get: false });
   const flow = useSkinAnalysis(register);
   const [photoError, setPhotoError] = useState(false);
+  const focused = useRef(false);
+  const captureActionPending = useRef(false);
   const { phase, cancel } = flow;
   useEffect(() => {
     if (phase === 'done') router.replace(usedFreeAnalysis.current
@@ -60,13 +93,14 @@ function AnalysisSession({ access }: { access: ReturnType<typeof useSkinAccess> 
     if (router.canGoBack()) router.back();
     else router.replace('/(tabs)');
   }, [cancel, done, router, saving]);
-  useEffect(() => {
+  useFocusEffect(useCallback(() => {
+    focused.current = true;
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
       leave();
       return true;
     });
-    return () => subscription.remove();
-  }, [leave]);
+    return () => { focused.current = false; subscription.remove(); };
+  }, [leave]));
   const headerOptions = useMemo(() => ({
     title: t('skin.title'),
     headerTitleAlign: 'center' as const,
@@ -81,42 +115,61 @@ function AnalysisSession({ access }: { access: ReturnType<typeof useSkinAccess> 
     ),
   }), [done, leave, saving, t]);
 
+  const openSettings = () => { void Linking.openSettings().catch(() => notify(t('skin.permissionDenied'))); };
+
   async function begin() {
-    const allowed = permission?.granted || (await requestPermission()).granted;
-    if (allowed) await flow.start();
+    if (!focused.current || needsTermsReview || captureActionPending.current) return;
+    captureActionPending.current = true;
+    try {
+      const current = await getCameraPermission();
+      if (!focused.current) return;
+      const permission = current.granted || !current.canAskAgain ? current : await requestCameraPermission();
+      if (!focused.current) return;
+      if (permission.granted) await flow.start();
+      else if (!permission.canAskAgain) {
+        offerAction(t('skin.permissionDenied'), t('skin.openSettings'), t('common.cancel'), openSettings, () => {});
+      }
+    } catch {
+      if (focused.current) notify(t('skin.permissionCheckFailed'));
+    } finally {
+      captureActionPending.current = false;
+    }
   }
+
   async function choosePhoto() {
+    if (!focused.current || needsTermsReview || captureActionPending.current) return;
+    captureActionPending.current = true;
     setPhotoError(false);
     try {
       const selected = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], base64: true, quality: 0.8 });
-      if (selected.canceled) return;
+      if (!focused.current || selected.canceled) return;
       const photo = selected.assets[0]?.base64;
       if (!photo || photo.length > 16 * 1024 * 1024) { setPhotoError(true); return; }
       await flow.start(photo);
-    } catch { setPhotoError(true); }
+    } catch { if (focused.current) setPhotoError(true); }
+    finally { captureActionPending.current = false; }
   }
+  const checkAccess = phase === 'ready' && !needsTermsReview;
   return <SafeAreaView edges={['bottom']} style={styles.screen}>
     <Stack.Screen options={headerOptions} />
     {(flow.phase === 'camera' || (flow.phase === 'analysis' && flow.webRun)) && <SkinCamera
       state={flow.camera} onCapture={flow.onCapture} webRun={flow.webRun} onWebEvent={flow.onWebEvent} analyzing={flow.phase === 'analysis'} />}
-    {!skinAnalysisSupported ? <View style={styles.center}>
-      <Text style={styles.body}>{t('skin.unsupported')}</Text>
-    </View> : flow.phase === 'ready' && !access.ready ? <View style={styles.center}>
+    {checkAccess && !access.ready ? <View style={styles.center}>
       {access.error ? <Button label={t('skin.retry')} onPress={() => { void access.retry(); }} />
         : <ActivityIndicator color={theme.colors.rose} />}
-    </View> : flow.phase === 'ready' && access.trialUsed && !access.subscribed ? <View style={styles.center}>
+    </View> : checkAccess && access.trialUsed && !access.subscribed ? <View style={styles.center}>
       <Text style={styles.body}>{t('skinAccess.used')}</Text>
       <Button label={t('skinAccess.viewMembership')} onPress={() => router.replace('/membership')} />
     </View> : flow.phase === 'ready' ? <ScrollView contentContainerStyle={styles.ready} keyboardShouldPersistTaps="handled">
       <SkinCaptureGuide />
-      <Text style={styles.notice}>{t('skin.localNotice')}</Text>
+      <Text style={styles.notice}>{t('skin.localNotice')}{'\n'}{t('skinFlow.consent.notMedical')}</Text>
       {photoError && <Text accessibilityRole="alert" style={styles.body}>{t('skin.photoError')}</Text>}
       <View style={styles.readyActions}>
-        {permission && !permission.granted && !permission.canAskAgain ? <>
-          <Text style={styles.body}>{t('skin.permissionDenied')}</Text>
-          <Button label={t('skin.openSettings')} onPress={() => { void Linking.openSettings(); }} />
-        </> : <Button label={t('skin.start')} onPress={() => { void begin(); }} />}
-        {skinAnalysisUsesWebView && <Button label={t('skin.choosePhoto')} variant="secondary" onPress={() => { void choosePhoto(); }} />}
+        {needsTermsReview ? <Button label={t('consent.review')} onPress={() => router.push('/terms-consent')} /> : <>
+          <Button label={t(guest ? 'skinFlow.consent.start' : 'skin.start')} onPress={() => { void begin(); }} />
+          {skinAnalysisUsesWebView && <Button label={t(guest ? 'skinFlow.consent.choosePhoto' : 'skin.choosePhoto')}
+            variant="secondary" onPress={() => { void choosePhoto(); }} />}
+        </>}
       </View>
       {skinAnalysisUsesWebView && <Text style={styles.help}>{t('skin.expoHelp')}</Text>}
     </ScrollView> : flow.phase === 'camera' ? null : flow.phase === 'analysis' ? <View style={styles.center}>
@@ -127,7 +180,7 @@ function AnalysisSession({ access }: { access: ReturnType<typeof useSkinAccess> 
       onFinish={() => { void flow.finish(); }} complete={flow.complete} saving={flow.phase === 'saving'} error={flow.error === 'storage'} />
       : flow.phase === 'done' ? <View style={styles.center}><ActivityIndicator color={theme.colors.rose} /></View> : <View style={styles.center}>
         <Text accessibilityRole="alert" style={styles.body}>{t(flow.error === 'permission' ? 'skin.permissionDenied' : flow.error === 'model' ? 'skin.modelFailed' : flow.error === 'camera' ? 'skin.guidance.cameraError' : flow.error === 'guide' ? 'skin.guideFailed' : 'skin.analysisFailed')}</Text>
-        {flow.error === 'permission' && <Button label={t('skin.openSettings')} onPress={() => { void Linking.openSettings(); }} />}
+        {flow.error === 'permission' && <Button label={t('skin.openSettings')} onPress={openSettings} />}
         {photoError && <Text accessibilityRole="alert" style={styles.body}>{t('skin.photoError')}</Text>}
         <Button label={t('skin.retry')} onPress={() => { void begin(); }} />
         {skinAnalysisUsesWebView && <Button label={t('skin.choosePhoto')} variant="secondary" onPress={() => { void choosePhoto(); }} />}

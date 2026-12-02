@@ -117,8 +117,8 @@ function RootStack() {
       <Stack.Screen name="compare" options={{ title: t('compare.title') }} />
       <Stack.Screen name="recommendations" options={{ title: t('rec.title') }} />
       <Stack.Screen name="external-link" options={{ title: t('ext.screenTitle'), presentation: 'modal' }} />
-      <Stack.Screen name="skin-consent" options={{ title: t('skinFlow.consent.screenTitle') }} />
-      <Stack.Screen name="skin-recommendations" options={{ title: t('skinFlow.resultTitle') }} />
+      <Stack.Screen name="skin-analysis" options={{ title: t('skin.title') }} />
+      <Stack.Screen name="skin-recommendations" options={{ title: t('report.title') }} />
       <Stack.Screen name="cart" options={{ title: t('cart.title') }} />
       <Stack.Screen name="checkout" options={{ title: t('checkout.title'), presentation: 'modal' }} />
       <Stack.Screen name="payment-result" options={{ headerShown: false }} />

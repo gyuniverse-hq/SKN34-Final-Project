@@ -8,6 +8,9 @@ import type {
   OpsChatbot,
   OpsChatbotTrafficTotals,
   OpsExperiments,
+  OpsMlflow,
+  OpsMlflowHistory,
+  OpsMlflowTraining,
   OpsModelUsage,
   OpsRecommendations,
   OpsSystem,
@@ -47,6 +50,182 @@ function TrafficTotals({ title, totals }: { title: string; totals: OpsChatbotTra
   );
 }
 
+const trainingLabels: Record<string, string> = {
+  candidate_created: "후보 생성",
+  skipped: "학습 건너뜀",
+};
+const skipLabels: Record<string, string> = {
+  insufficient_collection_days: "관찰 기간 부족",
+  insufficient_split_classes_or_comparable_requests: "평가에 필요한 표본 부족",
+};
+const offlineLabels: Record<string, string> = {
+  passed: "통과",
+  failed: "기준 미충족",
+  unconfigured: "판정 기준 미설정",
+};
+const abLabels: Record<string, string> = {
+  pending: "판정 대기",
+  passed: "통과",
+  retain_baseline: "기준 추천 유지",
+};
+
+function displayRate(rate: number | null, unit = "%") {
+  return rate === null ? "미집계" : `${(rate * 100).toFixed(2)}${unit}`;
+}
+
+function MlflowTrainingSummary({ training, synthetic = false }: {
+  training: OpsMlflowTraining | null;
+  synthetic?: boolean;
+}) {
+  const source = synthetic ? "합성 데이터" : "실사용 데이터";
+  return (
+    <section aria-label={source}>
+      <h4><span className="badge" data-state={synthetic ? "warning" : undefined}>{source}</span></h4>
+      {training ? (
+        <dl className="ops-dl">
+          <div><dt>기록 시각</dt><dd>{new Date(training.startedAtMs).toLocaleString("ko-KR")}</dd></div>
+          <div><dt>상태</dt><dd>{trainingLabels[training.status ?? ""] ?? "확인 필요"}</dd></div>
+          {training.skipReason && <div><dt>건너뜀 사유</dt><dd>{skipLabels[training.skipReason] ?? "상세 확인 필요"}</dd></div>}
+          {training.offlineResult && <div><dt>오프라인 평가</dt><dd>{offlineLabels[training.offlineResult] ?? "확인 필요"}</dd></div>}
+          {training.candidateNdcgAt3 !== null && <div><dt>NDCG@3 (기준 → 후보)</dt><dd>{training.baselineNdcgAt3?.toFixed(4) ?? "미집계"} → {training.candidateNdcgAt3.toFixed(4)}</dd></div>}
+        </dl>
+      ) : <p>기록된 학습이 없습니다.</p>}
+    </section>
+  );
+}
+
+function MlflowResults({ training, syntheticTraining, ab, status }: OpsMlflow) {
+  if (status === "unconfigured") return <p>MLflow 내부 접속 주소가 설정되지 않았습니다.</p>;
+  if (status === "unavailable") return <p role="status">지금은 MLflow에 접속할 수 없습니다.</p>;
+  return (
+    <>
+      <h3>최근 학습</h3>
+      <MlflowTrainingSummary training={training} />
+      <MlflowTrainingSummary training={syntheticTraining} synthetic />
+      <h3>최근 구매 A/B 집계</h3>
+      {ab ? (
+        <dl className="ops-dl">
+          <div><dt>기록 시각</dt><dd>{new Date(ab.startedAtMs).toLocaleString("ko-KR")}</dd></div>
+          <div><dt>실험 ID</dt><dd>{ab.experimentId ?? "미확인"}</dd></div>
+          <div><dt>판정</dt><dd>{abLabels[ab.result ?? ""] ?? "확인 필요"}</dd></div>
+          <div><dt>A 그룹 세션 / 구매율</dt><dd>{ab.aSessions?.toLocaleString("ko-KR") ?? "미집계"} / {displayRate(ab.aPurchaseRate)}</dd></div>
+          <div><dt>B 그룹 세션 / 구매율</dt><dd>{ab.bSessions?.toLocaleString("ko-KR") ?? "미집계"} / {displayRate(ab.bPurchaseRate)}</dd></div>
+          <div><dt>구매율 차이 (B − A)</dt><dd>{displayRate(ab.purchaseLift, "%p")}</dd></div>
+        </dl>
+      ) : <p>기록된 구매 A/B 집계가 없습니다.</p>}
+    </>
+  );
+}
+
+function historyNumber(value: number | null) {
+  return value?.toLocaleString("ko-KR") ?? "미기록";
+}
+
+function historyDate(value: number | string | null) {
+  return value === null ? "미기록" : new Date(value).toLocaleString("ko-KR");
+}
+
+function TrainingDetails({ run }: { run: OpsMlflowTraining }) {
+  const hasComparison = run.baselineNdcgAt3 !== null || run.candidateNdcgAt3 !== null ||
+    run.baselineHitAt1 !== null || run.candidateHitAt1 !== null;
+  return (
+    <>
+      <dl className="ops-dl">
+        <div><dt>데이터셋 해시</dt><dd><code className="mlflow-run-id">{run.datasetSha256 ?? "미기록"}</code></dd></div>
+        <div><dt>데이터 추출 기준</dt><dd>{historyDate(run.dataAsOf)}</dd></div>
+        <div><dt>후보 모델 버전</dt><dd><code title={run.modelSha256 ?? undefined}>{run.modelSha256?.slice(0, 16) ?? "미기록"}</code></dd></div>
+        <div><dt>비교 기준</dt><dd>{run.baseline === "recorded-rule-rank" ? "기존 룰 추천" : run.baseline ?? "미기록"}</dd></div>
+        {run.rows !== null && <div><dt>전체 노출</dt><dd>{historyNumber(run.rows)}</dd></div>}
+        {run.developmentRows !== null && <div><dt>학습 / 검증 / 평가 노출</dt><dd>{historyNumber(run.developmentRows)} / {historyNumber(run.validationRows)} / {historyNumber(run.evaluationRows)}</dd></div>}
+        {run.skipReason && <div><dt>건너뜀 사유</dt><dd>{skipLabels[run.skipReason] ?? "상세 확인 필요"}</dd></div>}
+        {run.offlineResult && <div><dt>오프라인 판정</dt><dd>{offlineLabels[run.offlineResult] ?? "확인 필요"}</dd></div>}
+      </dl>
+      {hasComparison && (
+        <table className="mlflow-score-table">
+          <caption>같은 평가셋에서 기준 추천과 후보 비교</caption>
+          <thead><tr><th scope="col">지표</th><th scope="col">기준</th><th scope="col">후보</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">NDCG@3</th><td>{run.baselineNdcgAt3?.toFixed(4) ?? "미집계"}</td><td>{run.candidateNdcgAt3?.toFixed(4) ?? "미집계"}</td></tr>
+            <tr><th scope="row">1위 적중률</th><td>{displayRate(run.baselineHitAt1)}</td><td>{displayRate(run.candidateHitAt1)}</td></tr>
+          </tbody>
+        </table>
+      )}
+    </>
+  );
+}
+
+function AbDetails({ run }: { run: NonNullable<OpsMlflow["ab"]> }) {
+  return (
+    <dl className="ops-dl">
+      <div><dt>실험 기간</dt><dd>{historyDate(run.start)} ~ {historyDate(run.end)}</dd></div>
+      <div><dt>A 그룹 세션 / 구매 세션 / 구매율</dt><dd>{historyNumber(run.aSessions)} / {historyNumber(run.aPurchases)} / {displayRate(run.aPurchaseRate)}</dd></div>
+      <div><dt>B 그룹 세션 / 구매 세션 / 구매율</dt><dd>{historyNumber(run.bSessions)} / {historyNumber(run.bPurchases)} / {displayRate(run.bPurchaseRate)}</dd></div>
+      <div><dt>구매율 차이 (B − A)</dt><dd>{displayRate(run.purchaseLift, "%p")}</dd></div>
+      {run.purchaseLiftCiLow !== null && run.purchaseLiftCiHigh !== null && (
+        <div><dt>차이의 95% 신뢰구간</dt><dd>{displayRate(run.purchaseLiftCiLow, "%p")} ~ {displayRate(run.purchaseLiftCiHigh, "%p")}</dd></div>
+      )}
+    </dl>
+  );
+}
+
+function MlflowHistory() {
+  const [stage, setStage] = useState<"train" | "experiment">("train");
+  const [tokens, setTokens] = useState<string[]>([]);
+  const pageToken = tokens.at(-1);
+  const history = useQuery({
+    queryKey: ["ops-mlflow-history", stage, pageToken],
+    queryFn: () => {
+      const params = new URLSearchParams({ stage });
+      if (pageToken) params.set("pageToken", pageToken);
+      return api<OpsMlflowHistory>(`/ops/mlflow/history?${params}`);
+    },
+  });
+  const nextPage = history.data?.nextPageToken;
+
+  return (
+    <div className="mlflow-history">
+      <h3>실행 이력</h3>
+      <p className="admin-hint">실행을 펼쳐 상세 결과를 확인하세요.</p>
+      <div className="toolbar" role="group" aria-label="이력 종류">
+        <button type="button" className="secondary" aria-pressed={stage === "train"} onClick={() => { if (stage !== "train") { setStage("train"); setTokens([]); } }}>학습 실행</button>
+        <button type="button" className="secondary" aria-pressed={stage === "experiment"} onClick={() => { if (stage !== "experiment") { setStage("experiment"); setTokens([]); } }}>구매 A/B</button>
+      </div>
+      <LoadingError pending={history.isPending} error={history.error} onRetry={() => void history.refetch()} />
+      {history.data?.status === "unconfigured" && <p>MLflow 내부 접속 주소가 설정되지 않았습니다.</p>}
+      {history.data?.status === "unavailable" && <p role="status">지금은 MLflow 이력을 가져올 수 없습니다.</p>}
+      {history.data?.status === "ready" && (
+        <>
+          {history.data.runs.length === 0 && <p>이 페이지에 실행 기록이 없습니다.</p>}
+          {history.data.runs.map(({ runId, source, training, ab }) => {
+            const recordedAt = training?.startedAtMs ?? ab?.startedAtMs ?? null;
+            const status = training ? trainingLabels[training.status ?? ""] : abLabels[ab?.result ?? ""];
+            return (
+              <details key={runId} className="mlflow-run">
+                <summary>
+                  <span className="mlflow-run-summary">
+                    <span>{historyDate(recordedAt)}</span>
+                    <span className="badge" data-state={source === "synthetic" ? "warning" : undefined}>{source === "synthetic" ? "합성 데이터" : "실사용 데이터"}</span>
+                    <strong>{status ?? "확인 필요"}</strong>
+                    {ab?.experimentId && <span>{ab.experimentId}</span>}
+                  </span>
+                </summary>
+                {training && <TrainingDetails run={training} />}
+                {ab && <AbDetails run={ab} />}
+              </details>
+            );
+          })}
+          {(tokens.length > 0 || nextPage) && (
+            <div className="toolbar" aria-label="실행 이력 페이지">
+              <button type="button" className="secondary" disabled={tokens.length === 0} onClick={() => setTokens(current => current.slice(0, -1))}>이전 페이지</button>
+              <button type="button" className="secondary" disabled={!nextPage || nextPage === pageToken} onClick={() => { if (nextPage) setTokens(current => [...current, nextPage]); }}>다음 페이지</button>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
 export function OpsRecommendationsPage() {
   const cache = useQueryClient();
   const [from, setFrom] = useState("");
@@ -68,6 +247,10 @@ export function OpsRecommendationsPage() {
   const experiments = useQuery({
     queryKey: ["ops-experiments"],
     queryFn: () => api<OpsExperiments>("/ops/experiments"),
+  });
+  const mlflow = useQuery({
+    queryKey: ["ops-mlflow"],
+    queryFn: () => api<OpsMlflow>("/ops/mlflow"),
   });
   const [draft, setDraft] = useState<OpsExperiments | null>(null);
   const current = draft ?? experiments.data;
@@ -92,8 +275,8 @@ export function OpsRecommendationsPage() {
       <h1>추천 집계</h1>
       <RefreshStatus
         updatedAt={q.dataUpdatedAt}
-        fetching={q.isFetching || experiments.isFetching || serving.isFetching}
-        onRefresh={() => { void q.refetch(); void experiments.refetch(); void serving.refetch(); }}
+        fetching={q.isFetching || experiments.isFetching || serving.isFetching || mlflow.isFetching}
+        onRefresh={() => { void q.refetch(); void experiments.refetch(); void serving.refetch(); void mlflow.refetch(); void cache.invalidateQueries({ queryKey: ["ops-mlflow-history"] }); }}
       />
       <div className="toolbar">
         <label>시작일<input type="date" value={from} onChange={(e) => setFrom(e.target.value)} /></label>
@@ -144,6 +327,12 @@ export function OpsRecommendationsPage() {
             <div><dt>대략 크기</dt><dd>{serving.data.payloadBytes?.toLocaleString("ko-KR") ?? "—"} bytes</dd></div>
           </dl>
         ) : <p>게시된 serving 행이 없습니다. 파일 publish는 job으로 유지합니다.</p>)}
+      </section>
+      <section className="panel" aria-labelledby="recommendation-mlflow-title">
+        <h2 id="recommendation-mlflow-title">추천 모델 이력</h2>
+        <LoadingError pending={mlflow.isPending} error={mlflow.error} onRetry={() => void mlflow.refetch()} />
+        {mlflow.data && <MlflowResults {...mlflow.data} />}
+        <MlflowHistory />
       </section>
       <section className="panel">
         <h2>실험 설정</h2>
