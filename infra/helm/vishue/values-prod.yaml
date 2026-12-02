@@ -8,7 +8,8 @@ mlflow:
     limits:
       memory: 2Gi
 arMlflowSmoke:
-  imageTag: "sha-e1dfe40"
+  # Empty = do not create the one-shot Job. Set a sha-… tag only after that API image is in ECR.
+  imageTag: ""
 
 env: production
 
@@ -36,14 +37,14 @@ api:
     lipEval:
       enabled: true
       size: 20Gi
-      # Empty = cluster default (often gp2/gp3). Prefer RWX/EFS if api replicas > 1.
-      storageClassName: ""
+      # EKS default StorageClass in this camp account. Prefer RWX/EFS if api replicas > 1.
+      storageClassName: "gp2"
       mountPath: /data/lip-eval
 
 image:
   # Temporary cutover registry (ECR in the camp account). Switch back to GHCR after org push rights exist.
   registry: 027099020675.dkr.ecr.ap-northeast-2.amazonaws.com
-  tag: "sha-2ede2ef"
+  tag: "sha-c0323c4"
   pullPolicy: IfNotPresent
 
 supabase:

@@ -26,6 +26,9 @@ terraform output
 | `redis_endpoint` | ElastiCache primary |
 | `ops_bucket` | 덤프·백업 S3 |
 | `secret_names` | 채울 Secrets Manager 이름 |
+| `gha_ecr_push_role_arn` | GitHub secret `AWS_ROLE_TO_ASSUME`에 넣을 IAM 역할 ARN (`gha_ecr.tf`) |
+
+`gha_ecr.tf`의 OIDC provider·역할이 이미 계정에 있으면 apply 전에 import합니다(파일 상단 주석).
 
 ## 주변 스크립트
 
