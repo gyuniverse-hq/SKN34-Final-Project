@@ -161,6 +161,12 @@ uv run --locked --group recommendation --group tracking python -m app.jobs.ar_pa
 
 워크플로가 기본 브랜치에 반영되면 GitHub Actions에서 **AR recommendation MLflow smoke test**를 수동 실행해 합성 데이터 생성과 학습을 같은 Tracking 서버에서 확인할 수 있다. 저장소 변수 `MLFLOW_TRACKING_URI`에 러너가 접속 가능한 주소를 지정한다. EKS 내부 주소 `http://vishue-mlflow.vishue:5000`을 쓰려면 클러스터 네트워크와 DNS를 사용할 수 있는 Linux 러너가 필요하다. 그 러너의 라벨은 저장소 변수 `MLFLOW_RUNNER`에 설정한다. 워크플로의 실험 이름은 `ar-palette-recommendation-smoke`다. 운영 `export`, `train`, `experiment`는 DB와 스냅샷에 접근할 수 있고 `tracking` 의존성 그룹이 설치된 배치 환경에서 실행한다.
 
+### EKS 내부 합성 학습 검증
+
+운영 차트는 `arMlflowSmoke.imageTag`가 비어 있으면 학습 Job을 생성하지 않는다. `tracking` 의존성을 포함한 API 이미지가 운영 차트의 이미지 레지스트리(현재 Amazon ECR)에 게시된 뒤, 리뷰를 거쳐 `values-prod.yaml`의 `arMlflowSmoke.imageTag`에 해당 이미지의 `sha-…` 태그를 지정한다. 운영 Argo CD가 `main`을 동기화하면 Job이 EKS 내부 MLflow 주소로 합성 학습 결과를 보낸다.
+
+AWS EKS 콘솔에서 `vishue-ar-mlflow-smoke-`로 시작하는 Job의 완료 상태를 확인한다. MLflow의 `ar-palette-recommendation-smoke` 실험에서 합성 데이터 생성·학습 실행과 모델 번들 파일을 확인한다. 확인을 마치면 Git에서 태그 설정을 제거해 Job을 정리한다.
+
 ### v1.2 목업 비교 결과
 
 기존 목업의 추천 요청 1,000건을 사용해 방식별 16회, 총 48회 학습했다. 검증 1위 적중률은 그리드 64.06%, 랜덤 64.06%, Optuna 60.94%였다. 동률인 두 방식에서 반복 횟수는 180회로 같았고 랜덤의 깊이 5가 그리드의 깊이 6보다 작아 랜덤이 선택됐다. 최종 테스트에서 후보 46.15%, 룰 42.31%였으며 오프라인 기준은 미통과였다. 운영 탐색 방식은 실제 데이터를 평가한 뒤 결정한다.
