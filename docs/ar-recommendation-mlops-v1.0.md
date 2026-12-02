@@ -156,6 +156,8 @@ uv run --locked --group recommendation --group tracking python -m app.jobs.ar_pa
 - `synthetic`과 `export`는 노출·담기 집계를 기록한다. `train`은 건너뛴 사유 또는 오프라인 평가 지표와 후보 번들의 `manifest.json`, `metrics.json`, `model.cbm`을 기록한다.
 - `experiment`는 A/B 그룹별 세션·담기·구매 수, 전환율, 개선 폭과 신뢰구간, 기존 판정 결과를 기록한다. 측정 전인 값은 지표를 생략한다.
 - MLflow 기록에 실패하면 명령은 오류로 종료하고, 생성한 결과 파일은 지정한 경로에 남긴다. 학습된 후보는 현재 번들 경로와 구매 A/B 검토 절차를 통해 적용한다.
+- 관리자 페이지의 **추천 집계**는 직원 권한이 필요한 `GET /api/admin/ops/mlflow`로 최근 학습과 구매 A/B 결과를 조회한다. 운영 실험과 합성 검증 실험의 최신 학습을 **실사용 데이터**, **합성 데이터** 배지로 표시한다. 구매 A/B는 운영 실험의 실사용 집계를 표시한다. 운영 차트의 `api.env.ADMIN_MLFLOW_INTERNAL_URL`이 서버 간 연결 주소다.
+- **실행 이력**에서 **학습 실행**과 **구매 A/B**를 선택하고 행을 펼쳐 상세 결과를 본다. 학습 상세는 저장된 데이터셋·모델 해시와 표본 수를 표시하고 같은 실행의 평가셋에서 기준과 후보 점수를 비교한다. A/B 상세는 실험 기간, 그룹별 세션과 구매율, 판정을 표시한다.
 
 워크플로가 기본 브랜치에 반영되면 GitHub Actions에서 **AR recommendation MLflow smoke test**를 수동 실행해 합성 데이터 생성과 학습을 같은 Tracking 서버에서 확인할 수 있다. 저장소 변수 `MLFLOW_TRACKING_URI`에 러너가 접속 가능한 주소를 지정한다. EKS 내부 주소 `http://vishue-mlflow.vishue:5000`을 쓰려면 클러스터 네트워크와 DNS를 사용할 수 있는 Linux 러너가 필요하다. 그 러너의 라벨은 저장소 변수 `MLFLOW_RUNNER`에 설정한다. 워크플로의 실험 이름은 `ar-palette-recommendation-smoke`다. 운영 `export`, `train`, `experiment`는 DB와 스냅샷에 접근할 수 있고 `tracking` 의존성 그룹이 설치된 배치 환경에서 실행한다.
 

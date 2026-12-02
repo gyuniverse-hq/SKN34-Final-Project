@@ -1,4 +1,24 @@
 import fixture from "./demo-eval.json";
+
+const demoMlflowTraining = {
+  startedAtMs: 1795597200000,
+  status: "candidate_created",
+  skipReason: null,
+  offlineResult: "unconfigured",
+  baselineNdcgAt3: 0.63,
+  candidateNdcgAt3: 1,
+  baselineHitAt1: 0,
+  candidateHitAt1: 1,
+  datasetSha256: null,
+  modelSha256: null,
+  baseline: "recorded-rule-rank",
+  dataAsOf: null,
+  rows: null,
+  developmentRows: 75,
+  validationRows: 15,
+  evaluationRows: 18,
+};
+
 const product = {
   id: "demo-lip",
   name: "시연용 립 컬러",
@@ -83,6 +103,32 @@ export function demoResponse(path: string): unknown {
         cartRecommendationVisits: 2,
       },
     };
+  if (url.pathname === "/ops/mlflow")
+    return {
+      status: "ready",
+      training: null,
+      syntheticTraining: demoMlflowTraining,
+      ab: null,
+    };
+  if (url.pathname === "/ops/mlflow/history") {
+    const runs = url.searchParams.get("stage") === "experiment"
+      ? [{
+        runId: "demo-ab", source: "db", training: null,
+        ab: {
+          startedAtMs: 1795597200000, experimentId: "demo-ab", result: "pending",
+          start: "2026-11-01T00:00:00Z", end: "2026-11-25T00:00:00Z",
+          aSessions: 24, bSessions: 27, aPurchases: null, bPurchases: null,
+          aPurchaseRate: null, bPurchaseRate: null, purchaseLift: null,
+          purchaseLiftCiLow: null, purchaseLiftCiHigh: null,
+        },
+      }]
+      : [{
+        runId: "demo-training", source: "synthetic",
+        training: demoMlflowTraining,
+        ab: null,
+      }];
+    return { status: "ready", nextPageToken: null, runs };
+  }
   if (url.pathname === "/ops/experiments")
     return {
       arPaletteMode: "legacy",

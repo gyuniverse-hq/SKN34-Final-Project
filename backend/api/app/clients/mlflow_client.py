@@ -1,9 +1,12 @@
-"""Publish an AR pipeline report to the configured MLflow Tracking server."""
+"""Read and publish results on the configured MLflow Tracking server."""
 
+import asyncio
 import logging
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+
+import httpx
 
 logger = logging.getLogger(__name__)
 
@@ -60,3 +63,84 @@ def publish_run(
             logger.warning("Could not mark MLflow run %s failed (%s)", run_id, type(error).__name__)
         raise
     return run_id
+
+
+async def _find_experiment(client: httpx.AsyncClient, name: str) -> str | None:
+    response = await client.get(
+        "api/2.0/mlflow/experiments/get-by-name", params={"experiment_name": name}
+    )
+    if (
+        response.status_code == 404
+        and response.json().get("error_code") == "RESOURCE_DOES_NOT_EXIST"
+    ):
+        return None
+    response.raise_for_status()
+    return response.json()["experiment"]["experiment_id"]
+
+
+async def _search_runs(
+    client, experiment_ids, stage, source=None, *, limit=1, page_token=None
+) -> tuple[list[dict], str | None]:
+    if not experiment_ids:
+        return [], None
+    conditions = [f"tags.`ar.stage` = '{stage}'", "attributes.status = 'FINISHED'"]
+    if source:
+        conditions.append(f"tags.`ar.data_source` = '{source}'")
+    response = await client.post(
+        "api/2.0/mlflow/runs/search",
+        json={
+            "experiment_ids": experiment_ids,
+            "filter": " AND ".join(conditions),
+            "order_by": ["attributes.start_time DESC"],
+            "max_results": limit,
+            **({"page_token": page_token} if page_token else {}),
+        },
+    )
+    response.raise_for_status()
+    body = response.json()
+    return body.get("runs", []), body.get("next_page_token") or None
+
+
+async def latest_ar_runs(
+    uri: str, experiment_name: str
+) -> tuple[dict | None, dict | None, dict | None]:
+    async with httpx.AsyncClient(base_url=uri, timeout=3.0, trust_env=False) as client:
+        primary_id, smoke_id = await asyncio.gather(
+            _find_experiment(client, experiment_name),
+            _find_experiment(client, f"{experiment_name}-smoke"),
+        )
+        primary_ids = [primary_id] if primary_id is not None else []
+        synthetic_ids = [value for value in (primary_id, smoke_id) if value is not None]
+        (training, _), (synthetic, _), (ab, _) = await asyncio.gather(
+            _search_runs(client, primary_ids, "train", "db"),
+            _search_runs(client, synthetic_ids, "train", "synthetic"),
+            _search_runs(client, primary_ids, "experiment", "db"),
+        )
+        return (
+            training[0] if training else None,
+            synthetic[0] if synthetic else None,
+            ab[0] if ab else None,
+        )
+
+
+async def ar_run_history(
+    uri: str, experiment_name: str, stage: str, page_token: str | None
+) -> tuple[list[dict], str | None]:
+    async with httpx.AsyncClient(base_url=uri, timeout=3.0, trust_env=False) as client:
+        if stage == "train":
+            experiments = await asyncio.gather(
+                _find_experiment(client, experiment_name),
+                _find_experiment(client, f"{experiment_name}-smoke"),
+            )
+            source = None
+        else:
+            experiments = [await _find_experiment(client, experiment_name)]
+            source = "db"
+        return await _search_runs(
+            client,
+            [value for value in experiments if value is not None],
+            stage,
+            source,
+            limit=10,
+            page_token=page_token,
+        )

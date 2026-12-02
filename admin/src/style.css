@@ -553,6 +553,35 @@ pre {
 .panel.mlflow-panel {
   margin-top: 12px;
 }
+
+.mlflow-history {
+  border-top: 1px solid #e9e3e5;
+  margin-top: 1rem;
+  padding-top: 1rem;
+}
+.mlflow-history button[aria-pressed="true"] {
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: .22em;
+}
+.mlflow-run {
+  margin-block: .5rem;
+}
+.mlflow-run-summary {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .35rem .7rem;
+  padding-block: .25rem;
+}
+.mlflow-run-id {
+  overflow-wrap: anywhere;
+}
+.mlflow-score-table caption {
+  text-align: left;
+  padding-block: .6rem;
+  font-weight: 600;
+}
 .mlflow-panel-head {
   display: flex;
   align-items: center;
