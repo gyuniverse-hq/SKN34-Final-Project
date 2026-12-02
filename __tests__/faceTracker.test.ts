@@ -44,6 +44,7 @@ function renderHarness() {
     const envEvaluate = () => {}, maybeLockWhiteBalance = () => {}, measureLipThickness = () => {}, measureLipEdge = () => {}, updateHud = () => {};
     const hudOn = false, guide = null;
     let renderErrors = 0, renderErrLast = '';   // the render's catch records the error it used to swallow
+    let segLightN = 0, segLightPerSec = 0;
     const console = { error: () => {} };
     ${messaging}
     ${frame}
@@ -391,7 +392,7 @@ describe('face tracker page', () => {
     expect(script).toContain('lobe = mix(lobe, envLobe, envW);');
     expect(script).toContain('float peakness = mix(max(sharpK, sharpF), envPeak, envW);');
     expect(script).toContain('uniform vec4 uEnvGloss;');
-    expect(script).toContain("const EYE_HUD_BUILD = '1125-lip-3ce-murmuring';");
+    expect(script).toContain("const EYE_HUD_BUILD = '1202-perf-seg-cool';");
     expect(script).toContain('float browHair = browA *');
     expect(script).toContain('lookSkinMinFps: 10');
     expect(script).toContain('lookSkinGate');
@@ -1127,7 +1128,7 @@ describe('face tracker page', () => {
       let closed = false;
       const mouthClosed = () => closed;
       const light = { lipRed: 0.5, skinRed: 0.1, lipMeanLum: 0.1 };
-      const video = {};
+      const video = {}, frameSrc = null;
       // Camera: lip red up to 0.1 of the thickness past each inner point, white teeth between.
       const edgeCrop = { width: 0, height: 0 };
       const edgeCropCtx = { drawImage() {}, getImageData: () => {
