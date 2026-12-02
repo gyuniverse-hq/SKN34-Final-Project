@@ -16,6 +16,9 @@ export const iosAppStoreUrl =
 export const playStoreUrl =
   (import.meta.env.VITE_PLAY_STORE_URL as string) ||
   "https://play.google.com/store/search?q=VISHUE&c=apps";
+/** B2B AR widget inquiry inbox (mailto target for the partner form). */
+export const partnerInquiryEmail =
+  (import.meta.env.VITE_PARTNER_INQUIRY_EMAIL as string) || "partners@vishue.app";
 
 
 export const supabase = url && key ? createClient(url, key) : null;
