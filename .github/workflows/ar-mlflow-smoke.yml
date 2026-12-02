@@ -43,15 +43,16 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: backend/api/uv.lock
-      - name: Generate and train on synthetic data
+      - name: Build and run the EKS training image
         run: |
-          work_dir="$(mktemp -d "$RUNNER_TEMP/ar-mlflow.XXXXXX")"
-          trap 'rm -rf -- "$work_dir"' EXIT
-          uv run --locked --group recommendation --group tracking python -m app.jobs.ar_palette_ml \
-            synthetic --output "$work_dir/dataset.json"
-          uv run --locked --group recommendation --group tracking python -m app.jobs.ar_palette_ml \
-            train --dataset "$work_dir/dataset.json" --output "$work_dir/bundle" \
-            --code-revision "$GITHUB_SHA"
+          docker build -t ar-mlflow-training-smoke .
+          docker run --rm --network host --read-only --tmpfs /tmp:rw,size=128m \
+            --cpus 1 --memory 1g --workdir /tmp -e PYTHONPATH=/app \
+            -e MLFLOW_TRACKING_URI -e MLFLOW_EXPERIMENT_NAME --entrypoint /bin/sh \
+            ar-mlflow-training-smoke -ec '
+              python -m app.jobs.ar_palette_ml synthetic --output /tmp/dataset.json
+              python -m app.jobs.ar_palette_ml train --dataset /tmp/dataset.json --output /tmp/bundle
+            '
       - name: Verify stored runs and model bundle
         run: |
           uv run --locked --group recommendation --group tracking python - <<'PY'
