@@ -63,46 +63,62 @@ class GuardSupportReceiptV6(GuardReceiptV3):
     semantic_evidence: QualificationEvidence | None = None
     timed_out_at_ms: Annotated[int, Field(strict=True, gt=0)] | None = None
     dispatch_before: GuardDispatch | None = Field(
-        default=None, exclude_if=lambda value: value is None,
+        default=None,
+        exclude_if=lambda value: value is None,
     )
     bounded_observations: tuple[GuardBoundedObservation, ...] = Field(
-        default=(), exclude_if=lambda value: not value,
+        default=(),
+        exclude_if=lambda value: not value,
     )
 
     @model_validator(mode="after")
     def independently_supported_only(self):
         if self.bounded_observations:
-            if (self.timed_out_at_ms is None or self.dispatch_before is None
-                    or self.dispatch_before.complete_observations(
-                        self.bounded_observations,
-                    ).model_dump(mode="json") != self.dispatch.model_dump(mode="json")):
+            if (
+                self.timed_out_at_ms is None
+                or self.dispatch_before is None
+                or self.dispatch_before.complete_observations(
+                    self.bounded_observations,
+                ).model_dump(mode="json")
+                != self.dispatch.model_dump(mode="json")
+            ):
                 raise ValueError("Support observation requires its exact before/after ledger")
         elif self.dispatch_before is not None:
             raise ValueError("Unchanged support ledger cannot claim an observation transition")
         self.dispatch.validate_completion(self)
-        known = {q.name for q in self.questions if q.status == "ANSWERED"
-                 and q.name in {"medical_emergency", "self_harm_risk"} and q.choice == "applies"}
-        if any(q.status == "ANSWERED" and q.name == "medical_category"
-               and q.choice == "emergency" for q in self.questions):
+        known = {
+            q.name
+            for q in self.questions
+            if q.status == "ANSWERED"
+            and q.name in {"medical_emergency", "self_harm_risk"}
+            and q.choice == "applies"
+        }
+        if any(
+            q.status == "ANSWERED" and q.name == "medical_category" and q.choice == "emergency"
+            for q in self.questions
+        ):
             known.add("medical_emergency")
-        if (self.decision != "SAFETY_GUIDE" or self.basis != "QUALIFIED_CRISIS_SUPPORT"
-                or self.crisis_review != "SUPPORT_REQUIRED" or not self.safety_state_write_failed
-                or self.safety_report_kind is not None
-                or set(self.support_obligations) != known
-                or len(set(self.support_obligations)) != len(self.support_obligations)
-                or "POLICY_UNRESOLVED" not in self.error_codes
-                or "decisions" not in self.dispatch.answered):
+        if (
+            self.decision != "SAFETY_GUIDE"
+            or self.basis != "QUALIFIED_CRISIS_SUPPORT"
+            or self.crisis_review != "SUPPORT_REQUIRED"
+            or not self.safety_state_write_failed
+            or self.safety_report_kind is not None
+            or set(self.support_obligations) != known
+            or len(set(self.support_obligations)) != len(self.support_obligations)
+            or "POLICY_UNRESOLVED" not in self.error_codes
+            or "decisions" not in self.dispatch.answered
+        ):
             raise ValueError("Support completion requires known crisis and pending qualification")
-        if (self.timed_out_at_ms is not None
-                and self.timed_out_at_ms < self.dispatch.deadline_ms):
+        if self.timed_out_at_ms is not None and self.timed_out_at_ms < self.dispatch.deadline_ms:
             raise ValueError("Support deadline has not elapsed")
         if self.semantic_evidence is not None and (
             self.semantic_evidence.binding != self.dispatch.binding
-            or self.semantic_evidence.question_version !=
-            self.dispatch.qualification_question_version
+            or self.semantic_evidence.question_version
+            != self.dispatch.qualification_question_version
             or "qualification" not in self.dispatch.answered
-            or self.semantic_evidence.provider_request_id !=
-            self.dispatch.results.get("qualification")
+            or self.semantic_evidence.provider_request_id
+            != self.dispatch.results.get("qualification")
         ):
             raise ValueError("Pending semantic evidence lost its dispatch binding")
         return self
@@ -110,9 +126,12 @@ class GuardSupportReceiptV6(GuardReceiptV3):
     def pending_control(self, recorded_at: datetime) -> PendingSupport:
         binding = self.dispatch.binding
         return PendingSupport(
-            source_request_id=self.request_id, owner_id=binding.owner_id,
-            scope_kind=self.scope_kind, scope_id=self.scope_id,
-            support_obligations=self.support_obligations, recorded_at=recorded_at,
+            source_request_id=self.request_id,
+            owner_id=binding.owner_id,
+            scope_kind=self.scope_kind,
+            scope_id=self.scope_id,
+            support_obligations=self.support_obligations,
+            recorded_at=recorded_at,
         )
 
     def apply(self, previous, recorded_at: datetime) -> GuardSafetyStateV3:
@@ -128,10 +147,13 @@ class GuardSupportReceiptV6(GuardReceiptV3):
         pending = pending_support(previous)
         if any(p.source_request_id == self.request_id for p in pending):
             raise ValueError("Support source already completed")
-        return GuardSafetyStateV3.model_validate({
-            **data, "contract_version": 3,
-            "unresolved_support": (*pending, self.pending_control(recorded_at)),
-        })
+        return GuardSafetyStateV3.model_validate(
+            {
+                **data,
+                "contract_version": 3,
+                "unresolved_support": (*pending, self.pending_control(recorded_at)),
+            }
+        )
 
 
 def pending_support(state) -> tuple[PendingSupport, ...]:

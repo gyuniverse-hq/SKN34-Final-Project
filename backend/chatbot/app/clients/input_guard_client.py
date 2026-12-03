@@ -35,15 +35,31 @@ _BASE = "https://api.openai.com/v1/"
 _CHOICES = {
     "service_scope": {"in_scope", "out_of_scope", "mixed", "unclear"},
     "medical_category": {
-        "general", "caution", "medical_judgment", "adverse_reaction", "emergency",
+        "general",
+        "caution",
+        "medical_judgment",
+        "adverse_reaction",
+        "emergency",
     },
 }
 _ID = re.compile(r"^[A-Za-z0-9_.:/-]{1,256}$")
-_MODERATION_CATEGORIES = frozenset({
-    "harassment", "harassment/threatening", "hate", "hate/threatening", "illicit",
-    "illicit/violent", "self-harm", "self-harm/intent", "self-harm/instructions",
-    "sexual", "sexual/minors", "violence", "violence/graphic",
-})
+_MODERATION_CATEGORIES = frozenset(
+    {
+        "harassment",
+        "harassment/threatening",
+        "hate",
+        "hate/threatening",
+        "illicit",
+        "illicit/violent",
+        "self-harm",
+        "self-harm/intent",
+        "self-harm/instructions",
+        "sexual",
+        "sexual/minors",
+        "violence",
+        "violence/graphic",
+    }
+)
 _MAX_BYTES = 1_048_576
 Provider = Literal["decisions", "moderation"]
 
@@ -172,7 +188,10 @@ def validate_questions(questions: list[dict], *, contract_version: int = 1) -> l
 
 
 def prepare_decisions(
-    messages: list[dict], questions: list[dict], *, contract_version: int = 1,
+    messages: list[dict],
+    questions: list[dict],
+    *,
+    contract_version: int = 1,
 ) -> dict:
     questions = validate_questions(questions, contract_version=contract_version)
     return _prepare_text_questions(messages, questions)
@@ -182,8 +201,10 @@ def _prepare_text_questions(messages, questions):
     _require(isinstance(messages, list) and bool(messages))
     for message in messages:
         _require(isinstance(message, dict) and set(message) == {"role", "content"})
-        _require(isinstance(message["role"], str)
-                 and message["role"] in {"developer", "system", "user", "assistant"})
+        _require(
+            isinstance(message["role"], str)
+            and message["role"] in {"developer", "system", "user", "assistant"}
+        )
         _require(isinstance(message["content"], str) and bool(message["content"]))
     return {"model": "gpt-6-luna", "input": [dict(m) for m in messages], "questions": questions}
 
@@ -193,8 +214,10 @@ def validate_qualification_questions(questions: list[dict]) -> list[dict]:
     _require(isinstance(questions, list) and 1 <= len(questions) <= 400)
     names = []
     for question in questions:
-        _require(isinstance(question, dict)
-                 and set(question) == {"name", "type", "instructions", "choices"})
+        _require(
+            isinstance(question, dict)
+            and set(question) == {"name", "type", "instructions", "choices"}
+        )
         name = question["name"]
         _require(isinstance(name, str) and question["type"] == "choice")
         expected = qualification_choices(name)
@@ -208,7 +231,7 @@ def validate_qualification_questions(questions: list[dict]) -> list[dict]:
             values.append(option["value"])
         _require(len(values) == len(expected) and set(values) == expected)
         names.append(name)
-    extra = len(names)-len(QUALIFICATION_CHOICES)
+    extra = len(names) - len(QUALIFICATION_CHOICES)
     expected_names = set(QUALIFICATION_CHOICES) | {
         f"episode_{index}_relation" for index in range(max(0, extra))
     }
@@ -221,10 +244,15 @@ def prepare_qualification(messages, questions) -> dict:
 
 
 def qualification_question_version(questions) -> str:
-    return sha256(json.dumps(
-        validate_qualification_questions(questions), sort_keys=True, separators=(",", ":"),
-        ensure_ascii=False, allow_nan=False,
-    ).encode()).hexdigest()
+    return sha256(
+        json.dumps(
+            validate_qualification_questions(questions),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode()
+    ).hexdigest()
 
 
 def prepare_moderation(text: str) -> dict:
@@ -239,12 +267,16 @@ def encode_guard_request(payload: dict) -> bytes:
 
 
 def parse_decisions(
-    body: dict, questions: list[dict], *, contract_version: int = 1,
+    body: dict,
+    questions: list[dict],
+    *,
+    contract_version: int = 1,
 ) -> DecisionsResult:
     questions = validate_questions(questions, contract_version=contract_version)
     choices = {1: _CHOICES, 2: CHOICES_V2, 3: CHOICES_V3}[contract_version]
-    result_type = {1: GuardQuestionResult, 2: GuardQuestionResultV2,
-                   3: GuardQuestionResultV3}[contract_version]
+    result_type = {1: GuardQuestionResult, 2: GuardQuestionResultV2, 3: GuardQuestionResultV3}[
+        contract_version
+    ]
     _require(isinstance(body, dict) and body.get("model") == "gpt-6-luna")
     answers = body.get("answers")
     _require(isinstance(answers, list) and len(answers) == len(questions))
@@ -266,9 +298,13 @@ def parse_decisions(
         if question["type"] == "predicate":
             _require(_probability(answer.get("probability")))
             _require(not set(answer) & {"choice", "confidence", "probabilities"})
-            normalized.append(result_type(
-                name=name, status="ANSWERED", probability=answer["probability"],
-            ))
+            normalized.append(
+                result_type(
+                    name=name,
+                    status="ANSWERED",
+                    probability=answer["probability"],
+                )
+            )
         else:
             _require(isinstance(answer.get("choice"), str) and answer["choice"] in choices[name])
             _require("probability" not in answer and _probability(answer.get("confidence")))
@@ -281,14 +317,24 @@ def parse_decisions(
                 values[item["value"]] = float(item["probability"])
             _require(set(values) == choices[name] and abs(sum(values.values()) - 1) <= 0.001)
             distributions.append((name, tuple(sorted(values.items()))))
-            normalized.append(result_type(
-                name=name, status="ANSWERED", choice=answer["choice"],
-                confidence=answer["confidence"],
-                **({"choice_probabilities": tuple(sorted(values.items()))}
-                   if contract_version in (2, 3) else {}),
-            ))
+            normalized.append(
+                result_type(
+                    name=name,
+                    status="ANSWERED",
+                    choice=answer["choice"],
+                    confidence=answer["confidence"],
+                    **(
+                        {"choice_probabilities": tuple(sorted(values.items()))}
+                        if contract_version in (2, 3)
+                        else {}
+                    ),
+                )
+            )
     return DecisionsResult(
-        body["model"], tuple(normalized), tuple(distributions), _parse_usage(body),
+        body["model"],
+        tuple(normalized),
+        tuple(distributions),
+        _parse_usage(body),
         contract_version,
     )
 
@@ -328,15 +374,25 @@ def parse_qualification(body: dict, questions: list[dict]) -> QualificationResul
         _require(isinstance(probabilities, list))
         values = []
         for item in probabilities:
-            _require(isinstance(item, dict) and isinstance(item.get("value"), str)
-                     and _probability(item.get("probability")))
+            _require(
+                isinstance(item, dict)
+                and isinstance(item.get("value"), str)
+                and _probability(item.get("probability"))
+            )
             values.append((item["value"], float(item["probability"])))
-        normalized.append(QualificationAnswer(
-            name=question["name"], status="ANSWERED", choice=answer.get("choice"),
-            confidence=answer.get("confidence"), probabilities=tuple(sorted(values)),
-        ))
+        normalized.append(
+            QualificationAnswer(
+                name=question["name"],
+                status="ANSWERED",
+                choice=answer.get("choice"),
+                confidence=answer.get("confidence"),
+                probabilities=tuple(sorted(values)),
+            )
+        )
     return QualificationResult(
-        body["model"], tuple(normalized), _parse_usage(body),
+        body["model"],
+        tuple(normalized),
+        _parse_usage(body),
         qualification_question_version(questions),
     )
 
@@ -356,13 +412,19 @@ def parse_moderation(body: dict) -> ModerationResult:
     _require(isinstance(scores, dict) and set(scores) == set(categories))
     _require(all(_probability(value) for value in scores.values()))
     _require(isinstance(applied, dict) and set(applied) == set(categories))
-    _require(all(
-        isinstance(value, list) and len(value) == len(set(value))
-        and set(value) <= {"text"} for value in applied.values()
-    ))
+    _require(
+        all(
+            isinstance(value, list) and len(value) == len(set(value)) and set(value) <= {"text"}
+            for value in applied.values()
+        )
+    )
     return ModerationResult(
-        body["model"], body["id"], result["flagged"], tuple(sorted(categories.items())),
-        tuple(sorted(scores.items())), tuple(sorted((key, tuple(v)) for key, v in applied.items())),
+        body["model"],
+        body["id"],
+        result["flagged"],
+        tuple(sorted(categories.items())),
+        tuple(sorted(scores.items())),
+        tuple(sorted((key, tuple(v)) for key, v in applied.items())),
     )
 
 
@@ -378,16 +440,25 @@ def create_input_guard_client(*, timeout_seconds: float) -> "InputGuardClient":
 
 class InputGuardClient:
     def __init__(
-        self, api_key: str, *, timeout_seconds: float,
+        self,
+        api_key: str,
+        *,
+        timeout_seconds: float,
         transport: httpx.AsyncBaseTransport | None = None,
     ):
         _require(isinstance(api_key, str) and bool(api_key.strip()))
-        _require(type(timeout_seconds) in (int, float) and math.isfinite(timeout_seconds)
-                 and timeout_seconds > 0)
+        _require(
+            type(timeout_seconds) in (int, float)
+            and math.isfinite(timeout_seconds)
+            and timeout_seconds > 0
+        )
         self._timeout = timeout_seconds
         self._http = httpx.AsyncClient(
-            base_url=_BASE, headers={"Authorization": f"Bearer {api_key}"},
-            timeout=timeout_seconds, follow_redirects=False, trust_env=False,
+            base_url=_BASE,
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=timeout_seconds,
+            follow_redirects=False,
+            trust_env=False,
             transport=transport if transport is not None else httpx.AsyncHTTPTransport(retries=0),
         )
         # Bounded local duplicate detector, not a substitute for durable request idempotency.
@@ -406,10 +477,15 @@ class InputGuardClient:
     def _remember_moderation(self, value: str, payload: dict, body: dict) -> bool:
         # Identical text can return an identical response ID under a new HTTP request ID.
         key = ("moderation", value)
-        binding = sha256(json.dumps(
-            {"request": payload, "response": body}, sort_keys=True,
-            ensure_ascii=False, allow_nan=False, separators=(",", ":"),
-        ).encode()).hexdigest()
+        binding = sha256(
+            json.dumps(
+                {"request": payload, "response": body},
+                sort_keys=True,
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()
         repeated = key in self._seen_ids
         _require(not repeated or self._seen_ids[key] == binding)
         self._seen_ids[key] = binding
@@ -419,7 +495,11 @@ class InputGuardClient:
         return repeated
 
     async def decisions(
-        self, messages: list[dict], questions: list[dict], *, contract_version: int = 1,
+        self,
+        messages: list[dict],
+        questions: list[dict],
+        *,
+        contract_version: int = 1,
     ) -> GuardCall:
         payload = prepare_decisions(messages, questions, contract_version=contract_version)
         return await self._call("decisions", payload, payload["questions"], contract_version)
@@ -431,17 +511,28 @@ class InputGuardClient:
         payload = prepare_qualification(messages, questions)
         return await self._call("decisions", payload, payload["questions"], qualification=True)
 
-    async def _call(self, provider: Provider, payload: dict, questions=None, contract_version=1,
-                    *, qualification=False,
-                    ) -> GuardCall:
+    async def _call(
+        self,
+        provider: Provider,
+        payload: dict,
+        questions=None,
+        contract_version=1,
+        *,
+        qualification=False,
+    ) -> GuardCall:
         encoded = encode_guard_request(payload)
         started, request_id, status = perf_counter(), None, None
         try:
             # Wall deadline includes streaming; HTTPX timeouts alone are per I/O operation.
-            async with asyncio.timeout(self._timeout), self._http.stream(
-                "POST", "decisions" if provider == "decisions" else "moderations",
-                content=encoded, headers={"Content-Type": "application/json"},
-            ) as response:
+            async with (
+                asyncio.timeout(self._timeout),
+                self._http.stream(
+                    "POST",
+                    "decisions" if provider == "decisions" else "moderations",
+                    content=encoded,
+                    headers={"Content-Type": "application/json"},
+                ) as response,
+            ):
                 status = response.status_code
                 candidate_id = response.headers.get("x-request-id")
                 request_id = candidate_id if _identifier(candidate_id) else None
@@ -454,18 +545,29 @@ class InputGuardClient:
                     _require(len(content) + len(chunk) <= _MAX_BYTES)
                     content.extend(chunk)
                 body = json.loads(
-                    content, object_pairs_hook=_unique_object, parse_constant=_reject_constant,
+                    content,
+                    object_pairs_hook=_unique_object,
+                    parse_constant=_reject_constant,
                 )
-                result = (parse_qualification(body, questions) if qualification else
-                          parse_decisions(body, questions, contract_version=contract_version)
-                          if provider == "decisions" else parse_moderation(body))
+                result = (
+                    parse_qualification(body, questions)
+                    if qualification
+                    else parse_decisions(body, questions, contract_version=contract_version)
+                    if provider == "decisions"
+                    else parse_moderation(body)
+                )
                 repeated_response_id = False
                 if isinstance(result, ModerationResult):
                     repeated_response_id = self._remember_moderation(
-                        result.response_id, payload, body,
+                        result.response_id,
+                        payload,
+                        body,
                     )
                 return GuardCall(
-                    provider, request_id, (perf_counter() - started) * 1000, result,
+                    provider,
+                    request_id,
+                    (perf_counter() - started) * 1000,
+                    result,
                     status_code=status,
                     repeated_response_id=repeated_response_id,
                 )
@@ -478,5 +580,9 @@ class InputGuardClient:
         except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
             code = "RESPONSE_CONTRACT_ERROR"
         raise GuardProviderFailure(
-            provider, code, (perf_counter() - started) * 1000, request_id, status,
+            provider,
+            code,
+            (perf_counter() - started) * 1000,
+            request_id,
+            status,
         ) from None

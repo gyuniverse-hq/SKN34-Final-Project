@@ -36,48 +36,65 @@ class ChatSessionPreflight:
     def guard_facts(self) -> dict:
         """Observed source facts, not Catalog/AR authorization or clinical qualification.
 
-No capabilities, owner identifiers, cached answer prose, or client candidate hints.
-An expired recoverable reference is distinct from an unavailable Redis lookup.
-"""
+        No capabilities, owner identifiers, cached answer prose, or client candidate hints.
+        An expired recoverable reference is distinct from an unavailable Redis lookup.
+        """
         if self.load_error is not None or self.state is None:
-            return {"sessionStatus": "EXPIRED" if self.load_error and
-                    self.load_error.code == "chat_session_expired" else
-                    "UNAVAILABLE" if self.load_error else "NOT_PRESENT"}
+            return {
+                "sessionStatus": "EXPIRED"
+                if self.load_error and self.load_error.code == "chat_session_expired"
+                else "UNAVAILABLE"
+                if self.load_error
+                else "NOT_PRESENT"
+            }
         context, pending = self.state.context, self.state.pending_clarification
         return {
-            "sessionStatus": "AVAILABLE", "stateVersion": self.state.state_version,
+            "sessionStatus": "AVAILABLE",
+            "stateVersion": self.state.state_version,
             "candidateCount": len(context.candidate_ids),
             "scopeCount": len(context.scope_ids),
             "selectedProductPresent": context.selected_product_id is not None,
             "selectedShadePresent": bool(context.shade_selections),
             "optionScopeCount": len(context.option_scope or []),
             "filters": context.filters.model_dump(
-                mode="json", exclude_none=True,
+                mode="json",
+                exclude_none=True,
                 exclude={"query", "unsupported_conditions", "ingredient_conditions"},
             ),
             "ingredientConditionCount": len(context.filters.ingredient_conditions),
             "pendingQuestionPresent": pending is not None,
             "pendingSlot": pending.missing_slot if pending else None,
             "catalogRevalidationRequired": bool(
-                context.candidate_ids or context.scope_ids or context.selected_product_id
-                or context.option_scope or context.shade_selections
+                context.candidate_ids
+                or context.scope_ids
+                or context.selected_product_id
+                or context.option_scope
+                or context.shade_selections
             ),
         }
 
 
 def chat_request_identity(incoming, owner):
     ref = incoming.chat_context.session if incoming.chat_context else None
-    fingerprint = sha256(json.dumps(
-        incoming.model_dump(mode="json"), sort_keys=True, separators=(",", ":"),
-    ).encode()).hexdigest()
+    fingerprint = sha256(
+        json.dumps(
+            incoming.model_dump(mode="json"),
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
     request_id = incoming.request_id or uuid5(
-        NAMESPACE_URL, f"{owner}:{ref.session_id if ref else 'bootstrap'}:{fingerprint}",
+        NAMESPACE_URL,
+        f"{owner}:{ref.session_id if ref else 'bootstrap'}:{fingerprint}",
     )
     return request_id, fingerprint
 
 
 async def read_chat_session(
-    incoming: ChatRequest, owner: str | None, repo: ChatSessionRepository, *,
+    incoming: ChatRequest,
+    owner: str | None,
+    repo: ChatSessionRepository,
+    *,
     owner_access=legacy_owner_access,
 ) -> ChatSessionPreflight:
     """Preserve legacy replay/version/fallback semantics and existing owner controls."""
@@ -101,15 +118,20 @@ async def read_chat_session(
             async with owner_access(owner_id):
                 state = await repo.load(owner, ref, conversation_id=conversation_id)
             if (
-                incoming._memory_epoch is not None and state.memory_epoch != incoming._memory_epoch
+                incoming._memory_epoch is not None
+                and state.memory_epoch != incoming._memory_epoch
                 and (state.memory_epoch is not None or incoming._memory_epoch != 0)
             ):
                 raise ApiError(410, "Chat session expired", "chat_session_expired")
-            if (incoming._memory_generation is not None
-                    and state.memory_generation != incoming._memory_generation):
+            if (
+                incoming._memory_generation is not None
+                and state.memory_generation != incoming._memory_generation
+            ):
                 legacy_empty = {sha256(b"enabled:").hexdigest(), sha256(b"disabled").hexdigest()}
-                if (state.memory_generation is not None
-                        or incoming._memory_generation not in legacy_empty):
+                if (
+                    state.memory_generation is not None
+                    or incoming._memory_generation not in legacy_empty
+                ):
                     raise ApiError(410, "Chat session expired", "chat_session_expired")
         except ApiError as exc:
             if exc.code == "chat_session_expired" and incoming._g7_execution is not None:
@@ -128,12 +150,23 @@ async def read_chat_session(
                 if state.last_fingerprint != fingerprint:
                     raise ApiError(409, "Request ID content changed", "chat_request_conflict")
                 return ChatSessionPreflight(
-                    owner_id, conversation_id, request_id, fingerprint,
-                    ref, state, load_error, True,
+                    owner_id,
+                    conversation_id,
+                    request_id,
+                    fingerprint,
+                    ref,
+                    state,
+                    load_error,
+                    True,
                 )
-            if (ref.state_version != state.state_version
-                    or ref.result_set_id != state.result_set_id):
+            if ref.state_version != state.state_version or ref.result_set_id != state.result_set_id:
                 raise ApiError(409, "Chat result set changed", "chat_session_conflict")
     return ChatSessionPreflight(
-        owner_id, conversation_id, request_id, fingerprint, ref, state, load_error,
+        owner_id,
+        conversation_id,
+        request_id,
+        fingerprint,
+        ref,
+        state,
+        load_error,
     )

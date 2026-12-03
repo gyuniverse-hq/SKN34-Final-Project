@@ -21,8 +21,9 @@ from app.services.input_guard_service import InputGuardService
 _RESOURCES = Path(__file__).resolve().parents[1] / "resources"
 _CONTRACT_HASHES = {
     "input_guard_main.json": "30a3101a670c335b38365bbbe5c40621c1ea4809d50efa0dc4f63a6b292857e4",
-    "input_guard_qualification.json":
-        "dd6f3ad8234c541ec7787943ea80ac899f30ee2bb0a6b44eaca2b9b7f882128f",
+    "input_guard_qualification.json": (
+        "dd6f3ad8234c541ec7787943ea80ac899f30ee2bb0a6b44eaca2b9b7f882128f"
+    ),
 }
 POLICY_VERSION = "input-guard-98-99-v1"
 
@@ -35,7 +36,8 @@ def runtime_signature(settings):
     if not enabled:
         return (False,)
     return (
-        True, getattr(settings, "input_guard_api_key", None),
+        True,
+        getattr(settings, "input_guard_api_key", None),
         getattr(settings, "input_guard_provider_timeout_seconds", None),
         getattr(settings, "input_guard_inspection_seconds", None),
         getattr(settings, "input_guard_parent_seconds", None),
@@ -51,9 +53,14 @@ def _contracts():
         values.append(json.loads(raw))
     main, candidate = values
     main = validate_questions(main, contract_version=3)
-    version = sha256(json.dumps(
-        main, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
-    ).encode()).hexdigest()
+    version = sha256(
+        json.dumps(
+            main,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode()
+    ).hexdigest()
     if qualification_main_version(candidate) != version:
         raise ValueError("Input Guard question versions differ")
     qualification_questions(candidate, ())
@@ -67,21 +74,28 @@ async def build_input_guard_gateway() -> InputGuardGateway | None:
         if signature == (False,):
             return None
         _, secret, provider, inspection, parent = signature
-        if (secret is None or not len(secret)
-                or any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0
-                       for value in (provider, inspection, parent))
-                or not provider <= inspection < parent):
+        if (
+            secret is None
+            or not len(secret)
+            or any(
+                type(value) not in (int, float) or not math.isfinite(value) or value <= 0
+                for value in (provider, inspection, parent)
+            )
+            or not provider <= inspection < parent
+        ):
             raise ValueError("Explicit bounded Input Guard settings required")
         sessions = get_chat_sessions()
         sessions.available()
-        if (type(sessions.ttl_seconds) is not int
-                or not parent < sessions.ttl_seconds <= 600):
+        if type(sessions.ttl_seconds) is not int or not parent < sessions.ttl_seconds <= 600:
             raise ValueError("Input Guard parent must fit existing session retention")
         main, candidate = _contracts()
         client = create_input_guard_client(timeout_seconds=provider)
         engine = InputGuardService(client, main, policy_version=POLICY_VERSION, contract_version=3)
         return InputGuardGateway(
-            engine, candidate, inspection_seconds=inspection, parent_seconds=parent,
+            engine,
+            candidate,
+            inspection_seconds=inspection,
+            parent_seconds=parent,
         )
     except BaseException as exc:
         if client is not None:
@@ -97,15 +111,19 @@ def get_input_guard_gateway(request: Request) -> InputGuardGateway | None:
         current = runtime_signature(get_settings())
     except ValueError:
         raise ApiError(
-            503, "Chat is temporarily unavailable", "guard_runtime_unavailable",
+            503,
+            "Chat is temporarily unavailable",
+            "guard_runtime_unavailable",
         ) from None
     if not getattr(state, "input_guard_initialized", False):
         if current == (False,):
             return None
         raise ApiError(503, "Chat is temporarily unavailable", "guard_runtime_unavailable")
     gateway = getattr(state, "input_guard_gateway", None)
-    if (current != state.input_guard_signature
-            or (current != (False,) and not isinstance(gateway, InputGuardGateway))
-            or (current == (False,) and gateway is not None)):
+    if (
+        current != state.input_guard_signature
+        or (current != (False,) and not isinstance(gateway, InputGuardGateway))
+        or (current == (False,) and gateway is not None)
+    ):
         raise ApiError(503, "Chat is temporarily unavailable", "guard_runtime_unavailable")
     return gateway

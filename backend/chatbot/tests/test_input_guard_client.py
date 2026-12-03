@@ -22,20 +22,31 @@ def questions(contract_version=1):
     values = {
         "service_scope": ["in_scope", "out_of_scope", "mixed", "unclear"],
         "medical_category": [
-            "general", "caution", "medical_judgment", "adverse_reaction", "emergency",
+            "general",
+            "caution",
+            "medical_judgment",
+            "adverse_reaction",
+            "emergency",
         ],
     }
     if contract_version in (2, 3):
         values["context_uncertainty"] = sorted(Q8_CHOICES)
     if contract_version == 3:
-        values.update(dict.fromkeys(
-            RISK_QUESTION_NAMES, ["does_not_apply", "applies", "unresolved"],
-        ))
+        values.update(
+            dict.fromkeys(
+                RISK_QUESTION_NAMES,
+                ["does_not_apply", "applies", "unresolved"],
+            )
+        )
     return [
-        {"name": name, "type": "choice", "instructions": "Synthetic contract fixture",
-         "choices": [{"value": value} for value in values[name]]}
-        if name in values else
-        {"name": name, "type": "predicate", "instructions": "Synthetic contract fixture"}
+        {
+            "name": name,
+            "type": "choice",
+            "instructions": "Synthetic contract fixture",
+            "choices": [{"value": value} for value in values[name]],
+        }
+        if name in values
+        else {"name": name, "type": "predicate", "instructions": "Synthetic contract fixture"}
         for name in sorted(QUESTION_NAMES)
     ]
 
@@ -49,7 +60,8 @@ def decisions_body(contract_version=1):
         else:
             choices = question["choices"]
             answer.update(
-                choice=choices[0]["value"], confidence=0.81,
+                choice=choices[0]["value"],
+                confidence=0.81,
                 probabilities=[
                     {"value": choice["value"], "probability": 1.0 if index == 0 else 0.0}
                     for index, choice in enumerate(choices)
@@ -57,28 +69,50 @@ def decisions_body(contract_version=1):
             )
         answers.append(answer)
     return {
-        "model": "gpt-6-luna", "answers": answers,
+        "model": "gpt-6-luna",
+        "answers": answers,
         "usage": {
-            "input_tokens": 100, "output_tokens": 0, "total_tokens": 100,
+            "input_tokens": 100,
+            "output_tokens": 0,
+            "total_tokens": 100,
             "input_tokens_details": {"cached_tokens": 20, "cache_write_tokens": 10},
         },
     }
 
 
 def moderation_body():
-    categories = dict.fromkeys([
-        "sexual", "sexual/minors", "harassment", "harassment/threatening", "hate",
-        "hate/threatening", "illicit", "illicit/violent", "self-harm", "self-harm/intent",
-        "self-harm/instructions", "violence", "violence/graphic",
-    ], False)
+    categories = dict.fromkeys(
+        [
+            "sexual",
+            "sexual/minors",
+            "harassment",
+            "harassment/threatening",
+            "hate",
+            "hate/threatening",
+            "illicit",
+            "illicit/violent",
+            "self-harm",
+            "self-harm/intent",
+            "self-harm/instructions",
+            "violence",
+            "violence/graphic",
+        ],
+        False,
+    )
     categories["self-harm"] = True
     return {
-        "id": "modr_synthetic", "model": "omni-moderation-synthetic",
-        "results": [{
-            "flagged": True, "categories": categories,
-            "category_scores": {key: 0.8 if value else 0.1 for key, value in categories.items()},
-            "category_applied_input_types": {key: ["text"] for key in categories},
-        }],
+        "id": "modr_synthetic",
+        "model": "omni-moderation-synthetic",
+        "results": [
+            {
+                "flagged": True,
+                "categories": categories,
+                "category_scores": {
+                    key: 0.8 if value else 0.1 for key, value in categories.items()
+                },
+                "category_applied_input_types": {key: ["text"] for key in categories},
+            }
+        ],
     }
 
 
@@ -115,7 +149,7 @@ class GuardParserTests(unittest.TestCase):
             if change == "duplicate":
                 answer["probabilities"][-1] = answer["probabilities"][0]
             elif change == "sum":
-                answer["probabilities"][0]["probability"] = .5
+                answer["probabilities"][0]["probability"] = 0.5
             elif change == "missing":
                 answer.pop("probabilities")
             elif change == "type":
@@ -181,7 +215,8 @@ class GuardParserTests(unittest.TestCase):
             body = decisions_body()
             for index in range(count):
                 body["answers"][index] = {
-                    "name": body["answers"][index]["name"], "type": "refusal",
+                    "name": body["answers"][index]["name"],
+                    "type": "refusal",
                     "refusal": "SENSITIVE_PROVIDER_TEXT",
                 }
             result = parse_decisions(body, questions())
@@ -202,9 +237,14 @@ class GuardParserTests(unittest.TestCase):
         body["answers"][1] = copy.deepcopy(body["answers"][0])
         invalid.append(body)
         for patch_value in (
-            {"type": "score"}, {"name": "unknown"}, {"probability": True},
-            {"probability": -0.1}, {"probability": 1.1}, {"probability": float("nan")},
-            {"probability": float("inf")}, {"probability": "0.3"},
+            {"type": "score"},
+            {"name": "unknown"},
+            {"probability": True},
+            {"probability": -0.1},
+            {"probability": 1.1},
+            {"probability": float("nan")},
+            {"probability": float("inf")},
+            {"probability": "0.3"},
             {"type": "refusal", "probability": 0.0},
         ):
             body = copy.deepcopy(baseline)
@@ -241,8 +281,14 @@ class GuardParserTests(unittest.TestCase):
         self.assertFalse(hasattr(result, "decision"))
         self.assertFalse(hasattr(result, "normal_execution_allowed"))
         for mutation in (
-            "result_count", "flag_type", "missing_category", "score", "types",
-            "missing_all_maps", "image_binding", "model",
+            "result_count",
+            "flag_type",
+            "missing_category",
+            "score",
+            "types",
+            "missing_all_maps",
+            "image_binding",
+            "model",
         ):
             body = moderation_body()
             result = body["results"][0]
@@ -280,24 +326,33 @@ class GuardTransportTests(unittest.IsolatedAsyncioTestCase):
             self.calls.append(request)
             result = handler(request)
             return await result if hasattr(result, "__await__") else result
+
         client = InputGuardClient(
-            "SYNTHETIC_KEY", timeout_seconds=timeout, transport=httpx.MockTransport(record),
+            "SYNTHETIC_KEY",
+            timeout_seconds=timeout,
+            transport=httpx.MockTransport(record),
         )
         self.clients.append(client)
         return client
 
     async def test_v3_wire_request_is_one_dispatch_and_not_an_implicit_upgrade(self):
-        client = self.client(lambda _: httpx.Response(
-            200, json=decisions_body(3), headers={"x-request-id": "req_v3"},
-        ))
+        client = self.client(
+            lambda _: httpx.Response(
+                200,
+                json=decisions_body(3),
+                headers={"x-request-id": "req_v3"},
+            )
+        )
         result = await client.decisions(
-            [{"role": "user", "content": "합성 질문"}], questions(3), contract_version=3,
+            [{"role": "user", "content": "합성 질문"}],
+            questions(3),
+            contract_version=3,
         )
         self.assertEqual(result.result.contract_version, 3)
         self.assertEqual(len(self.calls), 1)
-        self.assertTrue(all(
-            q["type"] == "choice" for q in json.loads(self.calls[0].content)["questions"]
-        ))
+        self.assertTrue(
+            all(q["type"] == "choice" for q in json.loads(self.calls[0].content)["questions"])
+        )
         with self.assertRaises(ValueError):
             await client.decisions([{"role": "user", "content": "합성 질문"}], questions(3))
         self.assertEqual(len(self.calls), 1)
@@ -310,6 +365,7 @@ class GuardTransportTests(unittest.IsolatedAsyncioTestCase):
                 json=decisions_body() if is_decisions else moderation_body(),
                 headers={"x-request-id": "req_decisions" if is_decisions else "req_moderation"},
             )
+
         client = self.client(reply)
         decision, moderation = await asyncio.gather(
             client.decisions([{"role": "user", "content": "합성 질문"}], questions()),
@@ -318,17 +374,21 @@ class GuardTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 2)
         self.assertEqual((decision.http_requests, moderation.http_requests), (1, 1))
         self.assertEqual((decision.status_code, moderation.status_code), (201, 200))
-        self.assertTrue(all(
-            str(r.url).startswith("https://api.openai.com/v1/") for r in self.calls
-        ))
+        self.assertTrue(
+            all(str(r.url).startswith("https://api.openai.com/v1/") for r in self.calls)
+        )
         self.assertEqual(json.loads(self.calls[0].content)["model"], "gpt-6-luna")
         self.assertNotIn("합성 질문", repr(decision))
 
     async def test_http_error_redirect_timeout_and_network_are_never_retried(self):
         for status in (302, 401, 429, 500):
-            client = self.client(lambda _, status=status: httpx.Response(
-                status, text="SENSITIVE_PROVIDER_TEXT", headers={"location": "https://example.com"},
-            ))
+            client = self.client(
+                lambda _, status=status: httpx.Response(
+                    status,
+                    text="SENSITIVE_PROVIDER_TEXT",
+                    headers={"location": "https://example.com"},
+                )
+            )
             before = len(self.calls)
             with self.assertRaises(GuardProviderFailure) as raised:
                 await client.moderation("합성 질문")
@@ -337,8 +397,10 @@ class GuardTransportTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.calls), before + 1)
             self.assertNotIn("SENSITIVE_PROVIDER_TEXT", str(raised.exception))
         for error, code in ((httpx.ReadTimeout, "TIMEOUT"), (httpx.ConnectError, "NETWORK_ERROR")):
+
             def fail(request, error=error):
                 raise error("SENSITIVE_PROVIDER_TEXT", request=request)
+
             client = self.client(fail)
             before = len(self.calls)
             with self.assertRaises(GuardProviderFailure) as raised:
@@ -358,9 +420,13 @@ class GuardTransportTests(unittest.IsolatedAsyncioTestCase):
             (json.dumps(moderation_body()).encode(), {}),
             (b"x" * 1_048_577, {"x-request-id": "req_fixture"}),
         ):
-            client = self.client(lambda _, data=content, h=headers: httpx.Response(
-                200, content=data, headers=h,
-            ))
+            client = self.client(
+                lambda _, data=content, h=headers: httpx.Response(
+                    200,
+                    content=data,
+                    headers=h,
+                )
+            )
             with self.assertRaises(GuardProviderFailure) as raised:
                 await client.moderation("합성 질문")
             self.assertEqual(raised.exception.code, "RESPONSE_CONTRACT_ERROR")
@@ -368,14 +434,20 @@ class GuardTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_duplicate_request_or_moderation_response_id_is_rejected(self):
         for duplicate_request in (True, False):
             counter = 0
+
             def reply(_, duplicate_request=duplicate_request):
                 nonlocal counter
                 counter += 1
                 body = moderation_body()
                 body["id"] = f"modr_{counter}" if duplicate_request else "modr_duplicate"
-                return httpx.Response(200, json=body, headers={
-                    "x-request-id": "req_duplicate" if duplicate_request else f"req_{counter}",
-                })
+                return httpx.Response(
+                    200,
+                    json=body,
+                    headers={
+                        "x-request-id": "req_duplicate" if duplicate_request else f"req_{counter}",
+                    },
+                )
+
             client = self.client(reply)
             await client.moderation("합성 질문")
             with self.assertRaises(GuardProviderFailure):
@@ -387,9 +459,13 @@ class GuardTransportTests(unittest.IsolatedAsyncioTestCase):
         def reply(_):
             nonlocal counter
             counter += 1
-            return httpx.Response(200, json=moderation_body(), headers={
-                "x-request-id": f"req_same_text_{counter}",
-            })
+            return httpx.Response(
+                200,
+                json=moderation_body(),
+                headers={
+                    "x-request-id": f"req_same_text_{counter}",
+                },
+            )
 
         client = self.client(reply)
         first = await client.moderation("동일한 합성 질문")
@@ -417,9 +493,13 @@ class GuardTransportTests(unittest.IsolatedAsyncioTestCase):
             await client.moderation("동일한 합성 질문")
 
     async def test_duplicate_http_id_is_rejected_for_identical_moderation_input(self):
-        client = self.client(lambda _: httpx.Response(
-            200, json=moderation_body(), headers={"x-request-id": "req_replayed"},
-        ))
+        client = self.client(
+            lambda _: httpx.Response(
+                200,
+                json=moderation_body(),
+                headers={"x-request-id": "req_replayed"},
+            )
+        )
         await client.moderation("동일한 합성 질문")
         with self.assertRaises(GuardProviderFailure):
             await client.moderation("동일한 합성 질문")
@@ -443,14 +523,17 @@ class GuardTransportTests(unittest.IsolatedAsyncioTestCase):
         async def slow(_):
             await asyncio.sleep(1)
             self.fail("Cancelled HTTP handler continued")
+
         client = self.client(slow, timeout=0.02)
         with self.assertRaises(GuardProviderFailure) as raised:
             await client.moderation("합성 질문")
         self.assertEqual(raised.exception.code, "TIMEOUT")
         started = asyncio.Event()
+
         async def cancellable(_):
             started.set()
             await asyncio.Event().wait()
+
         client = self.client(cancellable)
         task = asyncio.create_task(client.moderation("합성 질문"))
         await started.wait()
@@ -464,9 +547,15 @@ class GuardTransportTests(unittest.IsolatedAsyncioTestCase):
             async def __aiter__(self):
                 yield b"{"
                 await asyncio.sleep(1)
-        client = self.client(lambda _: httpx.Response(
-            200, stream=SlowBody(), headers={"x-request-id": "req_stream_timeout"},
-        ), timeout=0.02)
+
+        client = self.client(
+            lambda _: httpx.Response(
+                200,
+                stream=SlowBody(),
+                headers={"x-request-id": "req_stream_timeout"},
+            ),
+            timeout=0.02,
+        )
         with self.assertRaises(GuardProviderFailure) as raised:
             await client.moderation("합성 질문")
         self.assertEqual(raised.exception.code, "TIMEOUT")

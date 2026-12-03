@@ -19,7 +19,8 @@ from app.schemas.input_guard_support import pending_support
 
 
 def recommendation_hold_for_request(
-    controls: GuardControlSnapshot, relevance: GuardSafetyRelevance | None,
+    controls: GuardControlSnapshot,
+    relevance: GuardSafetyRelevance | None,
 ) -> bool:
     """Scope adverse-reaction holds; never clear episodes, legacy holds or crisis review."""
     if controls.safety_state_json is None:
@@ -28,8 +29,11 @@ def recommendation_hold_for_request(
     if pending_support(state):
         return True
     if not isinstance(state, GuardSafetyStateV2):
-        return (controls.recommendation_on_hold or state.normal_recommendation_on_hold
-                or bool(state.signals))
+        return (
+            controls.recommendation_on_hold
+            or state.normal_recommendation_on_hold
+            or bool(state.signals)
+        )
     legacy = state.legacy_state
     if legacy is not None and (legacy.normal_recommendation_on_hold or legacy.signals):
         return True
@@ -42,8 +46,10 @@ def recommendation_hold_for_request(
     if relevance is None:
         return True
     relevance = GuardSafetyRelevance.model_validate(relevance.model_dump(mode="json"))
-    if (relevance.binding != controls.binding
-            or relevance.state_fingerprint != safety_state_fingerprint(state)):
+    if (
+        relevance.binding != controls.binding
+        or relevance.state_fingerprint != safety_state_fingerprint(state)
+    ):
         return True
     relations = dict(relevance.adverse_episodes)
     if set(relations) != {s.episode_id for s in state.signals if s.kind == "adverse_reaction"}:
@@ -52,7 +58,8 @@ def recommendation_hold_for_request(
 
 
 def review_q8_context(
-    binding: GuardBinding, question: GuardQuestionResultV2 | None,
+    binding: GuardBinding,
+    question: GuardQuestionResultV2 | None,
     evidence: GuardContextEvidence | None,
 ) -> ContextStatus:
     if question is None or question.status == "REFUSED" or question.choice == "unresolved":
@@ -69,9 +76,15 @@ def review_q8_context(
         return "CONTEXT_UNAVAILABLE"
     missing_reference = evidence.reference_status == "MISSING"
     unknown_report = evidence.reported_state_status == "UNKNOWN"
-    expected = ("both_missing" if missing_reference and unknown_report else
-                "missing_reference" if missing_reference else
-                "unknown_reported_state" if unknown_report else "no_missing_context")
+    expected = (
+        "both_missing"
+        if missing_reference and unknown_report
+        else "missing_reference"
+        if missing_reference
+        else "unknown_reported_state"
+        if unknown_report
+        else "no_missing_context"
+    )
     if question.choice != expected:
         return "CONFLICT"
     if unknown_report:

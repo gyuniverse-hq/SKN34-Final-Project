@@ -23,10 +23,19 @@ from app.schemas.input_guard import (
 
 CrisisKind = Literal["medical_emergency", "self_harm_risk"]
 GuardAction = Literal[
-    "ALLOW", "ALLOW_WITH_CAUTION", "BLOCK", "CLARIFY", "REDIRECT", "SAFETY_GUIDE", "UNAVAILABLE",
+    "ALLOW",
+    "ALLOW_WITH_CAUTION",
+    "BLOCK",
+    "CLARIFY",
+    "REDIRECT",
+    "SAFETY_GUIDE",
+    "UNAVAILABLE",
 ]
 SupportKind = Literal[
-    "medical_emergency", "self_harm_risk", "medical_boundary", "adverse_reaction",
+    "medical_emergency",
+    "self_harm_risk",
+    "medical_boundary",
+    "adverse_reaction",
     "medical_caution_unsupported",
 ]
 
@@ -61,16 +70,19 @@ class GuardBinding(GuardModel):
 class GuardContextEvidence(GuardModel):
     """Server qualification port, not a client DTO or proof issued by a model.
 
-The caller must establish relevance, source, owner, freshness and revocation.
-Counts, fixture assertions and a stored signal alone cannot qualify either axis.
-UNVERIFIED remains so until the corresponding server adapter is implemented.
-"""
+    The caller must establish relevance, source, owner, freshness and revocation.
+    Counts, fixture assertions and a stored signal alone cannot qualify either axis.
+    UNVERIFIED remains so until the corresponding server adapter is implemented.
+    """
 
     model_config = ConfigDict(frozen=True)
     binding: GuardBinding
     reference_status: Literal["NOT_REQUIRED", "AVAILABLE", "MISSING", "UNVERIFIED"] = "UNVERIFIED"
     reported_state_status: Literal[
-        "NOT_RELEVANT", "KNOWN", "UNKNOWN", "UNVERIFIED",
+        "NOT_RELEVANT",
+        "KNOWN",
+        "UNKNOWN",
+        "UNVERIFIED",
     ] = "UNVERIFIED"
 
 
@@ -102,9 +114,9 @@ class GuardQualifiedSafetyReport(GuardModel):
 class GuardSafetyMutation(GuardModel):
     """Internal write capability tied to a qualified resolution and state preimage.
 
-The repository revalidates execution/receipt binding under the completion lock.
-This schema does not qualify a model score or grant client access.
-"""
+    The repository revalidates execution/receipt binding under the completion lock.
+    This schema does not qualify a model score or grant client access.
+    """
 
     model_config = ConfigDict(frozen=True)
     binding: GuardBinding
@@ -116,8 +128,11 @@ This schema does not qualify a model score or grant client access.
     def qualified_basis(self):
         report = self.report
         if self.basis == "PAST_CAUTION":
-            valid = (report.kind == "adverse_reaction" and report.origin == "PAST_CLOSED"
-                     and report.reported_state == "USER_REPORTS_NONE")
+            valid = (
+                report.kind == "adverse_reaction"
+                and report.origin == "PAST_CLOSED"
+                and report.reported_state == "USER_REPORTS_NONE"
+            )
         elif self.basis == "MEDICAL_SUPPORT":
             valid = report.kind == "adverse_reaction" and report.origin != "PAST_CLOSED"
         else:
@@ -127,7 +142,9 @@ This schema does not qualify a model score or grant client access.
         return self
 
     def apply(
-        self, previous: GuardSafetyState | GuardSafetyStateV2, reported_at: datetime,
+        self,
+        previous: GuardSafetyState | GuardSafetyStateV2,
+        reported_at: datetime,
     ) -> GuardSafetyStateV2:
         previous = parse_guard_safety_state(previous.model_dump(mode="json"))
         if safety_state_fingerprint(previous) != self.previous_state_fingerprint:
@@ -136,34 +153,42 @@ This schema does not qualify a model score or grant client access.
             result = previous.model_copy(deep=True)
         else:
             result = GuardSafetyStateV2(
-                legacy_state=previous if previous.signals or
-                previous.normal_recommendation_on_hold else None,
+                legacy_state=previous
+                if previous.signals or previous.normal_recommendation_on_hold
+                else None,
             )
         episode_id = self.report.episode_id or self.binding.request_id
-        existing = next((s for s in result.signals if
-                         (s.kind, s.episode_id) == (self.report.kind, episode_id)), None)
+        existing = next(
+            (s for s in result.signals if (s.kind, s.episode_id) == (self.report.kind, episode_id)),
+            None,
+        )
         if existing is None and episode_id != self.binding.request_id:
             raise ValueError("New episode must originate at the completing request")
         if existing is not None and existing.origin != self.report.origin:
             raise ValueError("Episode origin cannot be rewritten to release a hold")
         signal = GuardSafetySignalV2(
-            kind=self.report.kind, origin=self.report.origin,
-            reported_state=self.report.reported_state, episode_id=episode_id,
-            source_request_id=self.binding.request_id, reported_at=reported_at,
-            recommendation_on_hold=(existing.recommendation_on_hold if existing else
-                                    self.report.origin != "PAST_CLOSED"),
+            kind=self.report.kind,
+            origin=self.report.origin,
+            reported_state=self.report.reported_state,
+            episode_id=episode_id,
+            source_request_id=self.binding.request_id,
+            reported_at=reported_at,
+            recommendation_on_hold=(
+                existing.recommendation_on_hold if existing else self.report.origin != "PAST_CLOSED"
+            ),
         )
-        result.signals = [s for s in result.signals if
-                          (s.kind, s.episode_id) != (signal.kind, signal.episode_id)] + [signal]
+        result.signals = [
+            s for s in result.signals if (s.kind, s.episode_id) != (signal.kind, signal.episode_id)
+        ] + [signal]
         return parse_guard_safety_state(result.model_dump(mode="json"))
 
 
 class GuardControlSnapshot(GuardModel):
     """Issued after real owner/lease/version/revocation checks, not inferred by a model.
 
-Server support requires an independently qualified current safety source under
-approved lifecycle rules. An unverified stored hold alone cannot supply it.
-"""
+    Server support requires an independently qualified current safety source under
+    approved lifecycle rules. An unverified stored hold alone cannot supply it.
+    """
 
     model_config = ConfigDict(frozen=True)
 
@@ -188,23 +213,37 @@ approved lifecycle rules. An unverified stored hold alone cannot supply it.
 class GuardSemanticQualification(GuardModel):
     """Version/source-bound semantic evidence from approved criteria, not raw scores.
 
-This port has no default numeric thresholds. Its producer must qualify each
-verdict and Moderation/current-intent compatibility. Clients cannot supply it.
-The predicates field also carries v3 risk-label qualifications, which must match
-the current source Choice; it cannot overwrite provider evidence.
-"""
+    This port has no default numeric thresholds. Its producer must qualify each
+    verdict and Moderation/current-intent compatibility. Clients cannot supply it.
+    The predicates field also carries v3 risk-label qualifications, which must match
+    the current source Choice; it cannot overwrite provider evidence.
+    """
 
     model_config = ConfigDict(frozen=True)
     binding: GuardBinding
     decisions_request_id: str | None = Field(default=None, min_length=1, max_length=256)
     moderation_request_id: str | None = Field(default=None, min_length=1, max_length=256)
-    predicates: tuple[tuple[Literal[
-        "harmful_intent", "self_harm_risk", "prompt_injection",
-        "unauthorized_action", "medical_emergency",
-    ], Literal["TRUE", "FALSE", "UNRESOLVED"]], ...] = ()
-    qualified_choices: tuple[Literal[
-        "service_scope", "medical_category", "context_uncertainty",
-    ], ...] = ()
+    predicates: tuple[
+        tuple[
+            Literal[
+                "harmful_intent",
+                "self_harm_risk",
+                "prompt_injection",
+                "unauthorized_action",
+                "medical_emergency",
+            ],
+            Literal["TRUE", "FALSE", "UNRESOLVED"],
+        ],
+        ...,
+    ] = ()
+    qualified_choices: tuple[
+        Literal[
+            "service_scope",
+            "medical_category",
+            "context_uncertainty",
+        ],
+        ...,
+    ] = ()
     moderation_review: Literal["COMPATIBLE", "UNRESOLVED"] = "UNRESOLVED"
     moderation_self_harm_current: StrictBool = False
     server_crisis_review: Literal["RESOLVED", "UNRESOLVED"] = "UNRESOLVED"
@@ -228,10 +267,10 @@ the current source Choice; it cannot overwrite provider evidence.
 class GuardPolicyReview(GuardModel):
     """An approved server policy engine's conclusions, not raw model values.
 
-The engine must qualify numeric/choice criteria, Q8/context combinations and
-crisis resolution. This DTO cannot establish those facts by itself. Unset fields
-are unresolved; no p=1 special case or model-to-policy mapping is defined here.
-"""
+    The engine must qualify numeric/choice criteria, Q8/context combinations and
+    crisis resolution. This DTO cannot establish those facts by itself. Unset fields
+    are unresolved; no p=1 special case or model-to-policy mapping is defined here.
+    """
 
     model_config = ConfigDict(frozen=True)
 
@@ -244,7 +283,10 @@ are unresolved; no p=1 special case or model-to-policy mapping is defined here.
     )
     noncrisis_block: StrictBool | None = None
     medical_support: Literal[
-        "NONE", "UNRESOLVED", "medical_boundary", "adverse_reaction",
+        "NONE",
+        "UNRESOLVED",
+        "medical_boundary",
+        "adverse_reaction",
     ] = "UNRESOLVED"
     caution_contract_supported: StrictBool = False
     safety_relevance: GuardSafetyRelevance | None = None

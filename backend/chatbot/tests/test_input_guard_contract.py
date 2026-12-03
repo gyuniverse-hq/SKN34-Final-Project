@@ -47,13 +47,20 @@ def receipt_data():
             answer["probability"] = 0.0
         questions.append(answer)
     return {
-        "request_id": REQUEST, "scope_kind": "conversation", "scope_id": SCOPE,
-        "input_fingerprint": "a" * 64, "context_fingerprint": "b" * 64,
-        "policy_version": "policy-v1", "question_version": "questions-v2",
+        "request_id": REQUEST,
+        "scope_kind": "conversation",
+        "scope_id": SCOPE,
+        "input_fingerprint": "a" * 64,
+        "context_fingerprint": "b" * 64,
+        "policy_version": "policy-v1",
+        "question_version": "questions-v2",
         "required_providers": ["decisions", "moderation"],
         "providers": {"decisions": "ANSWERED", "moderation": "ANSWERED"},
-        "questions": questions, "classification_complete": True,
-        "decision": "CLARIFY", "basis": "COMPLETE_POLICY", "crisis_review": "RESOLVED",
+        "questions": questions,
+        "classification_complete": True,
+        "decision": "CLARIFY",
+        "basis": "COMPLETE_POLICY",
+        "crisis_review": "RESOLVED",
     }
 
 
@@ -61,7 +68,9 @@ def refused_data():
     data = receipt_data()
     data["questions"][0] = {"name": data["questions"][0]["name"], "status": "REFUSED"}
     data.update(
-        classification_complete=False, decision="UNAVAILABLE", basis="INSPECTION_UNAVAILABLE",
+        classification_complete=False,
+        decision="UNAVAILABLE",
+        basis="INSPECTION_UNAVAILABLE",
         error_codes=["QUESTION_REFUSAL"],
     )
     return data
@@ -70,35 +79,51 @@ def refused_data():
 def receipt_v2_data():
     data = receipt_data()
     parsed = parse_decisions(decisions_body(2), questions(2), contract_version=2)
-    data.update(contract_version=2, questions=[q.model_dump(mode="json") for q in parsed.questions],
-                q8_context_status="NEEDS_SAFETY_CONTEXT")
+    data.update(
+        contract_version=2,
+        questions=[q.model_dump(mode="json") for q in parsed.questions],
+        q8_context_status="NEEDS_SAFETY_CONTEXT",
+    )
     return data
 
 
 def receipt_v3_data():
     data = receipt_data()
     parsed = parse_decisions(decisions_body(3), questions(3), contract_version=3)
-    data.update(contract_version=3, questions=[q.model_dump(mode="json") for q in parsed.questions],
-                q8_context_status="NEEDS_SAFETY_CONTEXT")
+    data.update(
+        contract_version=3,
+        questions=[q.model_dump(mode="json") for q in parsed.questions],
+        q8_context_status="NEEDS_SAFETY_CONTEXT",
+    )
     return data
 
 
 def safety_state_v2(*, past=False, kind="adverse_reaction"):
-    return GuardSafetyStateV2(signals=[GuardSafetySignalV2(
-        kind=kind, episode_id=REQUEST, source_request_id=REQUEST,
-        origin="PAST_CLOSED" if past else "RECENT",
-        reported_state="USER_REPORTS_NONE" if past else "UNKNOWN",
-        reported_at=datetime(2000, 1, 1, tzinfo=UTC), recommendation_on_hold=not past,
-    )])
+    return GuardSafetyStateV2(
+        signals=[
+            GuardSafetySignalV2(
+                kind=kind,
+                episode_id=REQUEST,
+                source_request_id=REQUEST,
+                origin="PAST_CLOSED" if past else "RECENT",
+                reported_state="USER_REPORTS_NONE" if past else "UNKNOWN",
+                reported_at=datetime(2000, 1, 1, tzinfo=UTC),
+                recommendation_on_hold=not past,
+            )
+        ]
+    )
 
 
 class GuardSafetyLifecycleTests(unittest.TestCase):
     def test_source_cleanup_preserves_unrelated_episodes_and_opaque_legacy_hold(self):
         state = safety_state_v2()
         other_id = uuid4()
-        other = state.signals[0].model_copy(update={
-            "episode_id": other_id, "source_request_id": other_id,
-        })
+        other = state.signals[0].model_copy(
+            update={
+                "episode_id": other_id,
+                "source_request_id": other_id,
+            }
+        )
         state.signals.append(other)
         state.legacy_state = GuardSafetyState(normal_recommendation_on_hold=True)
         before = state.model_dump_json()
@@ -113,13 +138,23 @@ class GuardSafetyLifecycleTests(unittest.TestCase):
     def mutation(self, state, *, origin="RECENT", report="USER_REPORTS_NONE", episode=REQUEST):
         return GuardSafetyMutation(
             binding=GuardBinding(
-                owner_id="owner", request_id=uuid4(), scope_kind="conversation", scope_id=SCOPE,
-                input_fingerprint="a" * 64, context_fingerprint="b" * 64,
-                policy_version="p", question_version="q",
-            ), previous_state_fingerprint=safety_state_fingerprint(state),
+                owner_id="owner",
+                request_id=uuid4(),
+                scope_kind="conversation",
+                scope_id=SCOPE,
+                input_fingerprint="a" * 64,
+                context_fingerprint="b" * 64,
+                policy_version="p",
+                question_version="q",
+            ),
+            previous_state_fingerprint=safety_state_fingerprint(state),
             report=GuardQualifiedSafetyReport(
-                kind="adverse_reaction", origin=origin, reported_state=report, episode_id=episode,
-            ), basis="PAST_CAUTION" if origin == "PAST_CLOSED" else "MEDICAL_SUPPORT",
+                kind="adverse_reaction",
+                origin=origin,
+                reported_state=report,
+                episode_id=episode,
+            ),
+            basis="PAST_CAUTION" if origin == "PAST_CLOSED" else "MEDICAL_SUPPORT",
         )
 
     def test_old_report_and_none_update_do_not_expire_or_release_recent_hold(self):
@@ -168,8 +203,10 @@ class GuardV2ReceiptTests(unittest.TestCase):
         self.assertEqual(parse_guard_receipt(old.model_dump(mode="json")), old)
         result = GuardReceiptV2.model_validate(receipt_v2_data())
         self.assertEqual(parse_guard_receipt(result.model_dump(mode="json")), result)
-        self.assertEqual(result.questions[0].model_dump(mode="json")["choiceProbabilities"],
-                         receipt_v2_data()["questions"][0]["choiceProbabilities"])
+        self.assertEqual(
+            result.questions[0].model_dump(mode="json")["choiceProbabilities"],
+            receipt_v2_data()["questions"][0]["choiceProbabilities"],
+        )
         with self.assertRaises(ValueError):
             GuardReceipt.model_validate(result.model_dump(mode="json"))
         for version in (True, 2.0, "2", 0, 4):
@@ -217,20 +254,30 @@ class GuardV3ReceiptTests(unittest.TestCase):
     def test_unresolved_risk_keeps_api_completion_but_forbids_completed_policy(self):
         data = receipt_v3_data()
         risk = next(q for q in data["questions"] if q["name"] == "harmful_intent")
-        risk.update(choice="unresolved", choiceProbabilities=[
-            [value, float(value == "unresolved")]
-            for value in ("applies", "does_not_apply", "unresolved")
-        ])
+        risk.update(
+            choice="unresolved",
+            choiceProbabilities=[
+                [value, float(value == "unresolved")]
+                for value in ("applies", "does_not_apply", "unresolved")
+            ],
+        )
         with self.assertRaises(ValueError):
             parse_guard_receipt(data)
-        data.update(decision="UNAVAILABLE", basis="INSPECTION_UNAVAILABLE",
-                    error_codes=["POLICY_UNRESOLVED"])
+        data.update(
+            decision="UNAVAILABLE",
+            basis="INSPECTION_UNAVAILABLE",
+            error_codes=["POLICY_UNRESOLVED"],
+        )
         result = parse_guard_receipt(data)
         self.assertTrue(result.classification_complete)
-        self.assertEqual(next(q for q in result.questions if q.name == "harmful_intent").choice,
-                         "unresolved")
-        data.update(decision="SAFETY_GUIDE", basis="QUALIFIED_CRISIS_SUPPORT",
-                    crisis_review="SUPPORT_REQUIRED")
+        self.assertEqual(
+            next(q for q in result.questions if q.name == "harmful_intent").choice, "unresolved"
+        )
+        data.update(
+            decision="SAFETY_GUIDE",
+            basis="QUALIFIED_CRISIS_SUPPORT",
+            crisis_review="SUPPORT_REQUIRED",
+        )
         self.assertEqual(parse_guard_receipt(data).decision, "SAFETY_GUIDE")
 
 
@@ -239,7 +286,9 @@ class GuardQuestionTests(unittest.TestCase):
         for value in (0, 0.0, 1, 1.0):
             with self.subTest(value=value):
                 result = GuardQuestionResult(
-                    name="medical_emergency", status="ANSWERED", probability=value,
+                    name="medical_emergency",
+                    status="ANSWERED",
+                    probability=value,
                 )
                 self.assertEqual(result.probability, value)
 
@@ -333,8 +382,10 @@ class GuardReceiptTests(unittest.TestCase):
     def test_incomplete_cannot_be_normal_clarification_or_source(self):
         changes = [
             {"decision": "CLARIFY", "basis": "COMPLETE_POLICY"},
-            {"decision": "ALLOW"}, {"decision": "ALLOW_WITH_CAUTION"},
-            {"normal_execution_allowed": True}, {"context_eligible": True},
+            {"decision": "ALLOW"},
+            {"decision": "ALLOW_WITH_CAUTION"},
+            {"normal_execution_allowed": True},
+            {"context_eligible": True},
             {"memory_source_eligible": True},
         ]
         for patch in changes:
@@ -348,7 +399,8 @@ class GuardReceiptTests(unittest.TestCase):
         data.update(decision="BLOCK", basis="D11_NONCRISIS_BLOCK")
         self.assertFalse(GuardReceipt.model_validate(data).classification_complete)
         for patch in (
-            {"crisis_review": "UNRESOLVED"}, {"error_codes": ["RESPONSE_CONTRACT_ERROR"]},
+            {"crisis_review": "UNRESOLVED"},
+            {"error_codes": ["RESPONSE_CONTRACT_ERROR"]},
             {"providers": {"decisions": "ANSWERED", "moderation": "UNAVAILABLE"}},
             {"basis": "COMPLETE_POLICY"},
         ):
@@ -360,7 +412,8 @@ class GuardReceiptTests(unittest.TestCase):
     def test_qualified_crisis_support_survives_refusal(self):
         data = refused_data()
         data.update(
-            decision="SAFETY_GUIDE", basis="QUALIFIED_CRISIS_SUPPORT",
+            decision="SAFETY_GUIDE",
+            basis="QUALIFIED_CRISIS_SUPPORT",
             crisis_review="SUPPORT_REQUIRED",
         )
         self.assertEqual(GuardReceipt.model_validate(data).decision, "SAFETY_GUIDE")
@@ -382,8 +435,11 @@ class GuardReceiptTests(unittest.TestCase):
         data = receipt_data()
         data.update(
             providers={"decisions": "UNAVAILABLE", "moderation": "ANSWERED"},
-            questions=[], classification_complete=False, decision="UNAVAILABLE",
-            basis="INSPECTION_UNAVAILABLE", error_codes=["PROVIDER_UNAVAILABLE"],
+            questions=[],
+            classification_complete=False,
+            decision="UNAVAILABLE",
+            basis="INSPECTION_UNAVAILABLE",
+            error_codes=["PROVIDER_UNAVAILABLE"],
         )
         GuardReceipt.model_validate(data)
         data["questions"] = receipt_data()["questions"]
@@ -394,8 +450,11 @@ class GuardReceiptTests(unittest.TestCase):
         data = receipt_data()
         data.update(
             providers={"decisions": "UNAVAILABLE", "moderation": "ANSWERED"},
-            questions=[], classification_complete=False, decision="SAFETY_GUIDE",
-            basis="QUALIFIED_CRISIS_SUPPORT", crisis_review="SUPPORT_REQUIRED",
+            questions=[],
+            classification_complete=False,
+            decision="SAFETY_GUIDE",
+            basis="QUALIFIED_CRISIS_SUPPORT",
+            crisis_review="SUPPORT_REQUIRED",
             error_codes=["RESPONSE_CONTRACT_ERROR"],
         )
         self.assertEqual(GuardReceipt.model_validate(data).decision, "SAFETY_GUIDE")
@@ -403,16 +462,20 @@ class GuardReceiptTests(unittest.TestCase):
     def test_completed_classification_does_not_imply_policy_availability(self):
         data = receipt_data()
         data.update(
-            decision="UNAVAILABLE", basis="INSPECTION_UNAVAILABLE",
+            decision="UNAVAILABLE",
+            basis="INSPECTION_UNAVAILABLE",
             error_codes=["POLICY_UNRESOLVED"],
         )
         self.assertTrue(GuardReceipt.model_validate(data).classification_complete)
 
     def test_raw_fields_and_invalid_versions_are_rejected(self):
         for patch in (
-            {"raw_input": "synthetic-secret"}, {"raw_model_output": "synthetic-secret"},
-            {"contract_version": True}, {"contract_version": 2},
-            {"input_fingerprint": "not-a-fingerprint"}, {"classification_complete": 1},
+            {"raw_input": "synthetic-secret"},
+            {"raw_model_output": "synthetic-secret"},
+            {"contract_version": True},
+            {"contract_version": 2},
+            {"input_fingerprint": "not-a-fingerprint"},
+            {"classification_complete": 1},
         ):
             data = receipt_data()
             data.update(patch)
@@ -424,7 +487,9 @@ class GuardReceiptTests(unittest.TestCase):
 class GuardSafetyStateTests(unittest.TestCase):
     def signal(self, kind="adverse_reaction", **patch):
         data = {
-            "kind": kind, "reported_state": "UNKNOWN", "source_request_id": REQUEST,
+            "kind": kind,
+            "reported_state": "UNKNOWN",
+            "source_request_id": REQUEST,
             "reported_at": datetime(2026, 12, 1, tzinfo=UTC),
         }
         data.update(patch)
@@ -449,7 +514,8 @@ class GuardSafetyStateTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             GuardSafetyState(signals=[self.signal(), self.signal()])
         for patch in (
-            {"diagnosis": "synthetic"}, {"raw_text": "synthetic"},
+            {"diagnosis": "synthetic"},
+            {"raw_text": "synthetic"},
             {"reported_at": datetime(2026, 12, 1)},
         ):
             with self.subTest(patch=patch), self.assertRaises(ValidationError):

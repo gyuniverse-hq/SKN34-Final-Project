@@ -68,11 +68,19 @@ class CautionSourceApproval:
             raise ValueError("Invalid caution source approval")
 
     def matches(self, evidence):
-        locators = ([evidence.source_locator] if hasattr(evidence, "source_locator") else
-                    [segment.span.source_locator for segment in getattr(evidence, "segments", ())])
-        if any(loc.get("format") == "captured_dom"
-               and (loc.get("source_url") != self.authority_url
-                    or loc.get("capture_sha256") != self.source_version) for loc in locators):
+        locators = (
+            [evidence.source_locator]
+            if hasattr(evidence, "source_locator")
+            else [segment.span.source_locator for segment in getattr(evidence, "segments", ())]
+        )
+        if any(
+            loc.get("format") == "captured_dom"
+            and (
+                loc.get("source_url") != self.authority_url
+                or loc.get("capture_sha256") != self.source_version
+            )
+            for loc in locators
+        ):
             return False
         return (
             self.expires_at > time()
@@ -107,25 +115,42 @@ def caution_knowledge_fingerprint(knowledge, *, version=2):
         return caution_fingerprint(knowledge.model_dump_json())
     if version != 2:
         raise ValueError("Unsupported caution evidence version")
-    return caution_fingerprint(json.dumps(
-        knowledge.model_dump(mode="json"), ensure_ascii=False, sort_keys=True,
-        separators=(",", ":"), allow_nan=False,
-    ))
+    return caution_fingerprint(
+        json.dumps(
+            knowledge.model_dump(mode="json"),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+    )
 
 
 def caution_answer_only(response):
-    return not (set(response.model_dump(by_alias=True, exclude_none=True)) - {
-        "answer", "products", "knowledge", "guardContext", "inputGuard", "conversation",
-    })
+    return not (
+        set(response.model_dump(by_alias=True, exclude_none=True))
+        - {
+            "answer",
+            "products",
+            "knowledge",
+            "guardContext",
+            "inputGuard",
+            "conversation",
+        }
+    )
 
 
 def limited_caution_response(response):
     for body, status in ((CAUTION_MISSING, "insufficient_evidence"), (CAUTION_ERROR, "error")):
-        if (caution_answer_only(response)
-                and response.answer == body + "\n\n" + CAUTION_NOTICE and not response.products
-                and response.ar_result is None and response.memory_proposal is None
-                and response.knowledge is not None
-                and response.knowledge == KnowledgeReply(status=status, limitations=body)):
+        if (
+            caution_answer_only(response)
+            and response.answer == body + "\n\n" + CAUTION_NOTICE
+            and not response.products
+            and response.ar_result is None
+            and response.memory_proposal is None
+            and response.knowledge is not None
+            and response.knowledge == KnowledgeReply(status=status, limitations=body)
+        ):
             return True
     return False
 
@@ -145,7 +170,7 @@ def finalize_caution_response(response):
     ):
         raise ApiError(502, "Invalid caution response", "invalid_tool_result")
     answer = response.answer.rstrip()
-    if len(answer) + (0 if answer.endswith(CAUTION_NOTICE) else len(CAUTION_NOTICE)+2) > 2000:
+    if len(answer) + (0 if answer.endswith(CAUTION_NOTICE) else len(CAUTION_NOTICE) + 2) > 2000:
         raise ApiError(502, "Caution response exceeds history limit", "invalid_tool_result")
     body = (
         answer.removesuffix(CAUTION_NOTICE).rstrip() if answer.endswith(CAUTION_NOTICE) else answer
@@ -186,8 +211,11 @@ def finalize_caution_response(response):
                     "result": response.supervisor.result.model_copy(
                         update={
                             "status": "error" if failed else "unsupported",
-                            "reason": ("caution_evidence_error" if failed
-                                       else "caution_evidence_unavailable"),
+                            "reason": (
+                                "caution_evidence_error"
+                                if failed
+                                else "caution_evidence_unavailable"
+                            ),
                             "product_ids": [],
                             "evidence": [],
                             "conditions": [],
@@ -211,9 +239,14 @@ def finalize_caution_response(response):
         answer_fingerprint=caution_fingerprint(response.answer),
         knowledge_fingerprint=caution_knowledge_fingerprint(response.knowledge),
         kind="LIMITED" if limited_caution_response(response) else "GROUNDED",
-        sources=([CautionSourceProof.model_validate(item)
-                  for item in json.loads(scope.verified_sources_json or "[]")]
-                 if not limited_caution_response(response) else []),
+        sources=(
+            [
+                CautionSourceProof.model_validate(item)
+                for item in json.loads(scope.verified_sources_json or "[]")
+            ]
+            if not limited_caution_response(response)
+            else []
+        ),
     )
     return response
 
@@ -256,7 +289,8 @@ def caution_model_context(proof, request, owner):
             "guard_context_unavailable",
         ) from exc
     with model_instruction_scope(
-        CAUTION_INSTRUCTIONS if caution else None, policy_id=CAUTION_POLICY if caution else None,
+        CAUTION_INSTRUCTIONS if caution else None,
+        policy_id=CAUTION_POLICY if caution else None,
         input_text_fingerprint=proof.input_text_fingerprint,
         binding_json=binding.model_dump_json(),
     ) as scope:

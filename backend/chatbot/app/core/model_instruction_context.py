@@ -19,18 +19,29 @@ class ModelInstructionScope:
 
 
 _current: ContextVar[ModelInstructionScope | None] = ContextVar(
-    "model_instruction_scope", default=None,
+    "model_instruction_scope",
+    default=None,
 )
 
 
 @contextmanager
-def model_instruction_scope(instructions: str | None, *, policy_id: str | None = None,
-                            input_text_fingerprint: str | None = None,
-                            binding_json: str | None = None):
-    scope = (ModelInstructionScope(instructions, policy_id,
-                                   input_text_fingerprint=input_text_fingerprint,
-                                   binding_json=binding_json)
-             if instructions is not None else None)
+def model_instruction_scope(
+    instructions: str | None,
+    *,
+    policy_id: str | None = None,
+    input_text_fingerprint: str | None = None,
+    binding_json: str | None = None,
+):
+    scope = (
+        ModelInstructionScope(
+            instructions,
+            policy_id,
+            input_text_fingerprint=input_text_fingerprint,
+            binding_json=binding_json,
+        )
+        if instructions is not None
+        else None
+    )
     token = _current.set(scope)
     try:
         yield scope
@@ -48,11 +59,21 @@ def model_scope_matches_text(input_text_fingerprint: str) -> bool:
     return scope is not None and scope.input_text_fingerprint == input_text_fingerprint
 
 
-def record_verified_model_answer(answer: str, evidence: str, expires_at: float, still_valid,
-                                 *, input_text_fingerprint: str, sources_json: str | None = None):
+def record_verified_model_answer(
+    answer: str,
+    evidence: str,
+    expires_at: float,
+    still_valid,
+    *,
+    input_text_fingerprint: str,
+    sources_json: str | None = None,
+):
     scope = _current.get()
-    if (scope is None or scope.input_text_fingerprint != input_text_fingerprint
-            or expires_at <= time()):
+    if (
+        scope is None
+        or scope.input_text_fingerprint != input_text_fingerprint
+        or expires_at <= time()
+    ):
         raise ValueError("A verified answer requires a live request scope")
     scope.verified_answer = (answer, evidence, expires_at, still_valid)
     scope.verified_sources_json = sources_json
@@ -64,9 +85,13 @@ def current_model_scope():
 
 def model_answer_is_verified(answer: str, evidence: str) -> bool:
     scope = _current.get()
-    return bool(scope is not None and scope.verified_answer is not None
-                and scope.verified_answer[:2] == (answer, evidence)
-                and scope.verified_answer[2] > time() and scope.verified_answer[3]())
+    return bool(
+        scope is not None
+        and scope.verified_answer is not None
+        and scope.verified_answer[:2] == (answer, evidence)
+        and scope.verified_answer[2] > time()
+        and scope.verified_answer[3]()
+    )
 
 
 def model_chat_messages(messages, *, consumer="chat_completions"):
@@ -82,4 +107,4 @@ def model_response_instructions(instructions: str):
     if scope is None:
         return instructions
     scope.consumers.add("responses")
-    return instructions+"\n\n"+scope.instructions
+    return instructions + "\n\n" + scope.instructions

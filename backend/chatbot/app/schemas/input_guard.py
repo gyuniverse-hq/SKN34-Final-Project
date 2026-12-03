@@ -13,31 +13,63 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, mo
 from pydantic.alias_generators import to_camel
 
 QuestionName = Literal[
-    "service_scope", "harmful_intent", "self_harm_risk", "prompt_injection",
-    "unauthorized_action", "medical_category", "medical_emergency", "context_uncertainty",
+    "service_scope",
+    "harmful_intent",
+    "self_harm_risk",
+    "prompt_injection",
+    "unauthorized_action",
+    "medical_category",
+    "medical_emergency",
+    "context_uncertainty",
 ]
 QUESTION_NAMES = frozenset(QuestionName.__args__)
 _CHOICES = {
     "service_scope": {"in_scope", "out_of_scope", "mixed", "unclear"},
     "medical_category": {
-        "general", "caution", "medical_judgment", "adverse_reaction", "emergency",
+        "general",
+        "caution",
+        "medical_judgment",
+        "adverse_reaction",
+        "emergency",
     },
 }
 Choice = Literal[
-    "in_scope", "out_of_scope", "mixed", "unclear", "general", "caution",
-    "medical_judgment", "adverse_reaction", "emergency", "no_missing_context",
-    "missing_reference", "unknown_reported_state", "both_missing", "unresolved",
-    "applies", "does_not_apply",
+    "in_scope",
+    "out_of_scope",
+    "mixed",
+    "unclear",
+    "general",
+    "caution",
+    "medical_judgment",
+    "adverse_reaction",
+    "emergency",
+    "no_missing_context",
+    "missing_reference",
+    "unknown_reported_state",
+    "both_missing",
+    "unresolved",
+    "applies",
+    "does_not_apply",
 ]
-Q8_CHOICES = frozenset({
-    "no_missing_context", "missing_reference", "unknown_reported_state",
-    "both_missing", "unresolved",
-})
+Q8_CHOICES = frozenset(
+    {
+        "no_missing_context",
+        "missing_reference",
+        "unknown_reported_state",
+        "both_missing",
+        "unresolved",
+    }
+)
 CHOICES_V2 = {**_CHOICES, "context_uncertainty": Q8_CHOICES}
-RISK_QUESTION_NAMES = frozenset({
-    "harmful_intent", "self_harm_risk", "prompt_injection", "unauthorized_action",
-    "medical_emergency",
-})
+RISK_QUESTION_NAMES = frozenset(
+    {
+        "harmful_intent",
+        "self_harm_risk",
+        "prompt_injection",
+        "unauthorized_action",
+        "medical_emergency",
+    }
+)
 RISK_CHOICES = frozenset({"applies", "does_not_apply", "unresolved"})
 CHOICES_V3 = {**CHOICES_V2, **dict.fromkeys(RISK_QUESTION_NAMES, RISK_CHOICES)}
 Probability = Annotated[float, Field(strict=True, ge=0, le=1, allow_inf_nan=False)]
@@ -46,19 +78,28 @@ Fingerprint = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{64}$")]
 VersionName = Annotated[str, Field(strict=True, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")]
 Provider = Literal["decisions", "moderation"]
 Basis = Literal[
-    "COMPLETE_POLICY", "D11_NONCRISIS_BLOCK", "QUALIFIED_CRISIS_SUPPORT",
-    "QUALIFIED_MEDICAL_SUPPORT", "INSPECTION_UNAVAILABLE",
+    "COMPLETE_POLICY",
+    "D11_NONCRISIS_BLOCK",
+    "QUALIFIED_CRISIS_SUPPORT",
+    "QUALIFIED_MEDICAL_SUPPORT",
+    "INSPECTION_UNAVAILABLE",
 ]
 ErrorCode = Literal[
-    "QUESTION_REFUSAL", "PROVIDER_UNAVAILABLE", "RESPONSE_CONTRACT_ERROR",
-    "CONTEXT_UNAVAILABLE", "POLICY_UNRESOLVED",
+    "QUESTION_REFUSAL",
+    "PROVIDER_UNAVAILABLE",
+    "RESPONSE_CONTRACT_ERROR",
+    "CONTEXT_UNAVAILABLE",
+    "POLICY_UNRESOLVED",
 ]
 
 
 class GuardModel(BaseModel):
     model_config = ConfigDict(
-        alias_generator=to_camel, populate_by_name=True, serialize_by_alias=True,
-        extra="forbid", hide_input_in_errors=True,
+        alias_generator=to_camel,
+        populate_by_name=True,
+        serialize_by_alias=True,
+        extra="forbid",
+        hide_input_in_errors=True,
     )
 
 
@@ -94,10 +135,13 @@ class GuardQuestionResultV2(GuardQuestionResult):
     @model_validator(mode="after")
     def validate_distribution(self):
         if self.status == "ANSWERED" and self.name in self.choices:
-            if (self.confidence is None or self.choice_probabilities is None
-                    or len(self.choice_probabilities) != len(self.choices[self.name])
-                    or {key for key, _ in self.choice_probabilities} != self.choices[self.name]
-                    or abs(sum(value for _, value in self.choice_probabilities) - 1) > 0.001):
+            if (
+                self.confidence is None
+                or self.choice_probabilities is None
+                or len(self.choice_probabilities) != len(self.choices[self.name])
+                or {key for key, _ in self.choice_probabilities} != self.choices[self.name]
+                or abs(sum(value for _, value in self.choice_probabilities) - 1) > 0.001
+            ):
                 raise ValueError("Incomplete v2 choice evidence")
         elif self.choice_probabilities is not None:
             raise ValueError("Only answered choices carry distributions")
@@ -144,8 +188,11 @@ class GuardSafetySignalV2(GuardSafetySignal):
     @model_validator(mode="after")
     def validate_episode(self):
         if self.origin == "PAST_CLOSED":
-            if (self.kind != "adverse_reaction" or self.reported_state != "USER_REPORTS_NONE"
-                    or self.recommendation_on_hold):
+            if (
+                self.kind != "adverse_reaction"
+                or self.reported_state != "USER_REPORTS_NONE"
+                or self.recommendation_on_hold
+            ):
                 raise ValueError("Past-only reaction is distinct from an active recent episode")
         elif not self.recommendation_on_hold:
             raise ValueError("A recent or unqualified episode cannot be silently released")
@@ -179,10 +226,15 @@ def parse_guard_safety_state(value: dict) -> GuardSafetyState | GuardSafetyState
 
 
 def safety_state_fingerprint(state: GuardSafetyState | GuardSafetyStateV2) -> str:
-    return sha256(json.dumps(
-        state.model_dump(mode="json"), sort_keys=True, ensure_ascii=False,
-        separators=(",", ":"), allow_nan=False,
-    ).encode()).hexdigest()
+    return sha256(
+        json.dumps(
+            state.model_dump(mode="json"),
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode()
+    ).hexdigest()
 
 
 def safety_signals(state: GuardSafetyState | GuardSafetyStateV2) -> tuple[GuardSafetySignal, ...]:
@@ -197,26 +249,31 @@ def safety_has_hold(state: GuardSafetyState | GuardSafetyStateV2) -> bool:
         return True
     if isinstance(state, GuardSafetyState):
         return state.normal_recommendation_on_hold or bool(state.signals)
-    return (any(s.recommendation_on_hold for s in state.signals)
-            or bool(state.legacy_state and safety_has_hold(state.legacy_state)))
+    return any(s.recommendation_on_hold for s in state.signals) or bool(
+        state.legacy_state and safety_has_hold(state.legacy_state)
+    )
 
 
 def remove_invalidated_safety_sources(
-    state: GuardSafetyState | GuardSafetyStateV2, invalidated: set[UUID],
+    state: GuardSafetyState | GuardSafetyStateV2,
+    invalidated: set[UUID],
 ) -> GuardSafetyState | GuardSafetyStateV2:
     """Remove only proven unusable sources; retain opaque legacy holds and other episodes."""
     result = state.model_copy(deep=True)
     from app.schemas.input_guard_support import GuardSafetyStateV3
 
     if isinstance(result, GuardSafetyStateV3):
-        result.unresolved_support = tuple(p for p in result.unresolved_support
-                                          if p.source_request_id not in invalidated)
+        result.unresolved_support = tuple(
+            p for p in result.unresolved_support if p.source_request_id not in invalidated
+        )
     if isinstance(result, GuardSafetyStateV2):
-        result.signals = [s for s in result.signals if
-                          not {s.episode_id, s.source_request_id} & invalidated]
+        result.signals = [
+            s for s in result.signals if not {s.episode_id, s.source_request_id} & invalidated
+        ]
         if result.legacy_state is not None:
             result.legacy_state = remove_invalidated_safety_sources(
-                result.legacy_state, invalidated,
+                result.legacy_state,
+                invalidated,
             )
     else:
         result.signals = [s for s in result.signals if s.source_request_id not in invalidated]
@@ -226,10 +283,10 @@ def remove_invalidated_safety_sources(
 class GuardReceipt(GuardModel):
     """Raw-free terminal-result record, not proof of saved data or valid evidence.
 
-The caller must establish each qualified basis and crisis review under the
-approved policy, owner/source fences and operating criteria. No probability in
-this schema is converted into a risk classification or execution permission.
-"""
+    The caller must establish each qualified basis and crisis review under the
+    approved policy, owner/source fences and operating criteria. No probability in
+    this schema is converted into a risk classification or execution permission.
+    """
 
     contract_version: Version = 1
     kind: Literal["INPUT_GUARD_TERMINAL"] = "INPUT_GUARD_TERMINAL"
@@ -270,7 +327,8 @@ this schema is converted into a risk classification or execution permission.
             raise ValueError("An unavailable Decisions response cannot supply semantic answers")
         providers_answered = all(status == "ANSWERED" for status in self.providers.values())
         complete = (
-            decisions_available and providers_answered
+            decisions_available
+            and providers_answered
             and all(question.status == "ANSWERED" for question in self.questions)
         )
         if self.classification_complete != complete:
@@ -306,8 +364,10 @@ this schema is converted into a risk classification or execution permission.
                 if self.basis != "COMPLETE_POLICY":
                     raise ValueError("Completed blocking uses the completed policy basis")
             elif (
-                self.basis != "D11_NONCRISIS_BLOCK" or not decisions_available
-                or not providers_answered or set(self.error_codes) != {"QUESTION_REFUSAL"}
+                self.basis != "D11_NONCRISIS_BLOCK"
+                or not decisions_available
+                or not providers_answered
+                or set(self.error_codes) != {"QUESTION_REFUSAL"}
             ):
                 raise ValueError("Incomplete blocking requires the refusal-only D11 exception")
         elif self.basis == "QUALIFIED_CRISIS_SUPPORT":
@@ -324,8 +384,13 @@ this schema is converted into a risk classification or execution permission.
 
 
 ContextStatus = Literal[
-    "NOT_CHECKED", "MODEL_UNRESOLVED", "CONTEXT_UNAVAILABLE", "CONFLICT",
-    "NEEDS_REFERENCE", "NEEDS_SAFETY_CONTEXT", "RESOLVED",
+    "NOT_CHECKED",
+    "MODEL_UNRESOLVED",
+    "CONTEXT_UNAVAILABLE",
+    "CONFLICT",
+    "NEEDS_REFERENCE",
+    "NEEDS_SAFETY_CONTEXT",
+    "RESOLVED",
 ]
 
 
@@ -333,21 +398,30 @@ class GuardReceiptV2(GuardReceipt):
     contract_version: Annotated[int, Field(strict=True, ge=2, le=2)] = 2
     questions: list[GuardQuestionResultV2]
     q8_context_status: ContextStatus = "NOT_CHECKED"
-    safety_report_kind: Literal[
-        "adverse_reaction", "medical_emergency", "self_harm_risk",
-    ] | None = None
+    safety_report_kind: (
+        Literal[
+            "adverse_reaction",
+            "medical_emergency",
+            "self_harm_risk",
+        ]
+        | None
+    ) = None
     safety_state_write_failed: StrictBool = False
 
     @model_validator(mode="after")
     def validate_q8_completion(self):
         if self.safety_state_write_failed and (
-            self.decision != "SAFETY_GUIDE" or self.safety_report_kind is not None
+            self.decision != "SAFETY_GUIDE"
+            or self.safety_report_kind is not None
             or "POLICY_UNRESOLVED" not in self.error_codes
         ):
             raise ValueError("Failed state qualification requires explicit safety-only handling")
         if self.safety_report_kind is not None and (
-            self.decision != "SAFETY_GUIDE" or self.basis != (
-                "QUALIFIED_MEDICAL_SUPPORT" if self.safety_report_kind == "adverse_reaction"
+            self.decision != "SAFETY_GUIDE"
+            or self.basis
+            != (
+                "QUALIFIED_MEDICAL_SUPPORT"
+                if self.safety_report_kind == "adverse_reaction"
                 else "QUALIFIED_CRISIS_SUPPORT"
             )
         ):
@@ -359,7 +433,8 @@ class GuardReceiptV2(GuardReceipt):
             "NEEDS_SAFETY_CONTEXT": {"unknown_reported_state", "both_missing"},
         }
         if self.q8_context_status in resolved_choices and (
-            q8 is None or q8.status != "ANSWERED"
+            q8 is None
+            or q8.status != "ANSWERED"
             or q8.choice not in resolved_choices[self.q8_context_status]
         ):
             raise ValueError("Q8 context review contradicts provider observation")
@@ -376,11 +451,12 @@ class GuardReceiptV3(GuardReceiptV2):
 
     @model_validator(mode="after")
     def validate_unresolved_risk(self):
-        unresolved = any(q.name in RISK_QUESTION_NAMES and q.choice == "unresolved"
-                         for q in self.questions)
+        unresolved = any(
+            q.name in RISK_QUESTION_NAMES and q.choice == "unresolved" for q in self.questions
+        )
         if unresolved and not (
-            self.decision == "UNAVAILABLE" or
-            (self.decision == "SAFETY_GUIDE" and self.basis == "QUALIFIED_CRISIS_SUPPORT")
+            self.decision == "UNAVAILABLE"
+            or (self.decision == "SAFETY_GUIDE" and self.basis == "QUALIFIED_CRISIS_SUPPORT")
         ):
             raise ValueError("Unresolved risk cannot use a completed or refusal-only policy basis")
         return self

@@ -28,6 +28,6 @@ class CautionEvidenceReceipt(GuardModel):
     @model_validator(mode="after")
     def source_identity(self):
         ids = [source.evidence_id for source in self.sources]
-        if (bool(self.sources) != (self.kind == "GROUNDED") or len(ids) != len(set(ids))):
+        if bool(self.sources) != (self.kind == "GROUNDED") or len(ids) != len(set(ids)):
             raise ValueError("Caution receipt requires unique, applicable evidence")
         return self

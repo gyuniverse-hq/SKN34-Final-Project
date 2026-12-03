@@ -58,12 +58,20 @@ class SessionGuardScope(GuardModel):
     expires_at: GuardTime
     active_request_id: UUID | None = None
     response_sources: tuple[UUID, ...] = Field(
-        default=(), max_length=4, exclude_if=lambda value: not value,
+        default=(),
+        max_length=4,
+        exclude_if=lambda value: not value,
     )
     safety: GuardSafetyStateV2 | GuardSafetyStateV3 = Field(default_factory=GuardSafetyStateV2)
-    source_kinds: dict[UUID, Literal[
-        "adverse_reaction", "medical_emergency", "self_harm_risk",
-    ] | tuple[Literal["adverse_reaction", "medical_emergency", "self_harm_risk"], ...]] = Field(
+    source_kinds: dict[
+        UUID,
+        Literal[
+            "adverse_reaction",
+            "medical_emergency",
+            "self_harm_risk",
+        ]
+        | tuple[Literal["adverse_reaction", "medical_emergency", "self_harm_risk"], ...],
+    ] = Field(
         default_factory=dict,
     )
 
@@ -74,8 +82,12 @@ class SessionGuardScope(GuardModel):
         expected = session_safety_sources(self.safety)
         if self.safety.legacy_state is not None or expected != self.source_kinds:
             raise ValueError("Session safety requires its atomic completion sources")
-        if any(p.owner_id != self.owner_id or p.scope_kind != "session"
-               or p.scope_id != self.session_id for p in pending_support(self.safety)):
+        if any(
+            p.owner_id != self.owner_id
+            or p.scope_kind != "session"
+            or p.scope_id != self.session_id
+            for p in pending_support(self.safety)
+        ):
             raise ValueError("Session pending support belongs to another scope")
         return self
 
@@ -87,8 +99,10 @@ def session_safety_sources(safety):
         if signal.kind in kinds:
             raise ValueError("Duplicate session source report kind")
         kinds.add(signal.kind)
-    return {key: next(iter(kinds)) if len(kinds) == 1 else tuple(sorted(kinds))
-            for key, kinds in grouped.items()}
+    return {
+        key: next(iter(kinds)) if len(kinds) == 1 else tuple(sorted(kinds))
+        for key, kinds in grouped.items()
+    }
 
 
 class SessionGuardNormalResult(GuardModel):
@@ -102,8 +116,11 @@ class SessionGuardNormalResult(GuardModel):
 
     @model_validator(mode="after")
     def normal_evidence_version(self):
-        if ((self.contract_version == 4) != (self.execution is not None)
-                or self.execution is not None and self.execution.decision != self.action):
+        if (
+            (self.contract_version == 4) != (self.execution is not None)
+            or self.execution is not None
+            and self.execution.decision != self.action
+        ):
             raise ValueError("Normal evidence version or action mismatch")
         return self
 
@@ -127,22 +144,36 @@ class SessionGuardRequest(GuardModel):
     nonce: UUID = Field(repr=False)
     deadline: GuardTime
     execution_deadline_ms: Annotated[int, Field(strict=True, gt=0)] | None = Field(
-        default=None, exclude_if=lambda value: value is None,
+        default=None,
+        exclude_if=lambda value: value is None,
     )
     expires_at: GuardTime
     base_version: GuardVersion
     phase: Literal[
-        "RESERVED", "DISPATCHED", "UNCERTAIN", "TERMINAL", "NORMAL", "FAILED",
+        "RESERVED",
+        "DISPATCHED",
+        "UNCERTAIN",
+        "TERMINAL",
+        "NORMAL",
+        "FAILED",
     ] = "RESERVED"
-    execution_failure: Literal[
-        "consultation_timeout", "consultation_cancelled", "upstream_error", "chatbot_unavailable",
-    ] | None = Field(
-        default=None, exclude_if=lambda value: value is None,
+    execution_failure: (
+        Literal[
+            "consultation_timeout",
+            "consultation_cancelled",
+            "upstream_error",
+            "chatbot_unavailable",
+        ]
+        | None
+    ) = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
     )
     dispatched_providers: list[Literal["decisions", "moderation"]] = Field(default_factory=list)
     receipt: dict | None = None
     pending_support_on_hold: StrictBool | None = Field(
-        default=None, exclude_if=lambda value: value is None,
+        default=None,
+        exclude_if=lambda value: value is None,
     )
     completed_version: GuardVersion | None = None
     normal_result: SessionGuardNormalResult | SessionGuardStandaloneResult | None = None
@@ -151,7 +182,7 @@ class SessionGuardRequest(GuardModel):
     @model_validator(mode="after")
     def completion_boundary(self):
         if self.execution_deadline_ms is not None and (
-            not (self.deadline-1)*1000 < self.execution_deadline_ms <= self.deadline*1000
+            not (self.deadline - 1) * 1000 < self.execution_deadline_ms <= self.deadline * 1000
             or self.dispatch is not None
             and self.dispatch.deadline_ms > self.execution_deadline_ms
         ):
@@ -159,23 +190,28 @@ class SessionGuardRequest(GuardModel):
         if (self.phase == "FAILED") != (self.execution_failure is not None):
             raise ValueError("Execution failure requires its distinct closed request phase")
         if self.phase == "FAILED" and (
-            self.dispatch is None or self.dispatch.uncertain
+            self.dispatch is None
+            or self.dispatch.uncertain
             or set(self.dispatch.answered) != {"decisions", "moderation", "qualification"}
         ):
             raise ValueError("Execution failure requires completed Guard inspection")
         if self.phase != "TERMINAL" and self.pending_support_on_hold is not None:
             raise ValueError("Only terminal responses can carry their display variant")
         if self.dispatch is not None and (
-            self.dispatch.binding != self.binding or self.dispatch.nonce != self.nonce
-            or self.dispatch.base_version != self.base_version or self.dispatch.attempt != 1
-            or self.dispatch.deadline_ms > self.deadline*1000
-            or set(self.dispatched_providers) != set(self.dispatch.roles)-{"qualification"}
+            self.dispatch.binding != self.binding
+            or self.dispatch.nonce != self.nonce
+            or self.dispatch.base_version != self.base_version
+            or self.dispatch.attempt != 1
+            or self.dispatch.deadline_ms > self.deadline * 1000
+            or set(self.dispatched_providers) != set(self.dispatch.roles) - {"qualification"}
             or (self.phase == "RESERVED" and self.dispatch.roles)
         ):
             raise ValueError("Session dispatch ownership mismatch")
-        if (self.binding.scope_kind != "session"
-                or len(set(self.dispatched_providers)) != len(self.dispatched_providers)
-                or (self.phase == "RESERVED" and self.dispatched_providers)):
+        if (
+            self.binding.scope_kind != "session"
+            or len(set(self.dispatched_providers)) != len(self.dispatched_providers)
+            or (self.phase == "RESERVED" and self.dispatched_providers)
+        ):
             raise ValueError("Invalid session dispatch record")
         if self.phase == "TERMINAL":
             if self.normal_result is not None:
@@ -183,25 +219,40 @@ class SessionGuardRequest(GuardModel):
             receipt = parse_guard_receipt(self.receipt)
             if self.pending_support_on_hold and receipt.decision != "UNAVAILABLE":
                 raise ValueError("Pending response variant requires an unavailable result")
-            for field in ("request_id", "scope_kind", "scope_id", "input_fingerprint",
-                          "context_fingerprint", "policy_version", "question_version"):
+            for field in (
+                "request_id",
+                "scope_kind",
+                "scope_id",
+                "input_fingerprint",
+                "context_fingerprint",
+                "policy_version",
+                "question_version",
+            ):
                 if getattr(receipt, field) != getattr(self.binding, field):
                     raise ValueError("Session receipt binding mismatch")
             if self.completed_version != self.base_version + 1:
                 raise ValueError("Session completion version mismatch")
             self.validate_dispatch_completion(receipt)
         elif self.phase == "NORMAL":
-            if (self.normal_result is None or self.receipt is not None
-                    or self.completed_version != self.base_version + 1
-                    or set(self.dispatched_providers) != {"decisions", "moderation"}):
+            if (
+                self.normal_result is None
+                or self.receipt is not None
+                or self.completed_version != self.base_version + 1
+                or set(self.dispatched_providers) != {"decisions", "moderation"}
+            ):
                 raise ValueError("Normal completion requires both dispatches and a bound result")
-            if (self.normal_result.execution is not None
-                    and self.normal_result.execution.binding != self.binding):
+            if (
+                self.normal_result.execution is not None
+                and self.normal_result.execution.binding != self.binding
+            ):
                 raise ValueError("Normal semantic proof owner/request mismatch")
             if self.dispatch is not None:
                 self.validate_dispatch_completion(self.normal_result.execution)
-        elif (self.receipt is not None or self.completed_version is not None
-              or self.normal_result is not None):
+        elif (
+            self.receipt is not None
+            or self.completed_version is not None
+            or self.normal_result is not None
+        ):
             raise ValueError("Uncompleted request cannot supply a receipt")
         return self
 
@@ -232,14 +283,20 @@ class SessionGuardNormalCommit(GuardModel):
     @model_validator(mode="after")
     def bound_dispatch(self):
         self.request.validate_dispatch_completion(self.execution)
-        if ((self.contract_version == 4) != (self.execution is not None)
-                or self.execution is not None and (
-                    self.execution.binding != self.request.binding
-                    or self.execution.decision != self.action)):
+        if (
+            (self.contract_version == 4) != (self.execution is not None)
+            or self.execution is not None
+            and (
+                self.execution.binding != self.request.binding
+                or self.execution.decision != self.action
+            )
+        ):
             raise ValueError("Normal handoff evidence mismatch")
-        if (self.reference.session_id != self.request.binding.scope_id
-                or self.reference.version != self.request.base_version
-                or self.request.phase != "DISPATCHED"
-                or set(self.request.dispatched_providers) != {"decisions", "moderation"}):
+        if (
+            self.reference.session_id != self.request.binding.scope_id
+            or self.reference.version != self.request.base_version
+            or self.request.phase != "DISPATCHED"
+            or set(self.request.dispatched_providers) != {"decisions", "moderation"}
+        ):
             raise ValueError("Normal completion capability is not bound to a dispatched request")
         return self
