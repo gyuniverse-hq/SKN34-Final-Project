@@ -61,8 +61,9 @@ def session_config(model: str, screen: ArControlScreen) -> dict:
 
 
 async def create_voice_session(offer: VoiceOffer) -> str:
-    if get_settings().env != "local":
-        raise ApiError(404, "Comparison only available in local development", "not_found")
+    settings = get_settings()
+    if settings.env != "local" or settings.input_guard_enabled:
+        raise ApiError(404, "Voice comparison is unavailable", "not_found")
     if not offer.sdp.startswith("v=0") or "m=video" in offer.sdp or "m=audio " not in offer.sdp:
         raise ApiError(400, "Expected an audio-only offer", "invalid_request")
     return await exchange_offer(offer.sdp, session_config(offer.model, offer.screen))

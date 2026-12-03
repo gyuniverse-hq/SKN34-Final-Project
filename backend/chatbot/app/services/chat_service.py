@@ -1088,16 +1088,17 @@ class ChatService:
         if linked is not None:
             return linked
         if req.request_type == "ar_command":
-            # Preserve production closure and idempotency before invoking any tool or LLM.
-            if get_settings().is_production:
-                raise ApiError(
-                    503, "AR request storage is not configured", "ar_requests_unavailable"
-                )
-            if not principal_key or self._requests is None or req.request_id is None:
+            if not principal_key or req.request_id is None:
                 raise ApiError(503, "AR request storage is unavailable", "ar_requests_unavailable")
             if req._input_guard_pending is not None:
-                # The Guard reservation already owns request deduplication and response storage.
+                # Only the guarded route owns a Redis reservation and a verified AR source.
+                if self._input_guard is None or self._sessions is None or req.ar_source is None:
+                    raise ApiError(
+                        503, "Guarded AR storage unavailable", "guard_storage_unavailable"
+                    )
                 return await self._run_supervisor(req, context, decision, ar_owner=principal_key)
+            if get_settings().is_production or self._requests is None:
+                raise ApiError(503, "AR request storage is unavailable", "ar_requests_unavailable")
             fingerprint = sha256(req.model_dump_json().encode("utf-8")).hexdigest()
             return await self._requests.run(
                 principal_key,
@@ -2429,8 +2430,6 @@ class ChatService:
         return await self._ar_agent.plan(req, previous)
 
     async def acknowledge_ar(self, principal_key: str, ack: ArAckRequest) -> None:
-        if get_settings().is_production or self._requests is None:
-            raise ApiError(503, "AR request storage is unavailable", "ar_requests_unavailable")
         if ack.guard_context is not None:
             if (
                 self._input_guard is None
@@ -2447,6 +2446,8 @@ class ChatService:
                     self._sessions.ttl_seconds,
                 ).acknowledge_ar(principal_key, ack)
             return
+        if self._input_guard is not None or get_settings().is_production or self._requests is None:
+            raise ApiError(503, "AR request storage is unavailable", "ar_requests_unavailable")
         delta = ack.intensity_change
         if delta is not None:
             proposal = self._requests.issued_proposal(principal_key, ack.request_id, ack.command_id)

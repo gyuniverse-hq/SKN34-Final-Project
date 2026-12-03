@@ -474,7 +474,11 @@ async def test_guarded_caution_routes_to_evidence_only(mode, monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_guarded_ar_registration_command_and_ack(monkeypatch):
+@pytest.mark.parametrize("env", ["local", "production"])
+@pytest.mark.parametrize("locale", ["ko", "en"])
+async def test_guarded_ar_registration_command_and_ack(env, locale, monkeypatch):
+    monkeypatch.setattr(get_settings(), "env", env)
+    message = "립 진하기를 낮춰 줘" if locale == "ko" else "Make the lipstick lighter."
     owner = "guest:synthetic-ar"
     redis = RedisDouble()
     monkeypatch.setattr(redis, "pipeline", lambda transaction=True: GuardPipeline(redis))
@@ -588,8 +592,8 @@ async def test_guarded_ar_registration_command_and_ack(monkeypatch):
             command = await http.post(
                 "/api/chat",
                 json={
-                    "message": "립 진하기를 낮춰 줘",
-                    "locale": "ko",
+                    "message": message,
+                    "locale": locale,
                     "requestId": str(request_id),
                     "requestType": "ar_command",
                     "guardContext": registration["guardContext"],
@@ -613,8 +617,8 @@ async def test_guarded_ar_registration_command_and_ack(monkeypatch):
             feedback = {
                 "requestId": str(request_id),
                 "commandId": str(command_id),
-                "message": "립 진하기를 낮춰 줘",
-                "locale": "ko",
+                "message": message,
+                "locale": locale,
                 "guardContext": body["guardContext"],
                 "result": json.dumps({"choice": choice, "status": "APPLIED", "extra": "test-data"}),
             }
@@ -629,6 +633,11 @@ async def test_guarded_ar_registration_command_and_ack(monkeypatch):
                 },
             )
             assert invalid.status_code == 422
+            ack_without_guard = await http.post(
+                "/api/chat/acks",
+                json={key: val for key, val in ack.items() if key != "guardContext"},
+            )
+            assert ack_without_guard.status_code == 503
             before = events.copy()
             for _ in range(2):
                 response = await http.post("/api/chat/acks", json=ack)
@@ -644,6 +653,7 @@ async def test_guarded_ar_registration_command_and_ack(monkeypatch):
             messages = narrator.await_args.args[0]
             assert json.loads(messages[-1]["content"]) == {
                 "message": feedback["message"],
+                "locale": locale,
                 "facts": {"reportedStatus": "APPLIED", "reportedDirection": "down"},
             }
             wrong = await http.post(

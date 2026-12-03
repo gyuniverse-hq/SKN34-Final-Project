@@ -257,3 +257,11 @@ def test_voice_offer_uses_only_current_screen_tools_and_rejects_video(client, mo
     engine = session if model.startswith("gpt-realtime") else session["delegation"]["responses"]
     assert engine["tools"][0]["parameters"]["properties"]["choice"]["enum"] == ["get_state/lip"]
     assert ("delegation" in session) == (model == "gpt-live-1")
+    provider.reset_mock()
+    monkeypatch.setattr(
+        "app.services.voice_session_service.get_settings",
+        lambda: Settings(env="local", input_guard_enabled=True),
+    )
+    guarded_headers = {"X-Vishue-Anonymous-Id": "guest-voice-guard-on-synthetic-0123456789-abcd"}
+    assert client.post(url, json=offer, headers=guarded_headers).status_code == 404
+    provider.assert_not_awaited()
