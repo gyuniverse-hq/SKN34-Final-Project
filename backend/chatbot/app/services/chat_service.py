@@ -197,6 +197,7 @@ def _unsupported_g2_change(message: str, slots: SearchPlan) -> bool:
         )
         or slots.ingredient_conditions
         or slots.ingredient_name
+        or (slots.product_requirement is not None and slots.product_requirement.operation != "keep")
         or refers_to_same_budget(message)
     )
 

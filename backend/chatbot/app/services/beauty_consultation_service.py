@@ -147,6 +147,9 @@ different purposes. Moisturizing is a preference, NEVER a replacement for a prod
 Existing broad categories lip/cheek/eye/base/suncare stay in category; use keep when
 no supported skincare subtype is requested. Keep existing foundation/cushion productType.
 Do not copy product-kind words into query; query is an explicit brand/product identity.
+A supported product kind is implemented, including when the user calls it a "type".
+Do not also list it in unsupportedConditions. For a kind change limited to the previous
+results, use refine/previous. An existing ingredient or price filter still applies.
 For a clearly named cosmetic product type outside that skincare enum, set operation=set,
 kind=null, name_term=the exact product-type words copied from quote. This is a Catalog product
 name condition, not a new supported efficacy claim. Keep the broad category and do not also
@@ -1060,7 +1063,19 @@ async def interpret_beauty(
                 {
                     "role": "system",
                     "content": PLAN_PROMPT
-                    + (PRODUCT_REQUIREMENT_PROMPT if req._product_contract_required else "")
+                    + (
+                        PRODUCT_REQUIREMENT_PROMPT
+                        if (
+                            req._product_contract_required
+                            or req._native_product_read is not None
+                            or (
+                                req.chat_context
+                                and req.chat_context.filters.category == "skincare"
+                                and req.chat_context.filters.option_search
+                            )
+                        )
+                        else ""
+                    )
                     + (
                         "\nserverProductRead is validated prior input, not new user intent. "
                         "A budget or ingredient refinement keeps its recommendation goals and "
@@ -1440,6 +1455,24 @@ async def execute_beauty(
         if native_read.operation == "recommend_profile":
             if skincare is None:
                 raise ApiError(503, "Recommendation is unavailable", "chatbot_unavailable")
+            targets = None
+            if plan.scope == "previous":
+                if (
+                    not previous
+                    or not 0 <= int(time.time()) - previous.issued_at <= CONTEXT_TTL_SECONDS
+                ):
+                    return _reply(
+                        TEXT[req.locale]["expired"],
+                        _context(effective_filters, [], int(time.time())),
+                    )
+                prior_ids = previous.candidate_ids
+                targets = (
+                    [ref for ref in previous.option_scope if ref.product_id in prior_ids]
+                    if previous.option_scope is not None
+                    else [IngredientSelection(product_id=pid) for pid in prior_ids]
+                )
+                if not targets:
+                    return _reply(TEXT[req.locale]["missing"], previous, result_type="empty")
             personalized = await _recommend_with_skin_type(
                 req,
                 plan,
@@ -1447,6 +1480,7 @@ async def execute_beauty(
                 effective_filters,
                 skincare,
                 allow_user_profile=True,
+                candidate_references=targets,
             )
             if personalized is None:
                 raise ApiError(
@@ -2848,9 +2882,17 @@ async def _recommend_with_skin_type(
     from app.schemas.consultation_task import ProductRequirement
     from app.services.product_search_contract import inspect_candidates
 
+    catalog_kinds = {
+        match.product.id: (
+            "serum" if match.subcategory in {"essence", "ampoule"} else match.subcategory
+        )
+        for match in result.overall_top10
+        if match.subcategory
+    }
     accepted, _, _ = inspect_candidates(
         [m.product for m in result.overall_top10],
         req._product_requirement or ProductRequirement(),
+        catalog_kinds=catalog_kinds,
     )
     accepted_ids = {p.id for p in accepted}
     scope = [
@@ -2884,7 +2926,9 @@ async def _recommend_with_skin_type(
     # The V4 goal is candidate evidence. Catalog does not verify moisturising efficacy.
     checks = filters.model_copy(update={"option_search": True, "moisturizing": False})
     try:
-        response = await _option_search(req, plan, catalog, checks, candidate_scope=scope)
+        response = await _option_search(
+            req, plan, catalog, checks, candidate_scope=scope, catalog_kinds=catalog_kinds
+        )
     except ApiError as exc:
         if exc.code in {"upstream_error", "option_search_unavailable"}:
             return None
@@ -2981,7 +3025,7 @@ def option_search_query(message, filters, requirement):
     )
 
 
-async def _option_search(req, plan, catalog, filters, *, candidate_scope=None):
+async def _option_search(req, plan, catalog, filters, *, candidate_scope=None, catalog_kinds=None):
     previous = req.chat_context
     if (
         candidate_scope is None
@@ -3072,7 +3116,9 @@ async def _option_search(req, plan, catalog, filters, *, candidate_scope=None):
         )
         response.tool_result.reason = "ingredient_name_confirmation"
         return response
-    result, assessment = assess_options(result, req._product_requirement)
+    result, assessment = assess_options(
+        result, req._product_requirement, catalog_kinds=catalog_kinds
+    )
     applied = []
     if plan.scope == "catalog" and filters.category in {"lip", "cheek"}:
         # Rank only checked sale options; a different shade on the same product is not evidence.

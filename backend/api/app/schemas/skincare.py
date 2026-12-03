@@ -310,6 +310,9 @@ class ConcernReason(ApiModel):
 
 class HybridMatch(ApiModel):
     product: Product
+    subcategory: Literal["toner", "essence", "serum", "ampoule", "lotion", "cream"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     option_id: str
     option_name: str
     price_krw: int = Field(alias="priceKRW")
