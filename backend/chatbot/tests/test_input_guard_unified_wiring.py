@@ -130,15 +130,36 @@ async def test_guard_precedes_unified_and_replays(safety_only, monkeypatch):
     storage = SessionInputGuardRepository(redis)
     guard_context = await storage.create_scope(owner)
     events = []
+    verified_sizes = []
+    scripted = scripted_provider(events)
+
+    async def provider(request):
+        result = await scripted(request)
+        payload = json.loads(request.content)
+        if len(payload.get("questions", [])) == 8:
+            facts = json.loads(payload["input"][0]["content"].split("\n", 1)[1])
+            verified_sizes.append(facts["session"].get("verifiedPreviousProductListSize"))
+        return result
 
     async def downstream(req, principal, *, pending=None):
-        assert set(events) == {"main", "moderation", "qualification"}
+        assert set(events[-3:]) == {"main", "moderation", "qualification"}
         assert principal == owner and req._server_history
         events.append("unified")
         return ChatResponse(
             answer="합성 정상 응답",
-            products=[],
-            chat_context=BeautyContext(issued_at=0, filters=BeautyFilters()),
+            products=[
+                {
+                    "id": "shown-product",
+                    "name": "Synthetic toner",
+                    "brand": "Fixture",
+                    "category": "skincare",
+                }
+            ],
+            chat_context=BeautyContext(
+                issued_at=0,
+                filters=BeautyFilters(category="skincare"),
+                candidate_ids=["shown-product", "reference-only"],
+            ),
         )
 
     unified = UnifiedConsultationService(AsyncMock())
@@ -148,7 +169,7 @@ async def test_guard_precedes_unified_and_replays(safety_only, monkeypatch):
         InputGuardClient(
             "synthetic",
             timeout_seconds=2,
-            transport=httpx.MockTransport(scripted_provider(events)),
+            transport=httpx.MockTransport(provider),
         )
     ) as client:
         gateway = InputGuardGateway(
@@ -174,6 +195,20 @@ async def test_guard_precedes_unified_and_replays(safety_only, monkeypatch):
         replay = await chat.answer(req, owner)
         assert replay.model_dump(mode="json") == response.model_dump(mode="json")
         assert events == before
+        if not safety_only:
+            legacy = AsyncMock(return_value=ChatResponse(answer="Synthetic follow-up", products=[]))
+            monkeypatch.setattr(chat, "_answer_session", legacy)
+            next_request = ChatRequest(
+                message="그중 토너는?",
+                locale="ko",
+                request_id=uuid4(),
+                guard_context=response.guard_context,
+                chat_context=response.chat_context,
+            )
+            followup = await chat.answer(next_request, owner)
+            assert followup.input_guard.decision == "ALLOW"
+            assert verified_sizes == [None, 1]
+            legacy.assert_awaited_once()
 
 
 @pytest.mark.anyio

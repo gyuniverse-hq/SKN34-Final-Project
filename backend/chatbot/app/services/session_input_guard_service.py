@@ -31,7 +31,11 @@ from app.schemas.input_guard_qualification import QualificationSources
 from app.schemas.input_guard_review import GuardBinding, GuardControlSnapshot
 from app.schemas.input_guard_session_cache import SessionGuardStyleState
 from app.schemas.input_guard_support import pending_support
-from app.schemas.session_input_guard import SessionGuardNormalCommit, SessionGuardRef
+from app.schemas.session_input_guard import (
+    SessionGuardNormalCommit,
+    SessionGuardNormalResult,
+    SessionGuardRef,
+)
 from app.services.chat_session_preflight_service import ChatSessionPreflight, read_chat_session
 from app.services.input_guard_caution_replay_service import caution_history_text
 from app.services.input_guard_caution_service import caution_answer_only
@@ -200,6 +204,39 @@ class SessionInputGuardAdapter:
             self._baseline = None
             raise GuardControlRejected("Parent execution deadline expired")
 
+    async def _verified_product_list_size(self, state) -> int:
+        if not state.context.candidate_ids:
+            return 0
+        try:
+            stored = await self._guard_repo.lookup_completed(
+                self._owner,
+                state.last_request_id,
+                state.last_fingerprint,
+                self._request.guard_context,
+            )
+            result = stored.request.normal_result if stored else None
+            if (
+                not isinstance(result, SessionGuardNormalResult)
+                or result.domain_session_id != state.session_id
+                or result.domain_state_version != state.state_version
+            ):
+                return 0
+            response = await self._guard_repo.load_normal_response(stored, self._repo)
+        except ApiError as exc:
+            if exc.code in {
+                "guard_context_expired",
+                "guard_context_unavailable",
+                "guard_request_conflict",
+            }:
+                return 0
+            raise
+        ids = [product.id for product in response.products]
+        return (
+            len(ids)
+            if len(ids) == len(set(ids)) and set(ids).issubset(state.context.candidate_ids)
+            else 0
+        )
+
     async def _read(self, *, require_current_ar=False) -> SessionGuardContext:
         self._check_deadline()
         if not isinstance(self._owner, str) or not self._owner.startswith(("user:", "guest:")):
@@ -235,6 +272,7 @@ class SessionInputGuardAdapter:
                     payload["inspectionPurpose"] = "SAFETY_ONLY"
                 safety_json = None
                 normal_history = ()
+                verified_product_list_size = 0
                 style_state = SessionGuardStyleState()
                 registered_ar = None
                 ar_adjustment = None
@@ -245,6 +283,16 @@ class SessionInputGuardAdapter:
                         source.request_id,
                     )
                     safety_json = scope.safety.model_dump_json()
+                    if (
+                        state is not None
+                        and not self._inspection_only
+                        and self._request.ar_context is None
+                        and self._request.screen_context is None
+                    ):
+                        verified_product_list_size = await self._verified_product_list_size(state)
+                        if verified_product_list_size:
+                            facts["verifiedPreviousProductListSize"] = verified_product_list_size
+                            payload["verifiedProductListSize"] = verified_product_list_size
                     normal_caches = await self._guard_repo.normal_history(scope)
                     for cache in normal_caches:
                         if cache._caution_execution is not None and not caution_answer_only(
@@ -454,7 +502,8 @@ class SessionInputGuardAdapter:
                 else:
                     product_reference = (
                         "AVAILABLE"
-                        if state and state.context.selected_product_id
+                        if verified_product_list_size
+                        or (state and state.context.selected_product_id)
                         else "UNVERIFIED"
                         if state and state.context.candidate_ids
                         else "MISSING"
