@@ -19,7 +19,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.core.config import get_settings
 from app.core.errors import ApiError
 from app.repositories.conversation_repository import ConversationRepository
-from app.repositories.memory_repository import MemoryRepository
+from app.repositories.memory_repository import MemoryRepository, normal_turn_source_valid
 from app.schemas.chat import ChatRequest, RecentChatMessage
 from app.schemas.consultation_state import MemoryFence, StoredConversationContextV2
 from app.schemas.input_guard import (
@@ -79,12 +79,48 @@ class PersistentGuardContext:
         )
 
 
+async def _verified_legacy_product_list_size(repo, room, owner, context, messages, eligible):
+    if context.product is None or not context.product.historical_candidate_refs:
+        return 0
+    latest = next((row for row in reversed(messages) if row.role == "assistant"), None)
+    if latest is None or latest.request_id is None or str(latest.id) not in eligible:
+        return 0
+    products = (latest.display_payload or {}).get("products")
+    if not isinstance(products, list) or not products:
+        return 0
+    ids = [product.get("id") for product in products if isinstance(product, dict)]
+    if len(ids) != len(products) or not all(isinstance(pid, str) and pid for pid in ids):
+        return 0
+    historical = context.product.historical_candidate_refs
+    if len(ids) != len(set(ids)) or not set(ids).issubset(historical):
+        return 0
+    turn = await repo.get_turn(owner.owner_id, latest.request_id)
+    if (
+        turn is None
+        or turn.conversation_id != room.id
+        or not normal_turn_source_valid(turn)
+        or turn.response_message_id != latest.id
+        or turn.committed_version is None
+        or not 0 < turn.committed_version <= room.conversation_version
+        or await repo.has_committed_state_update_after(
+            owner.owner_id, room.id, turn.committed_version
+        )
+    ):
+        return 0
+    return len(ids)
+
+
 async def _verified_product_list_size(repo, room, owner, raw_context, versions, messages, history):
     """Admit a displayed list only with its still-eligible, committed source turn."""
-    if not isinstance(room.context_json, dict) or not (
-        raw_context.get("activeReferenceSnapshotId")
-        or raw_context.get("active_reference_snapshot_id")
-    ):
+    if not isinstance(room.context_json, dict):
+        return 0
+    eligible = {message.id for message in history}
+    context = read_internal_context(raw_context)
+    if context.schema_version == 1:
+        return await _verified_legacy_product_list_size(
+            repo, room, owner, context, messages, eligible
+        )
+    if not context.active_reference_snapshot_id:
         return 0
     restored = read_compatible_state(
         raw_context,
@@ -106,7 +142,6 @@ async def _verified_product_list_size(repo, room, owner, raw_context, versions, 
     )
     if snapshot is None:
         return 0
-    eligible = {message.id for message in history}
     sources = {
         row.request_id: row.id
         for row in reversed(messages)
@@ -377,6 +412,9 @@ class PersistentInputGuardAdapter:
         if self._baseline is None:
             raise _interrupted()
         context = public_context(json.loads(self._baseline.context_json))
+        product = context.get("product")
+        if isinstance(product, dict):
+            product.pop("historicalCandidateRefs", None)
         safety = parse_guard_safety_state(json.loads(self._baseline.safety_json))
         facts = {
             "state": {

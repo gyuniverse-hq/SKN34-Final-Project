@@ -524,6 +524,18 @@ class ConversationRepository:
             return None
         return turn
 
+    async def has_committed_state_update_after(
+        self, owner_id: str, conversation_id: UUID, version: int
+    ) -> bool:
+        updates = select(ChatTurn.request_id).where(
+            ChatTurn.owner_id == owner_id,
+            ChatTurn.conversation_id == conversation_id,
+            ChatTurn.operation == "state_update",
+            ChatTurn.status == "COMMITTED",
+            ChatTurn.committed_version > version,
+        )
+        return bool(await self.session.scalar(select(updates.exists())))
+
     async def expire_turn(self, owner_id: str, request_id: UUID) -> bool:
         result = await self.session.execute(
             update(ChatTurn)

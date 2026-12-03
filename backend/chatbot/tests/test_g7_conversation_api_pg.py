@@ -1174,6 +1174,128 @@ def test_persistent_guard_qualifies_only_a_live_stored_product_list(api, state_c
     client.portal.call(probe)
 
 
+@pytest.mark.parametrize(
+    ("source", "expected_reference"),
+    [
+        ("displayed_cards", "AVAILABLE"),
+        ("no_cards", "UNVERIFIED"),
+        ("reordered_cards", "AVAILABLE"),
+        ("different_card", "UNVERIFIED"),
+        ("selection_updated", "UNVERIFIED"),
+        ("newer_text_only", "UNVERIFIED"),
+        ("memory_revoked", "MISSING"),
+    ],
+)
+def test_persistent_guard_qualifies_legacy_displayed_product_list(api, source, expected_reference):
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import update
+
+    from app.core.db import get_chat_sessionmaker
+    from app.models.conversation import ChatOwnerStatus
+    from app.schemas.chat import ChatRequest
+    from app.services.persistent_input_guard_service import PersistentInputGuardAdapter
+
+    client, _ = api
+    owner, room = f"synthetic-legacy-{uuid4()}", uuid4()
+
+    async def probe():
+        sessions = get_chat_sessionmaker()
+        first, later, followup = uuid4(), uuid4(), uuid4()
+        lease = datetime.now(UTC) + timedelta(seconds=45)
+        stored = {
+            "schemaVersion": 1,
+            "memoryRevocationEpoch": 0,
+            "product": {
+                "filters": {"category": "skincare"},
+                "historicalCandidateRefs": ["p1", "p2", "reference-only"],
+            },
+        }
+        product_ids = ["p1", "p2"]
+        if source == "reordered_cards":
+            product_ids.reverse()
+        elif source == "different_card":
+            product_ids[1] = "unrelated"
+        products = [
+            {"id": pid, "name": pid, "brand": "Fixture", "category": "skincare"}
+            for pid in product_ids
+        ]
+        async with sessions.begin() as session:
+            repo = ConversationRepository(session)
+            assert await repo.create(owner, room, uuid4(), {"type": "general"})
+            assert await repo.reserve_turn(owner, room, first, "a" * 64, 0, lease)
+            assert await repo.finish_reply(
+                owner,
+                room,
+                first,
+                uuid4(),
+                1,
+                0,
+                stored,
+                "Synthetic skincare request",
+                "Synthetic recommendation",
+                {"products": [] if source == "no_cards" else products},
+            )
+        version = 1
+        async with sessions.begin() as session:
+            repo = ConversationRepository(session)
+            if source == "selection_updated":
+                assert await repo.reserve_turn(
+                    owner, room, later, "b" * 64, version, lease, operation="state_update"
+                )
+                assert await repo.finish_state_update(owner, room, later, 1, version, stored)
+                version += 1
+            elif source == "newer_text_only":
+                assert await repo.reserve_turn(owner, room, later, "b" * 64, version, lease)
+                assert await repo.finish_reply(
+                    owner,
+                    room,
+                    later,
+                    uuid4(),
+                    1,
+                    version,
+                    stored,
+                    "Synthetic follow-up",
+                    "Synthetic answer without cards",
+                    {"products": []},
+                )
+                version += 1
+            elif source == "memory_revoked":
+                await session.execute(
+                    update(ChatOwnerStatus)
+                    .where(ChatOwnerStatus.owner_id == owner)
+                    .values(revocation_epoch=1)
+                )
+            assert await repo.reserve_turn(owner, room, followup, "c" * 64, version, lease)
+        request = ChatRequest(
+            locale="ko",
+            message="Synthetic question about previous products",
+            conversation_id=room,
+            request_id=followup,
+            expected_conversation_version=version,
+        )
+        guard = PersistentInputGuardAdapter(
+            sessions,
+            owner,
+            request,
+            "c" * 64,
+            policy_version="synthetic",
+            question_version="synthetic",
+            parent_deadline=asyncio.get_running_loop().time() + 10,
+        )
+        await guard.prepare()
+        qualified = await guard.qualification_sources()
+        facts = json.loads(guard.guard_messages()[0]["content"].split("\n", 1)[1])
+        assert dict(qualified.references)["product"] == expected_reference
+        assert facts.get("verifiedPreviousProductListSize") == (
+            2 if expected_reference == "AVAILABLE" else None
+        )
+        assert "reference-only" not in json.dumps(facts)
+
+    client.portal.call(probe)
+
+
 def test_real_checkpoint_cancel_then_replacement_before_old_finishes(api, record_property):
     import asyncio
     from concurrent.futures import ThreadPoolExecutor
