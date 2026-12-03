@@ -47,17 +47,17 @@ from app.services.unified_request_preparation import (
 )
 
 
-async def _verify_initial_catalog_selection(chat, request, parent_deadline):
+async def _verify_catalog_selection(chat, request, parent_deadline, *, same_session_product):
     screen, style = request.screen_context, request.style_context
     if (
-        request.chat_context is not None
+        (request.chat_context is not None or requires_legacy_context(request))
+        and not same_session_product
         or request.style_search
         or request.style_compare
         or request.ar_context is not None
         or request.guard_safety_only
         or chat._catalog is None
         or chat._unified is None
-        or requires_legacy_context(request)
         or screen
         and (screen.ingredient_comparison is not None or screen.look_id and screen.style_id)
         or style
@@ -70,6 +70,8 @@ async def _verify_initial_catalog_selection(chat, request, parent_deadline):
         if look is not None and look != screen_look:
             return None
         look = screen_look
+    if same_session_product and look is not None:
+        return None
     if look is None and not (screen and screen.product_id):
         return None
     if look is not None and screen and (screen.product_id or screen.option_id or screen.shade_id):
@@ -185,8 +187,11 @@ async def answer_guarded_session(chat, request, owner):
     catalog_selection = None
     if source.execution_context_unverified:
         if source.source_ready:
-            catalog_selection = await _verify_initial_catalog_selection(
-                chat, request, parent_deadline
+            catalog_selection = await _verify_catalog_selection(
+                chat,
+                request,
+                parent_deadline,
+                same_session_product=source.screen_product_matches_session,
             )
         if catalog_selection is not None:
             adapter = create_adapter(catalog_selection=catalog_selection)

@@ -30,6 +30,8 @@ from app.schemas.chat import (
     BeautyFilters,
     ChatRequest,
     ChatResponse,
+    ChatSessionRef,
+    ChatSessionState,
 )
 from app.services.ar_control_service import ArControlAgent, get_ar_control_agent
 from app.services.chat_service import ChatService, get_chat_service
@@ -221,18 +223,24 @@ async def test_guard_precedes_unified_and_replays(safety_only, monkeypatch):
         "verified_look",
         "missing_look",
         "client_recipe",
+        "followup_verified",
+        "followup_mismatched_option",
+        "followup_different_server_product",
     ],
 )
-async def test_first_screen_is_admitted_only_with_catalog_proof(selection, monkeypatch):
+async def test_screen_is_admitted_only_with_catalog_proof(selection, monkeypatch):
     owner = "guest:synthetic-screen"
     redis = RedisDouble()
     monkeypatch.setattr(redis, "pipeline", lambda transaction=True: GuardPipeline(redis))
     sessions = ChatSessionRepository(redis)
     reference = await SessionInputGuardRepository(redis).create_scope(owner)
     look_selection = selection in {"verified_look", "missing_look", "client_recipe"}
-    verified = selection in {"verified", "verified_look"}
+    verified = selection in {"verified", "verified_look", "followup_verified"}
     events, observed_facts = [], []
-    scripted = scripted_provider(events, service_scope="in_scope" if verified else "out_of_scope")
+    followup = selection.startswith("followup_")
+    scripted = scripted_provider(
+        events, service_scope="in_scope" if verified or followup else "out_of_scope"
+    )
 
     async def provider(request):
         result = await scripted(request)
@@ -262,7 +270,7 @@ async def test_first_screen_is_admitted_only_with_catalog_proof(selection, monke
         get_product_option=AsyncMock(
             return_value=SimpleNamespace(
                 product_id="other-product"
-                if selection == "mismatched_option"
+                if selection in {"mismatched_option", "followup_mismatched_option"}
                 else "fixture-product",
                 option_id="fixture-option",
                 ar_shade_id="fixture-shade",
@@ -311,6 +319,48 @@ async def test_first_screen_is_admitted_only_with_catalog_proof(selection, monke
                 },
             }
         )
+        if followup:
+            now = int(time.time())
+            session = ChatSessionRef(
+                session_id=uuid4(),
+                session_token="test-session-token-verified-owner",
+                result_set_id=uuid4(),
+                state_version=1,
+                expires_at=now + 600,
+            )
+            selected = (
+                "different-server-product"
+                if selection == "followup_different_server_product"
+                else "fixture-product"
+            )
+            stored = BeautyContext(
+                issued_at=now,
+                filters=BeautyFilters(category="base"),
+                candidate_ids=[selected],
+                selected_product_id=selected,
+            )
+            await sessions.commit(
+                ChatSessionState(
+                    session_id=session.session_id,
+                    owner=owner,
+                    owner_kind="guest",
+                    token_hash=sha256(session.session_token.encode()).hexdigest(),
+                    result_set_id=session.result_set_id,
+                    state_version=1,
+                    context=stored,
+                    created_at=now,
+                    result_created_at=now,
+                    expires_at=session.expires_at,
+                    last_request_id=uuid4(),
+                    last_fingerprint="test:previous-request",
+                    last_response={},
+                ),
+                None,
+            )
+            # A client-selected product in chatContext must not override the saved selection.
+            context["chat_context"] = stored.model_copy(
+                update={"session": session, "selected_product_id": "fixture-product"}
+            )
         request = ChatRequest(
             message="이 룩에 대해 알려줘" if look_selection else "성분을 확인해 줘",
             locale="ko",
@@ -319,7 +369,8 @@ async def test_first_screen_is_admitted_only_with_catalog_proof(selection, monke
             **context,
         )
         response = await chat.answer(request, owner)
-        assert response.input_guard.decision == ("ALLOW" if verified else "REDIRECT")
+        expected = "ALLOW" if verified else "UNAVAILABLE" if followup else "REDIRECT"
+        assert response.input_guard.decision == expected
         assert response.input_guard.context_eligible == verified
         assert len(observed_facts) == 1
         fact = "catalogScreenLookVerified" if look_selection else "catalogScreenProductVerified"
@@ -352,7 +403,10 @@ async def test_first_screen_is_admitted_only_with_catalog_proof(selection, monke
             else:
                 catalog.get_style_look.assert_awaited_once_with("video", "fixture-look")
         else:
-            catalog.get_product.assert_awaited_once_with("fixture-product")
+            if selection == "followup_different_server_product":
+                catalog.get_product.assert_not_awaited()
+            else:
+                catalog.get_product.assert_awaited_once_with("fixture-product")
             catalog.get_style_look.assert_not_awaited()
 
 

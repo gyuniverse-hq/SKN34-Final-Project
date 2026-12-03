@@ -154,6 +154,7 @@ class SessionGuardContext:
     style_state_json: str = field(default="{}", repr=False)
     inspection_only: bool = False
     execution_context_unverified: bool = False
+    screen_product_matches_session: bool = False
     caution_supported: bool = field(default=False, compare=False)
 
 
@@ -257,17 +258,32 @@ class SessionInputGuardAdapter:
                 if _source_policy() != policy:
                     raise GuardControlRejected("Session source policy changed during read")
                 state = source.state
+                screen = self._request.screen_context
+                screen_product_matches_session = bool(
+                    state
+                    and state.context.compound is None
+                    and state.context.selected_product_id
+                    and screen
+                    and screen.product_id == state.context.selected_product_id
+                )
+                catalog_selection = self._catalog_selection
+                if (
+                    catalog_selection == "product"
+                    and self._request.chat_context is not None
+                    and not screen_product_matches_session
+                ):
+                    catalog_selection = None
                 facts = source.guard_facts()
                 payload = {"source": source.snapshot_fingerprint, **policy}
-                if self._catalog_selection is not None:
+                if catalog_selection is not None:
                     name = (
                         "catalogScreenProductVerified"
-                        if self._catalog_selection == "product"
+                        if catalog_selection == "product"
                         else "catalogScreenLookVerified"
                     )
                     facts[name] = payload[name] = True
                     selection = {
-                        "referenceKind": self._catalog_selection,
+                        "referenceKind": catalog_selection,
                         "referenceStatus": "AVAILABLE",
                         "source": "CURRENT_REQUEST_SELECTION_VALIDATED_BY_CATALOG",
                         "isReviewedTechniqueProof": False,
@@ -449,7 +465,7 @@ class SessionInputGuardAdapter:
                 style_verified = (
                     (
                         not self._request.style_context
-                        or self._catalog_selection == "style"
+                        or catalog_selection == "style"
                         or self._request.style_context == style_state.context
                     )
                     and (
@@ -482,9 +498,7 @@ class SessionInputGuardAdapter:
                     facts["styleStateSource"] = "SERVER_NORMAL_RESPONSE"
                     facts["styleStateIsReviewedTechniqueProof"] = False
                 execution_context_unverified = bool(
-                    self._request.screen_context
-                    and self._catalog_selection is None
-                    or not style_verified
+                    self._request.screen_context and catalog_selection is None or not style_verified
                 )
                 additional = bool(
                     self._request.ar_context
@@ -529,9 +543,9 @@ class SessionInputGuardAdapter:
                         if state and state.context.candidate_ids
                         else "MISSING"
                     )
-                if self._request.screen_context is not None and self._catalog_selection != "style":
+                if self._request.screen_context is not None and catalog_selection != "style":
                     product_reference = (
-                        "AVAILABLE" if self._catalog_selection == "product" else "UNVERIFIED"
+                        "AVAILABLE" if catalog_selection == "product" else "UNVERIFIED"
                     )
                 result = SessionGuardContext(
                     binding=GuardBinding(
@@ -563,7 +577,7 @@ class SessionInputGuardAdapter:
                             "UNVERIFIED"
                             if not style_verified
                             else "AVAILABLE"
-                            if self._catalog_selection == "style"
+                            if catalog_selection == "style"
                             or style_state.context
                             or style_state.candidates
                             else "MISSING",
@@ -593,6 +607,7 @@ class SessionInputGuardAdapter:
                     style_state_json=style_state.model_dump_json(),
                     inspection_only=self._inspection_only,
                     execution_context_unverified=execution_context_unverified,
+                    screen_product_matches_session=screen_product_matches_session,
                     caution_supported=caution_supported,
                 )
         except TimeoutError:
