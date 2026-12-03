@@ -30,7 +30,7 @@ from app.schemas.knowledge import (
 )
 
 logger = logging.getLogger(__name__)
-PROMPT_VERSION = "terra-b-claim-scope-v6"
+PROMPT_VERSION = "terra-b-claim-scope-v7"
 CONTEXT_VERSION = "same-source-b-1050-citations-v2"
 EMBEDDING_MODEL = "text-embedding-3-large"
 CONTEXT_BUDGET = 1050
@@ -101,6 +101,8 @@ phrases and one short reason per review, without restating the question or quote
 Resolve references using prior_user_context, then derive required items only from the current
 question. Do not inherit earlier requests as new requirements or require an exhaustive list
 of subcases unless asked. Split distinct requested items; keep related optional advice optional.
+At least one requirement must describe the actual fact or action requested and be required.
+Optional response formats or missing evidence do not make that requested content optional.
 Keep explicit targets, setting, product, area, study arm, metric and time, even if unanswered.
 Accept applicable alternatives for open advice. Set adequate_context for all required items
 based on all excerpts, independently of the draft. Do not assume which study an ambiguous

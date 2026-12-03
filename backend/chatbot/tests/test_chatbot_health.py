@@ -37,7 +37,7 @@ def test_health_and_readiness_without_langfuse(monkeypatch, redis, catalog, stat
             "catalog": catalog,
             "llmConfigured": False,
             "llmModel": "test-model",
-            "promptVersions": {"g1": "g1-ko-v7", "knowledge": "terra-b-claim-scope-v6"},
+            "promptVersions": {"g1": "g1-ko-v7", "knowledge": "terra-b-claim-scope-v7"},
         }
 
 
