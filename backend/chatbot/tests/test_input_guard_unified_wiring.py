@@ -67,6 +67,7 @@ def scripted_provider(events, medical_category="general"):
         if request.url.path.endswith("/moderations"):
             events.append("moderation")
             body = moderation_body()
+            body["id"] = f"modr_{len(events)}"
             body["results"][0].update(flagged=False)
             flags = body["results"][0]["categories"]
             body["results"][0]["categories"] = dict.fromkeys(flags, False)
@@ -173,6 +174,87 @@ async def test_guard_precedes_unified_and_replays(safety_only, monkeypatch):
         replay = await chat.answer(req, owner)
         assert replay.model_dump(mode="json") == response.model_dump(mode="json")
         assert events == before
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("status", "code", "recoverable"),
+    [
+        (504, "compound_plan_timeout", True),
+        (422, "consultation_plan_invalid", True),
+        (422, "chat_catalog_changed", True),
+        (503, "catalog_unavailable", True),
+        (409, "conversation_needs_revalidation", True),
+        (503, "guard_storage_unavailable", False),
+    ],
+)
+async def test_guarded_execution_failure_replay_and_next_request(
+    status, code, recoverable, monkeypatch
+):
+    owner = "guest:synthetic"
+    redis = RedisDouble()
+    monkeypatch.setattr(redis, "pipeline", lambda transaction=True: GuardPipeline(redis))
+    sessions = ChatSessionRepository(redis)
+    reference = await SessionInputGuardRepository(redis).create_scope(owner)
+    events = []
+    downstream = AsyncMock(
+        side_effect=[
+            ApiError(status, "Initial consultation failure", code),
+            ChatResponse(answer="Synthetic follow-up", products=[]),
+        ]
+    )
+    unified = UnifiedConsultationService(AsyncMock())
+    monkeypatch.setattr(unified, "_answer", downstream)
+    main, candidate = _contracts()
+    async with aclosing(
+        InputGuardClient(
+            "synthetic",
+            timeout_seconds=2,
+            transport=httpx.MockTransport(scripted_provider(events)),
+        )
+    ) as client:
+        gateway = InputGuardGateway(
+            InputGuardService(client, main, policy_version="synthetic", contract_version=3),
+            candidate,
+            inspection_seconds=4,
+            parent_seconds=8,
+        )
+        chat = ChatService(None, None, sessions=sessions, unified=unified, input_guard=gateway)
+        request = ChatRequest(
+            message="Synthetic makeup question",
+            locale="ko",
+            request_id=uuid4(),
+            guard_context=reference,
+        )
+        next_request = request.model_copy(
+            update={"message": "Synthetic follow-up question", "request_id": uuid4()}
+        )
+        with pytest.raises(ApiError) as initial:
+            await chat.answer(request, owner)
+        assert (initial.value.status, initial.value.code) == (status, code)
+        first_calls = tuple(events)
+        assert sorted(first_calls) == ["main", "moderation", "qualification"]
+        with pytest.raises(ApiError) as replay:
+            await chat.answer(request, owner)
+        if recoverable:
+            assert (replay.value.status, replay.value.code, replay.value.message) == (
+                initial.value.status,
+                initial.value.code,
+                initial.value.message,
+            )
+        else:
+            assert (replay.value.status, replay.value.code) == (409, "guard_request_in_progress")
+        assert tuple(events) == first_calls and downstream.await_count == 1
+        if recoverable:
+            response = await chat.answer(next_request, owner)
+            assert response.input_guard.decision == "ALLOW"
+            assert response.guard_context.version == reference.version + 1
+            assert downstream.await_count == 2
+        else:
+            with pytest.raises(ApiError) as later:
+                await chat.answer(next_request, owner)
+            assert (later.value.status, later.value.code) == (409, "guard_request_conflict")
+            assert tuple(events) == first_calls and downstream.await_count == 1
 
 
 @pytest.mark.anyio

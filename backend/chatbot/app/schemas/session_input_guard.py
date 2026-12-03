@@ -163,6 +163,16 @@ class SessionGuardRequest(GuardModel):
             "consultation_cancelled",
             "upstream_error",
             "chatbot_unavailable",
+            "compound_plan_timeout",
+            "consultation_plan_invalid",
+            "chat_catalog_changed",
+            "invalid_chat_selection",
+            "catalog_unavailable",
+            "consultation_budget_exceeded",
+            "conversation_needs_revalidation",
+            "consultation_state_transition_required",
+            "consultation_context_conflict",
+            "chat_clarification_conflict",
         ]
         | None
     ) = Field(

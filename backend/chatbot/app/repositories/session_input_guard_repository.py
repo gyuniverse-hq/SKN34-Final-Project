@@ -54,14 +54,36 @@ def _expired():
     return ApiError(410, "Guard context expired; start a new conversation", "guard_context_expired")
 
 
+_EXECUTION_FAILURE_ERRORS = {
+    "upstream_error": (502, "Chatbot is temporarily unavailable"),
+    "chatbot_unavailable": (503, "Chatbot is temporarily unavailable"),
+    "consultation_timeout": (503, "Consultation did not complete"),
+    "consultation_cancelled": (503, "Consultation did not complete"),
+    "compound_plan_timeout": (504, "Consultation planning timed out"),
+    "consultation_plan_invalid": (422, "Consultation plan could not be validated"),
+    "chat_catalog_changed": (422, "Catalog candidates changed; search again"),
+    "invalid_chat_selection": (422, "Invalid chat selection"),
+    "catalog_unavailable": (503, "Catalog is unavailable"),
+    "consultation_budget_exceeded": (503, "Consultation execution limit reached"),
+    "conversation_needs_revalidation": (409, "Conversation selection needs revalidation"),
+    "consultation_state_transition_required": (409, "Stored context requires revalidation"),
+    "consultation_context_conflict": (409, "Consultation execution needs revalidation"),
+    "chat_clarification_conflict": (409, "Clarification changed"),
+}
+
+
+def is_known_execution_failure(error: ApiError) -> bool:
+    # Storage and acknowledgement errors fall outside the confirmed execution failures.
+    failure = _EXECUTION_FAILURE_ERRORS.get(error.code)
+    return failure is not None and failure[0] == error.status
+
+
 def execution_failure_error(code):
-    if code in {"upstream_error", "chatbot_unavailable"}:
-        return ApiError(
-            502 if code == "upstream_error" else 503, "Chatbot is temporarily unavailable", code
-        )
-    if code in {"consultation_timeout", "consultation_cancelled"}:
-        return ApiError(503, "Consultation did not complete", code)
-    raise ValueError("Invalid normal execution failure")
+    failure = _EXECUTION_FAILURE_ERRORS.get(code)
+    if failure is None:
+        raise ValueError("Invalid normal execution failure")
+    status, message = failure
+    return ApiError(status, message, code)
 
 
 @dataclass(frozen=True)
@@ -1006,13 +1028,7 @@ class SessionInputGuardRepository:
         """Fence failed work without changing domain, safety, history or Guard verdicts."""
         execution = GuardExecutionV4.model_validate(execution.model_dump(mode="json"))
         if (
-            code
-            not in {
-                "consultation_timeout",
-                "consultation_cancelled",
-                "upstream_error",
-                "chatbot_unavailable",
-            }
+            code not in _EXECUTION_FAILURE_ERRORS
             or execution.binding != reservation.request.binding
             or execution.decision not in {"ALLOW", "ALLOW_WITH_CAUTION"}
         ):

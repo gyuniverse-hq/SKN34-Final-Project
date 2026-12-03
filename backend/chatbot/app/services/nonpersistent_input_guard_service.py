@@ -10,6 +10,7 @@ from app.repositories.owner_deletion_repository import legacy_owner_access
 from app.repositories.session_input_guard_repository import (
     SessionInputGuardRepository,
     execution_failure_error,
+    is_known_execution_failure,
 )
 from app.schemas.chat import RecentChatMessage
 from app.schemas.input_guard import parse_guard_receipt
@@ -276,10 +277,7 @@ async def answer_guarded_session(chat, request, owner):
         except (TimeoutError, asyncio.CancelledError, UpstreamError, ApiError) as exc:
             cancelled = isinstance(exc, asyncio.CancelledError)
             if isinstance(exc, ApiError):
-                if (exc.status, exc.code) not in {
-                    (502, "upstream_error"),
-                    (503, "chatbot_unavailable"),
-                }:
+                if not is_known_execution_failure(exc):
                     raise
                 code = exc.code
             else:
