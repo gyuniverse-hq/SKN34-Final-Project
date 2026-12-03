@@ -1,18 +1,22 @@
 import { useEffect, useRef, useState } from 'react';
 import { Platform } from 'react-native';
-import type { AudioRecorder } from 'expo-audio';
-import { File } from 'expo-file-system';
+import { uuid } from 'expo';
+import type { AudioPlayer, AudioRecorder } from 'expo-audio';
+import { File, Paths } from 'expo-file-system';
 import * as Speech from 'expo-speech';
-import { apiPostOwned, subscribeArIdentityChange } from '@/lib/api';
+import { apiPostOwned, subscribeArIdentityChange, type ArRequestOwner } from '@/lib/api';
 import { encodeArVoiceContext } from '@/lib/arVoiceContext';
+import { getCurrentUserId } from '@/lib/auth';
 import { useI18n, type Language, type TranslationKey } from '@/lib/i18n';
 
-type Phase = 'idle' | 'preparing' | 'recording' | 'hearing' | 'transcribing' | 'thinking' | 'speaking' | 'ending';
+type Phase = 'idle' | 'preparing' | 'recording' | 'hearing' | 'transcribing' | 'thinking' | 'speaking' | 'aiSpeaking' | 'ending';
 type Audio = typeof import('expo-audio');
 const MAX_SEGMENT_MS = 30_000;
 const QUIET_MS = 1_200;
 const SAMPLE_MS = 100;
 const TRANSCRIPTION_TIMEOUT_MS = 15_000;
+const SPEECH_REQUEST_TIMEOUT_MS = 30_000;
+const PLAYBACK_TIMEOUT_MS = 65_000;
 const SPEECH_LOCALES: Record<Language, string> = { en: 'en-US', ko: 'ko-KR', ja: 'ja-JP', zh: 'zh-CN' };
 
 class MeterUnavailable extends Error {}
@@ -146,6 +150,40 @@ async function capture(audio: Audio, signal: AbortSignal, setPhase: (phase: Phas
   }
 }
 
+async function playReplyAudio(wav: ArrayBuffer, signal: AbortSignal, onStart: () => void) {
+  const audio: Audio = require('expo-audio');
+  const file = new File(Paths.cache, `ar-reply-${uuid.v4()}.wav`);
+  try {
+    await file.create();
+    await file.write(wav);
+    if (signal.aborted) return;
+    await audio.setAudioModeAsync({ allowsRecording: false, playsInSilentMode: true });
+    if (signal.aborted) return;
+    const player = audio.createAudioPlayer({ uri: file.uri });
+    let listener: ReturnType<AudioPlayer['addListener']> | undefined;
+    try {
+      let started = false;
+      const playback = new Promise<void>((resolve, reject) => {
+        listener = player.addListener('playbackStatusUpdate', status => {
+          if (status.error) reject(new Error(status.error));
+          else if (status.didJustFinish) resolve();
+          else if (status.playing && !started && !signal.aborted) {
+            started = true;
+            onStart();
+          }
+        });
+        player.play();
+      });
+      await beforeDeadline(playback, Date.now() + PLAYBACK_TIMEOUT_MS, signal);
+    } finally {
+      listener?.remove();
+      player.remove();
+    }
+  } finally {
+    if (file.exists) await file.delete();
+  }
+}
+
 export function useArVoice(
   active: boolean,
   onTranscript: (text: string, signal: AbortSignal, onPainted?: () => void) => Promise<string | undefined>,
@@ -160,15 +198,14 @@ export function useArVoice(
   const generation = useRef(0);
   const session = useRef<AbortController | null>(null);
   const output = useRef(true);
-  const finishSpeech = useRef<(() => void) | null>(null);
+  const cancelReply = useRef<(() => Promise<void> | undefined) | null>(null);
   const send = useRef(onTranscript);
   const keywordsForTurn = useRef(getKeywords);
   send.current = onTranscript;
   keywordsForTurn.current = getKeywords;
 
   function stopSpeech() {
-    const done = finishSpeech.current;
-    if (done) return Speech.stop().catch(() => {}).finally(done);
+    return cancelReply.current?.();
   }
 
   function end() {
@@ -185,21 +222,52 @@ export function useArVoice(
     return () => { unsubscribe(); end(); };
   }, [enabled, language]);
 
-  function speak(text: string, onStart?: () => void) {
-    return new Promise<void>((resolve) => {
-      const done = () => {
-        if (finishSpeech.current === done) finishSpeech.current = null;
-        resolve();
-      };
-      finishSpeech.current = done;
-      const failed = () => {
-        if (finishSpeech.current === done) setNotice('ar.voice.speechFailed');
-        done();
-      };
-      try {
-        Speech.speak(text, { language: SPEECH_LOCALES[language], onStart, onDone: done, onStopped: done, onError: failed });
-      } catch { failed(); }
-    });
+  async function speak(text: string, owner?: ArRequestOwner, onStart?: (generated: boolean) => void) {
+    const controller = new AbortController();
+    const { signal } = controller;
+    let stopDevice: (() => Promise<void>) | undefined;
+    const cancel = () => {
+      controller.abort();
+      return stopDevice?.();
+    };
+    cancelReply.current = cancel;
+    setNotice(null);
+    try {
+      let wav: ArrayBuffer | null = null;
+      if (owner?.kind === 'user') {
+        const request = apiPostOwned<ArrayBuffer | null>('/api/chat/ar-control/speech', { text }, {
+          expectedOwner: owner,
+          signal,
+          readResponse: async response => {
+            if (response.status === 204) return null;
+            if (response.headers.get('content-type') !== 'audio/wav') throw new Error('Invalid reply audio');
+            return response.arrayBuffer();
+          },
+        });
+        const reply = await beforeDeadline(request, Date.now() + SPEECH_REQUEST_TIMEOUT_MS, signal);
+        wav = reply.data;
+      }
+      if (signal.aborted) return;
+      if (wav) {
+        await playReplyAudio(wav, signal, () => onStart?.(true));
+      } else {
+        await new Promise<void>((resolve, reject) => {
+          stopDevice = () => Speech.stop().catch(() => {}).finally(resolve);
+          Speech.speak(text, {
+            language: SPEECH_LOCALES[language],
+            onStart: () => { if (!signal.aborted) onStart?.(false); },
+            onDone: resolve,
+            onStopped: resolve,
+            onError: reject,
+          });
+        });
+      }
+    } catch {
+      if (!signal.aborted) setNotice('ar.voice.speechFailed');
+    } finally {
+      controller.abort();
+      if (cancelReply.current === cancel) cancelReply.current = null;
+    }
   }
 
   async function run() {
@@ -220,18 +288,18 @@ export function useArVoice(
         const recording = await capture(audio, signal, setPhase);
         if (signal.aborted || !recording) continue;
         const request = new AbortController();
-        let text: string | undefined;
+        let transcript: { data: { text: string }; owner: ArRequestOwner };
         try {
-          const { data } = await beforeDeadline(apiPostOwned<{ text: string }>(
+          transcript = await beforeDeadline(apiPostOwned<{ text: string }>(
             '/api/chat/ar-control/transcribe', recording.bytes, {
               signal: request.signal, transcriptionContext: encodeArVoiceContext(language, keywordsForTurn.current()),
             }),
           recording.expiresAt, signal);
-          text = data.text?.trim();
         } finally {
           request.abort();
         }
         if (signal.aborted) return;
+        const text = transcript.data.text?.trim();
         if (!text) throw new Error('Empty transcript');
         setPhase('thinking');
         const elapsed = () => Date.now() - recording.speechEnd;
@@ -242,7 +310,8 @@ export function useArVoice(
         });
         if (!signal.aborted && output.current && answer) {
           setPhase('speaking');
-          await speak(answer, () => {
+          await speak(answer, transcript.owner, generated => {
+            if (generated) setPhase('aiSpeaking');
             if (__DEV__) console.info('[ar-voice-timing]', { screenMs, speechMs: elapsed() });
           });
         }
@@ -271,10 +340,18 @@ export function useArVoice(
   }
 
   function beginReply() {
-    const turn = generation.current;
-    stopSpeech();
-    return (text: string | undefined) => {
-      if (enabled && turn === generation.current && text && output.current && !session.current) void speak(text);
+    const turn = ++generation.current;
+    const stopped = stopSpeech();
+    const canSpeak = () => enabled && turn === generation.current && output.current && !session.current;
+    return async (text: string | undefined) => {
+      if (!text || !canSpeak()) return;
+      try {
+        const userId = await getCurrentUserId();
+        await stopped;
+        if (canSpeak()) await speak(text, userId ? { kind: 'user', id: userId } : undefined);
+      } catch {
+        if (canSpeak()) setNotice('ar.voice.speechFailed');
+      }
     };
   }
 

@@ -59,6 +59,7 @@ chatbot:
     NEO4J_URI: ""
     LLM_MODEL: "gpt-6-luna"
     LLM_BASE_URL: "https://api.openai.com/v1"
+    STT_MODEL: "gpt-transcribe"
 
 # No Neo4j copy job in production; knowledge is on RDS pgvector.
 syncGraph:
