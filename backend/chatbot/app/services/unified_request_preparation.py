@@ -137,6 +137,23 @@ def requires_legacy_context(request) -> bool:
     )
 
 
+async def validate_catalog_product_selection(read, product_id, option_id, shade_id):
+    product = await read("get_product", product_id)
+    if product is None or product.id != product_id:
+        raise ApiError(409, "Selected product changed", "conversation_needs_revalidation")
+    if shade_id and not any(shade.id == shade_id for shade in product.shades):
+        raise ApiError(409, "Selected shade changed", "conversation_needs_revalidation")
+    if option_id:
+        option = await read("get_product_option", product_id, option_id)
+        if (
+            option is None
+            or (option.product_id, option.option_id) != (product_id, option_id)
+            or shade_id is not None
+            and option.ar_shade_id != shade_id
+        ):
+            raise ApiError(409, "Selected option changed", "conversation_needs_revalidation")
+
+
 class UnifiedRequestPreparation:
     def __init__(self, runtime: SpecialistRuntime, settings: Settings):
         self._runtime, self._settings = runtime, settings
@@ -205,22 +222,7 @@ class UnifiedRequestPreparation:
             identity = ("product", product_id, option_id, shade_id)
             if identity in validated:
                 return
-            product = await catalog_read("get_product", product_id)
-            if product is None or product.id != product_id:
-                raise ApiError(409, "Selected product changed", "conversation_needs_revalidation")
-            if shade_id and not any(shade.id == shade_id for shade in product.shades):
-                raise ApiError(409, "Selected shade changed", "conversation_needs_revalidation")
-            if option_id:
-                option = await catalog_read("get_product_option", product_id, option_id)
-                if (
-                    option is None
-                    or (option.product_id, option.option_id) != (product_id, option_id)
-                    or shade_id is not None
-                    and option.ar_shade_id != shade_id
-                ):
-                    raise ApiError(
-                        409, "Selected option changed", "conversation_needs_revalidation"
-                    )
+            await validate_catalog_product_selection(catalog_read, product_id, option_id, shade_id)
             validated.add(identity)
 
         async def validate_read(read, shared_budget):

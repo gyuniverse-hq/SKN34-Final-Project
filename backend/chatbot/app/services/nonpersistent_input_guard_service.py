@@ -40,6 +40,44 @@ from app.services.session_input_guard_service import (
     SessionInputGuardAdapter,
     prepare_normal_guard_commit,
 )
+from app.services.unified_request_preparation import (
+    requires_legacy_context,
+    validate_catalog_product_selection,
+)
+
+
+async def _verify_initial_screen_product(chat, request, parent_deadline):
+    screen = request.screen_context
+    if (
+        screen is None
+        or not screen.product_id
+        or screen.look_id
+        or screen.style_id
+        or screen.ingredient_comparison is not None
+        or request.chat_context is not None
+        or request.style_context is not None
+        or request.style_search
+        or request.ar_context is not None
+        or request.guard_safety_only
+        or chat._catalog is None
+        or chat._unified is None
+        or requires_legacy_context(request)
+    ):
+        return False
+
+    async def read(method, *args):
+        return await getattr(chat._catalog, method)(*args)
+
+    try:
+        # Leave provider time available when Catalog is slow or unavailable.
+        deadline = min(parent_deadline, asyncio.get_running_loop().time() + 1.5)
+        async with asyncio.timeout_at(deadline):
+            await validate_catalog_product_selection(
+                read, screen.product_id, screen.option_id, screen.shade_id
+            )
+    except (ApiError, UpstreamError, TimeoutError):
+        return False
+    return True
 
 
 async def answer_guarded_session(chat, request, owner):
@@ -118,7 +156,8 @@ async def answer_guarded_session(chat, request, owner):
             return restored
     parent_deadline = asyncio.get_running_loop().time() + guard.parent_seconds
     caution_capability = partial(chat.supports_guard_caution, request.model_copy(deep=True))
-    adapter = SessionInputGuardAdapter(
+    create_adapter = partial(
+        SessionInputGuardAdapter,
         chat._sessions,
         owner,
         request,
@@ -128,21 +167,18 @@ async def answer_guarded_session(chat, request, owner):
         guard_repo=repo,
         caution_capability=caution_capability,
     )
+    adapter = create_adapter()
     source = await adapter.prepare()
     if source.execution_context_unverified:
-        # Keep the original identity/body; only the verified safety view may be inspected.
-        adapter = SessionInputGuardAdapter(
-            chat._sessions,
-            owner,
-            request,
-            policy_version=guard.engine.policy_version,
-            question_version=guard.engine.question_version,
-            parent_deadline=parent_deadline,
-            guard_repo=repo,
-            inspection_only=True,
-            caution_capability=caution_capability,
+        verified_product = source.source_ready and await _verify_initial_screen_product(
+            chat, request, parent_deadline
         )
-        source = await adapter.prepare()
+        if verified_product:
+            adapter = create_adapter(screen_product_verified=True)
+            source = await adapter.prepare()
+        if source.execution_context_unverified:
+            adapter = create_adapter(inspection_only=True)
+            source = await adapter.prepare()
     resolution, error = None, None
     try:
         resolution = await guard.inspect(adapter, parent_deadline=parent_deadline)

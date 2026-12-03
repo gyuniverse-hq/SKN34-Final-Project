@@ -171,6 +171,7 @@ class SessionInputGuardAdapter:
         owner_access=legacy_owner_access,
         guard_repo: SessionInputGuardRepository | None = None,
         inspection_only: bool = False,
+        screen_product_verified: bool = False,
         caution_capability: Callable[[], bool] | None = None,
     ):
         if (
@@ -190,6 +191,7 @@ class SessionInputGuardAdapter:
         self._policy, self._questions = policy_version, question_version
         self._deadline, self._owner_access = parent_deadline, owner_access
         self._inspection_only = inspection_only
+        self._screen_product_verified = screen_product_verified and not inspection_only
         if caution_capability is not None and not callable(caution_capability):
             raise ValueError("Caution capability must be a server producer")
         self._caution_capability = caution_capability
@@ -256,6 +258,9 @@ class SessionInputGuardAdapter:
                 state = source.state
                 facts = source.guard_facts()
                 payload = {"source": source.snapshot_fingerprint, **policy}
+                if self._screen_product_verified:
+                    facts["catalogScreenProductVerified"] = True
+                    payload["catalogScreenProductVerified"] = True
                 caution_supported = (
                     self._caution_capability()
                     if self._caution_capability and not self._inspection_only
@@ -463,7 +468,9 @@ class SessionInputGuardAdapter:
                     facts["styleStateSource"] = "SERVER_NORMAL_RESPONSE"
                     facts["styleStateIsReviewedTechniqueProof"] = False
                 execution_context_unverified = bool(
-                    self._request.screen_context or not style_verified
+                    self._request.screen_context
+                    and not self._screen_product_verified
+                    or not style_verified
                 )
                 additional = bool(
                     self._request.ar_context
@@ -509,7 +516,9 @@ class SessionInputGuardAdapter:
                         else "MISSING"
                     )
                 if self._request.screen_context is not None:
-                    product_reference = "UNVERIFIED"
+                    product_reference = (
+                        "AVAILABLE" if self._screen_product_verified else "UNVERIFIED"
+                    )
                 result = SessionGuardContext(
                     binding=GuardBinding(
                         owner_id=self._owner,

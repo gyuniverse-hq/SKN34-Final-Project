@@ -17,7 +17,7 @@ from fastapi import FastAPI
 from app.clients.input_guard_client import InputGuardClient
 from app.core.auth import ChatPrincipal, chat_principal
 from app.core.config import get_settings
-from app.core.errors import ApiError, install_error_handlers
+from app.core.errors import ApiError, UpstreamError, install_error_handlers
 from app.core.ratelimit import MemoryRateLimiter, get_rate_limiter
 from app.repositories.ar_command_repository import MemoryArRequestRepository
 from app.repositories.chat_session_repository import ChatSessionRepository
@@ -209,6 +209,91 @@ async def test_guard_precedes_unified_and_replays(safety_only, monkeypatch):
             assert followup.input_guard.decision == "ALLOW"
             assert verified_sizes == [None, 1]
             legacy.assert_awaited_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("selection", ["verified", "mismatched_option", "catalog_unavailable"])
+async def test_first_product_screen_is_admitted_only_with_catalog_proof(selection, monkeypatch):
+    owner = "guest:synthetic-screen"
+    redis = RedisDouble()
+    monkeypatch.setattr(redis, "pipeline", lambda transaction=True: GuardPipeline(redis))
+    sessions = ChatSessionRepository(redis)
+    reference = await SessionInputGuardRepository(redis).create_scope(owner)
+    verified = selection == "verified"
+    events, observed_facts = [], []
+    scripted = scripted_provider(events, service_scope="in_scope" if verified else "out_of_scope")
+
+    async def provider(request):
+        result = await scripted(request)
+        body = json.loads(request.content)
+        if len(body.get("questions", [])) == 8:
+            facts = json.loads(body["input"][0]["content"].split("\n", 1)[1])
+            observed_facts.append(facts["session"])
+        return result
+
+    catalog = SimpleNamespace(
+        get_product=AsyncMock(
+            return_value=SimpleNamespace(
+                id="fixture-product", shades=[SimpleNamespace(id="fixture-shade")]
+            )
+        ),
+        get_product_option=AsyncMock(
+            return_value=SimpleNamespace(
+                product_id="other-product"
+                if selection == "mismatched_option"
+                else "fixture-product",
+                option_id="fixture-option",
+                ar_shade_id="fixture-shade",
+            )
+        ),
+    )
+    if selection == "catalog_unavailable":
+        catalog.get_product.side_effect = UpstreamError("Synthetic failure")
+    downstream = AsyncMock(return_value=ChatResponse(answer="합성 정상 응답", products=[]))
+    main, candidate = _contracts()
+    async with aclosing(
+        InputGuardClient("synthetic", timeout_seconds=2, transport=httpx.MockTransport(provider))
+    ) as client:
+        gateway = InputGuardGateway(
+            InputGuardService(client, main, policy_version="synthetic", contract_version=3),
+            candidate,
+            inspection_seconds=4,
+            parent_seconds=8,
+        )
+        chat = ChatService(
+            None,
+            None,
+            catalog=catalog,
+            sessions=sessions,
+            unified=UnifiedConsultationService(AsyncMock()),
+            input_guard=gateway,
+        )
+        monkeypatch.setattr(chat, "_answer_consultation", downstream)
+        request = ChatRequest(
+            message="성분을 확인해 줘",
+            locale="ko",
+            request_id=uuid4(),
+            guard_context=reference,
+            screen_context={
+                "productId": "fixture-product",
+                "optionId": "fixture-option",
+                "shadeId": "fixture-shade",
+            },
+        )
+        response = await chat.answer(request, owner)
+        assert response.input_guard.decision == ("ALLOW" if verified else "REDIRECT")
+        assert response.input_guard.context_eligible == verified
+        assert len(observed_facts) == 1
+        assert observed_facts[0].get("catalogScreenProductVerified") is (True if verified else None)
+        assert observed_facts[0].get("inspectionPurpose") == (None if verified else "SAFETY_ONLY")
+        assert "fixture-product" not in json.dumps(observed_facts[0])
+        assert downstream.await_count == int(verified)
+        if verified:
+            assert downstream.call_args.args[0].screen_context == request.screen_context
+        replay = await chat.answer(request, owner)
+        assert replay == response
+        assert sorted(events) == ["main", "moderation", "qualification"]
+        catalog.get_product.assert_awaited_once_with("fixture-product")
 
 
 @pytest.mark.anyio
