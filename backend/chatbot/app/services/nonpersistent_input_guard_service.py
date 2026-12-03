@@ -42,28 +42,38 @@ from app.services.session_input_guard_service import (
 )
 from app.services.unified_request_preparation import (
     requires_legacy_context,
+    validate_catalog_look_selection,
     validate_catalog_product_selection,
 )
 
 
-async def _verify_initial_screen_product(chat, request, parent_deadline):
-    screen = request.screen_context
+async def _verify_initial_catalog_selection(chat, request, parent_deadline):
+    screen, style = request.screen_context, request.style_context
     if (
-        screen is None
-        or not screen.product_id
-        or screen.look_id
-        or screen.style_id
-        or screen.ingredient_comparison is not None
-        or request.chat_context is not None
-        or request.style_context is not None
+        request.chat_context is not None
         or request.style_search
+        or request.style_compare
         or request.ar_context is not None
         or request.guard_safety_only
         or chat._catalog is None
         or chat._unified is None
         or requires_legacy_context(request)
+        or screen
+        and (screen.ingredient_comparison is not None or screen.look_id and screen.style_id)
+        or style
+        and (style.recipe_id or style.recipe_version or style.current_step)
     ):
-        return False
+        return None
+    look = (style.kind, style.look_id) if style is not None else None
+    if screen and (screen.look_id or screen.style_id):
+        screen_look = ("video", screen.style_id) if screen.style_id else ("catalog", screen.look_id)
+        if look is not None and look != screen_look:
+            return None
+        look = screen_look
+    if look is None and not (screen and screen.product_id):
+        return None
+    if look is not None and screen and (screen.product_id or screen.option_id or screen.shade_id):
+        return None
 
     async def read(method, *args):
         return await getattr(chat._catalog, method)(*args)
@@ -72,12 +82,15 @@ async def _verify_initial_screen_product(chat, request, parent_deadline):
         # Leave provider time available when Catalog is slow or unavailable.
         deadline = min(parent_deadline, asyncio.get_running_loop().time() + 1.5)
         async with asyncio.timeout_at(deadline):
+            if look is not None:
+                await validate_catalog_look_selection(read, *look)
+                return "style"
             await validate_catalog_product_selection(
                 read, screen.product_id, screen.option_id, screen.shade_id
             )
+            return "product"
     except (ApiError, UpstreamError, TimeoutError):
-        return False
-    return True
+        return None
 
 
 async def answer_guarded_session(chat, request, owner):
@@ -169,14 +182,17 @@ async def answer_guarded_session(chat, request, owner):
     )
     adapter = create_adapter()
     source = await adapter.prepare()
+    catalog_selection = None
     if source.execution_context_unverified:
-        verified_product = source.source_ready and await _verify_initial_screen_product(
-            chat, request, parent_deadline
-        )
-        if verified_product:
-            adapter = create_adapter(screen_product_verified=True)
+        if source.source_ready:
+            catalog_selection = await _verify_initial_catalog_selection(
+                chat, request, parent_deadline
+            )
+        if catalog_selection is not None:
+            adapter = create_adapter(catalog_selection=catalog_selection)
             source = await adapter.prepare()
         if source.execution_context_unverified:
+            catalog_selection = None
             adapter = create_adapter(inspection_only=True)
             source = await adapter.prepare()
     resolution, error = None, None
@@ -221,7 +237,7 @@ async def answer_guarded_session(chat, request, owner):
                             StyleCandidateRef(kind=c.kind, look_id=c.look_id)
                             for c in style_state.candidates or []
                         ]
-                if request.style_context is not None:
+                if request.style_context is not None and catalog_selection != "style":
                     prepared.style_context = style_state.context
                 if style_state.context is not None:
                     selected = StyleCandidateRef(

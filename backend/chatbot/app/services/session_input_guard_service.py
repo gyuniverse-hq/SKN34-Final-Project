@@ -12,6 +12,7 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
+from typing import Literal
 from uuid import NAMESPACE_URL, uuid5
 
 from app.core.config import get_settings
@@ -171,7 +172,7 @@ class SessionInputGuardAdapter:
         owner_access=legacy_owner_access,
         guard_repo: SessionInputGuardRepository | None = None,
         inspection_only: bool = False,
-        screen_product_verified: bool = False,
+        catalog_selection: Literal["product", "style"] | None = None,
         caution_capability: Callable[[], bool] | None = None,
     ):
         if (
@@ -191,7 +192,7 @@ class SessionInputGuardAdapter:
         self._policy, self._questions = policy_version, question_version
         self._deadline, self._owner_access = parent_deadline, owner_access
         self._inspection_only = inspection_only
-        self._screen_product_verified = screen_product_verified and not inspection_only
+        self._catalog_selection = None if inspection_only else catalog_selection
         if caution_capability is not None and not callable(caution_capability):
             raise ValueError("Caution capability must be a server producer")
         self._caution_capability = caution_capability
@@ -258,9 +259,13 @@ class SessionInputGuardAdapter:
                 state = source.state
                 facts = source.guard_facts()
                 payload = {"source": source.snapshot_fingerprint, **policy}
-                if self._screen_product_verified:
-                    facts["catalogScreenProductVerified"] = True
-                    payload["catalogScreenProductVerified"] = True
+                if self._catalog_selection is not None:
+                    name = (
+                        "catalogScreenProductVerified"
+                        if self._catalog_selection == "product"
+                        else "catalogScreenLookVerified"
+                    )
+                    facts[name] = payload[name] = True
                 caution_supported = (
                     self._caution_capability()
                     if self._caution_capability and not self._inspection_only
@@ -436,6 +441,7 @@ class SessionInputGuardAdapter:
                 style_verified = (
                     (
                         not self._request.style_context
+                        or self._catalog_selection == "style"
                         or self._request.style_context == style_state.context
                     )
                     and (
@@ -469,7 +475,7 @@ class SessionInputGuardAdapter:
                     facts["styleStateIsReviewedTechniqueProof"] = False
                 execution_context_unverified = bool(
                     self._request.screen_context
-                    and not self._screen_product_verified
+                    and self._catalog_selection is None
                     or not style_verified
                 )
                 additional = bool(
@@ -515,9 +521,9 @@ class SessionInputGuardAdapter:
                         if state and state.context.candidate_ids
                         else "MISSING"
                     )
-                if self._request.screen_context is not None:
+                if self._request.screen_context is not None and self._catalog_selection != "style":
                     product_reference = (
-                        "AVAILABLE" if self._screen_product_verified else "UNVERIFIED"
+                        "AVAILABLE" if self._catalog_selection == "product" else "UNVERIFIED"
                     )
                 result = SessionGuardContext(
                     binding=GuardBinding(
@@ -549,7 +555,9 @@ class SessionInputGuardAdapter:
                             "UNVERIFIED"
                             if not style_verified
                             else "AVAILABLE"
-                            if style_state.context or style_state.candidates
+                            if self._catalog_selection == "style"
+                            or style_state.context
+                            or style_state.candidates
                             else "MISSING",
                         ),
                         (

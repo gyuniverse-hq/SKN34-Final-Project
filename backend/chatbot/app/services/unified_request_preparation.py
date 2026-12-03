@@ -154,6 +154,12 @@ async def validate_catalog_product_selection(read, product_id, option_id, shade_
             raise ApiError(409, "Selected option changed", "conversation_needs_revalidation")
 
 
+async def validate_catalog_look_selection(read, kind, look_id):
+    look = await read("get_style_look", kind, look_id)
+    if look is None or look.id != look_id:
+        raise ApiError(409, "Selected look changed", "conversation_needs_revalidation")
+
+
 class UnifiedRequestPreparation:
     def __init__(self, runtime: SpecialistRuntime, settings: Settings):
         self._runtime, self._settings = runtime, settings
@@ -283,9 +289,7 @@ class UnifiedRequestPreparation:
             identity = ("look", kind, look_id)
             if identity in validated:
                 return
-            look = await catalog_read("get_style_look", kind, look_id)
-            if look is None or look.id != look_id:
-                raise ApiError(409, "Selected look changed", "conversation_needs_revalidation")
+            await validate_catalog_look_selection(catalog_read, kind, look_id)
             validated.add(identity)
 
         # Legacy state without explicit conditions/order still requires a supported transition.

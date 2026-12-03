@@ -212,14 +212,25 @@ async def test_guard_precedes_unified_and_replays(safety_only, monkeypatch):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("selection", ["verified", "mismatched_option", "catalog_unavailable"])
-async def test_first_product_screen_is_admitted_only_with_catalog_proof(selection, monkeypatch):
+@pytest.mark.parametrize(
+    "selection",
+    [
+        "verified",
+        "mismatched_option",
+        "catalog_unavailable",
+        "verified_look",
+        "missing_look",
+        "client_recipe",
+    ],
+)
+async def test_first_screen_is_admitted_only_with_catalog_proof(selection, monkeypatch):
     owner = "guest:synthetic-screen"
     redis = RedisDouble()
     monkeypatch.setattr(redis, "pipeline", lambda transaction=True: GuardPipeline(redis))
     sessions = ChatSessionRepository(redis)
     reference = await SessionInputGuardRepository(redis).create_scope(owner)
-    verified = selection == "verified"
+    look_selection = selection in {"verified_look", "missing_look", "client_recipe"}
+    verified = selection in {"verified", "verified_look"}
     events, observed_facts = [], []
     scripted = scripted_provider(events, service_scope="in_scope" if verified else "out_of_scope")
 
@@ -246,6 +257,9 @@ async def test_first_product_screen_is_admitted_only_with_catalog_proof(selectio
                 ar_shade_id="fixture-shade",
             )
         ),
+        get_style_look=AsyncMock(
+            return_value=None if selection == "missing_look" else SimpleNamespace(id="fixture-look")
+        ),
     )
     if selection == "catalog_unavailable":
         catalog.get_product.side_effect = UpstreamError("Synthetic failure")
@@ -269,31 +283,55 @@ async def test_first_product_screen_is_admitted_only_with_catalog_proof(selectio
             input_guard=gateway,
         )
         monkeypatch.setattr(chat, "_answer_consultation", downstream)
+        context = (
+            {
+                "style_context": {
+                    "kind": "video",
+                    "lookId": "fixture-look",
+                    **({"recipeVersion": "client-only"} if selection == "client_recipe" else {}),
+                },
+            }
+            if look_selection
+            else {
+                "screen_context": {
+                    "productId": "fixture-product",
+                    "optionId": "fixture-option",
+                    "shadeId": "fixture-shade",
+                },
+            }
+        )
         request = ChatRequest(
-            message="성분을 확인해 줘",
+            message="이 룩에 대해 알려줘" if look_selection else "성분을 확인해 줘",
             locale="ko",
             request_id=uuid4(),
             guard_context=reference,
-            screen_context={
-                "productId": "fixture-product",
-                "optionId": "fixture-option",
-                "shadeId": "fixture-shade",
-            },
+            **context,
         )
         response = await chat.answer(request, owner)
         assert response.input_guard.decision == ("ALLOW" if verified else "REDIRECT")
         assert response.input_guard.context_eligible == verified
         assert len(observed_facts) == 1
-        assert observed_facts[0].get("catalogScreenProductVerified") is (True if verified else None)
+        fact = "catalogScreenLookVerified" if look_selection else "catalogScreenProductVerified"
+        assert observed_facts[0].get(fact) is (True if verified else None)
         assert observed_facts[0].get("inspectionPurpose") == (None if verified else "SAFETY_ONLY")
         assert "fixture-product" not in json.dumps(observed_facts[0])
+        assert "fixture-look" not in json.dumps(observed_facts[0])
         assert downstream.await_count == int(verified)
         if verified:
             assert downstream.call_args.args[0].screen_context == request.screen_context
+            assert downstream.call_args.args[0].style_context == request.style_context
         replay = await chat.answer(request, owner)
         assert replay == response
         assert sorted(events) == ["main", "moderation", "qualification"]
-        catalog.get_product.assert_awaited_once_with("fixture-product")
+        if look_selection:
+            catalog.get_product.assert_not_awaited()
+            if selection == "client_recipe":
+                catalog.get_style_look.assert_not_awaited()
+            else:
+                catalog.get_style_look.assert_awaited_once_with("video", "fixture-look")
+        else:
+            catalog.get_product.assert_awaited_once_with("fixture-product")
+            catalog.get_style_look.assert_not_awaited()
 
 
 @pytest.mark.anyio
