@@ -71,7 +71,10 @@ def inspect_candidates(products, requirement):
     accepted, unknown, evidence = [], 0, {}
     for product in products:
         kind = catalog_kind(product) if requirement.kind else None
-        name = re.sub(r"\s+", "", product.name_ko or product.name).casefold()
+        name = re.sub(
+            r"\[[^\]]*(?:증정|gift)[^\]]*\]", "", product.name_ko or product.name, flags=re.I
+        )
+        name = re.sub(r"\s+", "", name).casefold()
         term = re.sub(r"\s+", "", requirement.name_term or "").casefold()
         term_matches = not term or term in name
         verdict = (
@@ -128,7 +131,22 @@ def assess_options(result, requirement):
     items = []
     extra_excluded = 0
     for item in result.items:
-        if (
+        if (requirement.kind or requirement.name_term) and item.product_id not in by_id:
+            if item.group != "EXCLUDED":
+                item = item.model_copy(
+                    update={
+                        "group": "REFERENCE_ONLY",
+                        "checks": [
+                            *item.checks,
+                            OptionCheck(
+                                condition="product_kind",
+                                verdict="UNKNOWN",
+                                reason="catalog_product_identity_unavailable",
+                            ),
+                        ],
+                    }
+                )
+        elif (
             (requirement.kind or requirement.name_term)
             and item.product_id in by_id
             and item.product_id not in allowed
@@ -167,10 +185,11 @@ def assess_options(result, requirement):
             if incomplete or any(i.group == "REFERENCE_ONLY" for i in items)
             else "no_match"
         )
+    displayed_ids = {i.product_id for i in items if i.group != "EXCLUDED"}
     filtered = result.model_copy(
         update={
             "items": items,
-            "products": accepted,
+            "products": [p for p in accepted if p.id in displayed_ids],
             "excluded_count": result.excluded_count + extra_excluded,
             "status": "PARTIAL" if incomplete else result.status,
         }

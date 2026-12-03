@@ -1,9 +1,15 @@
 """Synthetic identities and SQL sessions, independent from operating product data."""
 
+from unittest.mock import AsyncMock
+
 import pytest
 from pydantic import ValidationError
 
-from app.repositories.ingredient_identity_repository import IngredientIdentityRepository
+from app.repositories.ingredient_identity_repository import (
+    CERAMIDE_FAMILY,
+    HYALURONIC_FAMILY,
+    IngredientIdentityRepository,
+)
 from app.repositories.ingredient_repository import catalog_fingerprint
 from app.schemas.ingredient import IngredientEntry, IngredientIdentity, IngredientLookupResult
 from app.services.ingredient_service import evaluate_ingredient
@@ -27,6 +33,50 @@ def identity(number, **changes):
         rule_version="fixture-v1",
         **changes,
     )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("query", ["세라마이드", "세라마이드 계열", "ceramides"])
+async def test_ceramide_family_resolves_each_exact_standard_without_guessing(query):
+    repo = IngredientIdentityRepository(None)
+    members = [
+        identity(i + 1).model_copy(update={"name_ko": name})
+        for i, name in enumerate(CERAMIDE_FAMILY)
+    ]
+    repo.resolve = AsyncMock(side_effect=members)
+    match = await repo.resolve_option_name(query)
+    assert match.identity is None and match.status == "resolved"
+    assert match.family_members == tuple(members)
+    assert [call.args[0] for call in repo.resolve.call_args_list] == list(CERAMIDE_FAMILY)
+
+
+@pytest.mark.anyio
+async def test_partial_family_is_not_a_complete_family_or_a_single_ingredient():
+    repo = IngredientIdentityRepository(None)
+    repo.resolve = AsyncMock(side_effect=[identity(i + 1) for i in range(9)] + [None])
+    assert (await repo.resolve_option_name("세라마이드")).status == "unresolved"
+    repo.resolve = AsyncMock(return_value=identity(1))
+    match = await repo.resolve_option_name("세라마이드엔피")
+    assert match.identity == identity(1) and match.family_members == ()
+    repo.resolve.assert_awaited_once_with("세라마이드엔피")
+
+
+@pytest.mark.anyio
+async def test_approved_hyaluronic_general_name_is_a_family_but_canonical_names_are_exact():
+    repo = IngredientIdentityRepository(None)
+    members = [
+        identity(i + 1).model_copy(update={"name_ko": name})
+        for i, name in enumerate(HYALURONIC_FAMILY)
+    ]
+    repo.resolve = AsyncMock(side_effect=members)
+    match = await repo.resolve_option_name("히알루론산")
+    assert match.family_members == tuple(members)
+    assert match.family_name == "히알루론산 계열 (hyaluronic-family-v1)"
+    for member in members:
+        repo.resolve = AsyncMock(return_value=member)
+        exact = await repo.resolve_option_name(member.name_ko)
+        assert exact.identity == member and not exact.family_members
+        repo.resolve.assert_awaited_once_with(member.name_ko)
 
 
 def row(number, oy=101, **changes):
@@ -61,10 +111,23 @@ def test_alias_presence_uses_identity_and_preserves_raw_name(evidence, operator,
 
 
 @pytest.mark.parametrize("operator,expected", [("includes", "NOT_MATCH"), ("excludes", "MATCH")])
-def test_absence_requires_every_entry_identity(evidence, operator, expected):
+@pytest.mark.parametrize(
+    "coverage,normalization", [("full", "verified"), ("partial", "unverified")]
+)
+def test_absence_requires_every_entry_identity(
+    evidence, operator, expected, coverage, normalization
+):
+    evidence.ingredient_coverage = coverage
+    evidence.normalization_status = normalization
     for index, item in enumerate(evidence.ingredients):
         item.identity = identity(index + 1)
     lookup = IngredientLookupResult(status="ok", evidence=evidence)
+    before = evidence.model_dump(mode="json")
+    result = evaluate_ingredient(condition("different", operator), lookup, identity(82))
+    assert result.reason == (
+        "ingredient_absent" if coverage == "full" else "ingredient_absent_registered_list"
+    )
+    assert evidence.model_dump(mode="json") == before
     assert (
         evaluate_ingredient(condition("different", operator), lookup, identity(82)).verdict
         == expected
@@ -76,7 +139,12 @@ def test_absence_requires_every_entry_identity(evidence, operator, expected):
     )
 
 
-def test_same_id_different_snapshot_cannot_be_absence(evidence):
+@pytest.mark.parametrize(
+    "coverage,normalization", [("full", "verified"), ("partial", "unverified")]
+)
+def test_same_id_different_snapshot_cannot_be_absence(evidence, coverage, normalization):
+    evidence.ingredient_coverage = coverage
+    evidence.normalization_status = normalization
     evidence.ingredients = [IngredientEntry(name="other", sequence=1, identity=identity(82))]
     query = identity(82).model_copy(update={"source_hash": "b" * 64})
     result = evaluate_ingredient(
@@ -85,6 +153,29 @@ def test_same_id_different_snapshot_cannot_be_absence(evidence):
         query,
     )
     assert (result.verdict, result.reason) == ("UNKNOWN", "ingredient_identity_version_mismatch")
+
+
+@pytest.mark.parametrize("fault", ["missing_query", "bad_order", "duplicate_name", "wrong_option"])
+def test_registered_list_policy_keeps_identity_integrity_and_selection_guards(evidence, fault):
+    evidence.ingredient_coverage = "partial"
+    evidence.normalization_status = "unverified"
+    for index, item in enumerate(evidence.ingredients):
+        item.identity = identity(index + 1)
+    request, query = condition("different", "excludes"), identity(82)
+    if fault == "missing_query":
+        query = None
+    elif fault == "bad_order":
+        evidence.ingredients[1].sequence = 1
+    elif fault == "duplicate_name":
+        evidence.ingredients[1].name = evidence.ingredients[0].name
+    elif fault == "wrong_option":
+        request.option_id = "foreign"
+    before = evidence.model_dump(mode="json")
+    result = evaluate_ingredient(
+        request, IngredientLookupResult(status="ok", evidence=evidence), query
+    )
+    assert result.verdict == "UNKNOWN"
+    assert evidence.model_dump(mode="json") == before
 
 
 @pytest.mark.anyio

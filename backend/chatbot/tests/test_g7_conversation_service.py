@@ -22,6 +22,92 @@ from app.services.conversation_service import ConversationService, _fingerprint,
 from app.services.style_recipe_service import execute_style
 
 
+def ingredient_display_response(status="unknown", shade=None, operator="includes"):
+    from tests.test_ingredient_consultation import evidence
+
+    value = evidence("fixture-product", shade, name="토코페롤", operator=operator)
+    if status != "ok":
+        verdict = "ERROR" if status == "error" else "UNKNOWN"
+        value.update(
+            status=status,
+            verdict=verdict,
+            optionId=None,
+            mappingStatus="unmapped",
+            ingredientCoverage="unknown",
+            reviewStatus="unreviewed",
+            normalizationStatus="unverified",
+            ingredients=[],
+            reason="lookup_unavailable",
+        )
+        value["conditions"][0].update(
+            verdict=verdict, optionId=None, evidenceId=None, reason="lookup_unavailable"
+        )
+    return ChatResponse.model_validate(
+        {
+            "answer": "fixture ingredient response",
+            "products": [
+                {
+                    "id": "fixture-product",
+                    "brand": "Fixture",
+                    "name": "Fixture Product",
+                    "category": "lip",
+                }
+            ],
+            "ingredientResults": [value],
+            "chatContext": {
+                "issuedAt": 1,
+                "filters": {},
+                "shadeSelections": {"fixture-product": shade},
+            }
+            if shade
+            else None,
+        }
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fault", ["missing", "owner", "request", "turn", "version"])
+async def test_memory_ack_cannot_rewrite_a_reply_without_current_finish_proof(fault):
+    from unittest.mock import AsyncMock
+
+    from app.repositories.conversation_repository import ConversationRepository
+
+    session = AsyncMock()
+    repo = ConversationRepository(session)
+    values = ["owner", uuid4(), uuid4(), uuid4(), 1]
+    if fault != "missing":
+        pending = values.copy()
+        index = {"owner": 0, "request": 2, "turn": 3, "version": 4}[fault]
+        pending[index] = "other" if fault == "owner" else 2 if fault == "version" else uuid4()
+        repo._pending_reply_text = tuple(pending)
+    assert not await repo.finalize_reply_text(*values, "already saved")
+    session.execute.assert_not_awaited()
+
+
+@pytest.mark.parametrize("status", ["ok", "unknown", "error"])
+@pytest.mark.parametrize("shade", [None, "fixture-shade"])
+@pytest.mark.parametrize("operator", ["includes", "excludes"])
+def test_ingredient_display_roundtrip_preserves_explicit_nullable_identity(status, shade, operator):
+    response = ingredient_display_response(status, shade, operator)
+    response._parent_trace = [{"authorization": "fixture-private"}]
+    original = response.model_dump_json()
+    payload = display_payload(response)
+    decision = payload["ingredientResults"][0]["conditions"][0]
+    assert "shadeId" in decision and decision["shadeId"] == shade
+    assert "optionId" in decision
+    expected_option = "option-fixture-product" if status == "ok" else None
+    assert decision["optionId"] == expected_option
+    replay = restore_response(response.answer, payload)
+    assert replay.ingredient_results == response.ingredient_results
+    assert replay.answer == response.answer and replay.products == response.products
+    assert response.model_dump_json() == original
+    assert "fixture-private" not in str(payload) and replay._parent_trace == []
+    if shade:
+        assert replay.chat_context.shade_selections == {"fixture-product": shade}
+    else:
+        assert replay.chat_context is None
+
+
 def test_server_history_replaces_client_state_and_works_with_g1_off(monkeypatch):
     monkeypatch.setattr(get_settings(), "g1_supervisor_enabled", False)
     request = ChatRequest.model_validate(
@@ -49,9 +135,31 @@ def test_server_history_replaces_client_state_and_works_with_g1_off(monkeypatch)
 
 def test_client_cannot_enable_the_trusted_server_history_flag():
     request = ChatRequest.model_validate(
-        {"message": "hi", "_server_history": True, "serverHistory": True}
+        {
+            "message": "hi",
+            "_server_history": True,
+            "serverHistory": True,
+            "_server_consultation_state": {"schemaVersion": 2},
+            "serverConsultationState": {"schemaVersion": 2},
+        }
     )
     assert request._server_history is False
+    assert request._server_consultation_state is None
+
+
+def test_v2_preparation_projects_public_v1_without_running_legacy_parent_restoration():
+    from app.services.conversation_context import public_context, read_context
+    from tests.test_consultation_state_contract import raw_context, v2_context
+
+    raw = raw_context(v2_context(results=True))
+    public = public_context(raw)
+    assert public["schemaVersion"] == 1
+    assert "referenceResults" not in public and "activeReferenceSnapshotId" not in public
+    assert "operation" not in public["consultationParent"]["tasks"][0]
+    assert read_context(public).schema_version == 1
+    prepared = prepare_request(ChatRequest(message="fixture"), raw, [])
+    assert prepared._consultation_parent is None and prepared._server_consultation_state is None
+    assert prepared._server_history is True
 
 
 def test_existing_chat_fingerprint_is_unchanged_without_clarification():
@@ -227,6 +335,28 @@ async def test_recipe_step_requires_current_catalog_version_and_valid_range():
 @pytest.fixture
 def anyio_backend():
     return "asyncio"
+
+
+@pytest.mark.parametrize("schema_version", [1, 2])
+@pytest.mark.parametrize("epoch,versions", [(2, {}), (1, {})])
+def test_memory_invalidation_clears_dependent_context_without_changing_its_format(
+    schema_version,
+    epoch,
+    versions,
+):
+    from app.services.conversation_service import _safe_context
+
+    raw = {
+        "schemaVersion": schema_version,
+        "memoryRevocationEpoch": 1,
+        "memoryRefs": [{"memoryId": str(uuid4()), "version": 1}],
+        "product": {"selectedProductId": "dependent-product", "filters": {}},
+    }
+    assert _safe_context(raw, epoch, versions) == {
+        "schemaVersion": schema_version,
+        "memoryRevocationEpoch": epoch,
+    }
+    assert raw["product"]["selectedProductId"] == "dependent-product"
 
 
 def test_pending_question_queue_roundtrips_without_granting_execution():

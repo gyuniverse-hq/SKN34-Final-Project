@@ -21,11 +21,17 @@ from app.repositories.checkpoint_repository import CheckpointRepository
 from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.memory_repository import MemoryRepository
 from app.schemas.chat import BeautyContext, BeautyFilters, ChatRequest, ChatResponse
+from app.schemas.consultation_state import (
+    MemoryFence,
+    NextConversationState,
+    StoredConversationContextV2,
+)
 from app.schemas.conversation import (
     ConversationMetadata,
     CreateConversationRequest,
     UpdateConversationStateRequest,
 )
+from app.schemas.memory import ConsultationMemory
 from app.services.chat_service import ChatService
 from app.services.consultation_memory import (
     CONSULTATION_MEMORY_LIMIT,
@@ -34,16 +40,24 @@ from app.services.consultation_memory import (
     select_consultation_memories,
     visible_memory_evidence,
 )
+from app.services.consultation_state_contract import (
+    StateContractViolation,
+    bind_server_context,
+    state_writing_enabled,
+)
 from app.services.conversation_context import (
     apply_state_update,
     display_payload,
     prepare_request,
-    read_context,
+    public_context,
+    read_internal_context,
     restore_response,
     revalidate_request,
     updated_context,
 )
 from app.services.memory_registry import (
+    REGISTRY_VERSION,
+    build_value,
     extract_values,
     is_explicit_request,
     refers_to_prior,
@@ -75,6 +89,28 @@ _STRUCTURED_MEMORY_REPLY = {
     ),
     "zh": "只有选择并确认保存的项目才会被记住。若没有显示提议，请具体说明要记住的内容。",
 }
+
+_MEMORY_OUTCOME_REPLIES = {
+    "proposed": {
+        "ko": "기억 제안에서 저장할 항목을 선택하고 확인해 주세요.",
+        "en": "Select and confirm the items to save in the memory proposal.",
+        "ja": "記憶の提案から保存する項目を選び、確認してください。",
+        "zh": "请在记忆提议中选择并确认要保存的内容。",
+    },
+    "already_saved": {
+        "ko": "이미 저장된 내용이에요. 같은 기억을 다시 추가하지 않았어요.",
+        "en": "This is already saved. I did not add the same memory again.",
+        "ja": "すでに保存されている内容です。同じ記憶は追加していません。",
+        "zh": "这些内容已保存，没有重复添加相同的记忆。",
+    },
+    "not_proposed": {
+        "ko": "저장할 내용을 확인하지 못했어요. 기억할 내용을 구체적으로 알려주세요.",
+        "en": "I could not identify what to save. Please specify what you want remembered.",
+        "ja": "保存する内容を確認できませんでした。記憶する内容を具体的に教えてください。",
+        "zh": "未能确认要保存的内容，请具体说明希望记住什么。",
+    },
+}
+
 
 _LIST_TITLE_RULES = (
     ("look", re.compile(r"룩|화장법|メイク方法|妆容|妝容|\bmakeup (?:look|tutorial)\b", re.I)),
@@ -110,11 +146,11 @@ def _unavailable() -> ApiError:
 
 
 def _safe_context(raw: dict, epoch: int, versions: dict[str, int]) -> dict:
-    context = read_context(raw)
+    context = read_internal_context(raw)
     if context.memory_revocation_epoch != epoch or any(
         versions.get(str(ref.memory_id)) != ref.version for ref in context.memory_refs
     ):
-        return {"schemaVersion": 1, "memoryRevocationEpoch": epoch}
+        return {"schemaVersion": context.schema_version, "memoryRevocationEpoch": epoch}
     return raw
 
 
@@ -219,6 +255,22 @@ class ConversationService:
                         raise ApiError(403, "Account is unavailable", "account_unavailable")
                     if initial_context is not None:
                         room.context_json = initial_context
+                    if state_writing_enabled(get_settings()):
+                        context = StoredConversationContextV2.model_validate(
+                            {
+                                **(room.context_json or {}),
+                                "schemaVersion": 2,
+                            }
+                        )
+                        memory_repo = MemoryRepository(session)
+                        context.memory_revocation_epoch = await memory_repo.owner_epoch(owner_id)
+                        if context.style or context.product and context.product.selected_product_id:
+                            context.selection_revision = 1
+                        room.context_json = context.model_dump(
+                            mode="json",
+                            by_alias=True,
+                            exclude_none=True,
+                        )
                     await repo.record_creation(owner_id, body.request_id, fingerprint, room.id)
                 return {
                     "conversationId": str(room.id),
@@ -298,7 +350,7 @@ class ConversationService:
                     "conversationId": str(room.id),
                     "conversationVersion": room.conversation_version,
                     "subject": room.subject_json,
-                    "context": safe_context,
+                    "context": public_context(safe_context),
                     "messages": [
                         {
                             "id": str(row.id),
@@ -545,6 +597,26 @@ class ConversationService:
                         checkpoint_id=None,
                     )
                     prepared._g7_execution = execution
+                    if room.context_json.get("schemaVersion", 1) == 2:
+                        try:
+                            prepared._server_consultation_state = bind_server_context(
+                                raw_context,
+                                prepared,
+                                owner_id,
+                                version,
+                                MemoryFence(
+                                    epoch=memory_epoch,
+                                    versions=versions,
+                                    generation=memory_generation,
+                                ),
+                                empty_restart=room.context_json.get("schemaVersion", 1) == 2,
+                            )
+                        except StateContractViolation as exc:
+                            raise ApiError(
+                                409,
+                                "Stored context requires revalidation",
+                                "consultation_state_transition_required",
+                            ) from exc
             if status is not None:
                 raise ApiError(
                     409,
@@ -565,6 +637,64 @@ class ConversationService:
                 raise ApiError(409, "Request was interrupted", "request_interrupted")
 
         execution.check_active = check_active
+
+        async def resolve_memory_needs(keys):
+            if (
+                not keys
+                or len(set(keys)) != len(keys)
+                or not set(keys) <= {"skin.type", "makeup.color", "inventory.product"}
+                or not memory_enabled
+                or not prepared.structured_memory
+                or not structured_memory_enabled()
+                or not state_writing_enabled(get_settings())
+                or room.subject_json.get("type") not in {"general", "look"}
+                or room.subject_json.get("type") == "look"
+                and set(keys) != {"inventory.product"}
+                or prepared.ar_context is not None
+                or prepared.request_type == "ar_command"
+                or ignores_memory(prepared.message)
+            ):
+                raise ApiError(409, "Memory is unavailable for this task", "memory_disabled")
+            await check_active()
+            async with self._sessions().begin() as session:
+                repo = MemoryRepository(session)
+                if (
+                    not await repo.personalization_enabled(owner_id)
+                    or await repo.owner_epoch(owner_id) != memory_epoch
+                    or await repo.generation(owner_id, True) != memory_generation
+                ):
+                    raise ApiError(409, "Memory context changed", "request_interrupted")
+                selected = []
+                for row in await repo.consultation_rows(owner_id):
+                    if (
+                        row.schema_version != 2
+                        or row.registry_version != REGISTRY_VERSION
+                        or row.semantic_key not in keys
+                        or row.kind
+                        != {
+                            "skin.type": "profile",
+                            "makeup.color": "preference",
+                            "inventory.product": "owned_product",
+                        }.get(
+                            row.semantic_key,
+                        )
+                        or row.confirmed_at is None
+                        or (row.applicability_json or {}).get("context") is not None
+                    ):
+                        continue
+                    try:
+                        value = build_value(row.semantic_key, row.value_json, prepared.locale)
+                    except (ValueError, TypeError, KeyError):
+                        continue
+                    selected.append(ConsultationMemory(row.id, row.version, structured=value))
+                if len(selected) > CONSULTATION_MEMORY_LIMIT:
+                    raise ApiError(503, "Memory selection limit exceeded", "memory_unavailable")
+            await check_active()
+            execution.semantic_memory_read = True
+            return tuple(selected)
+
+        if prepared._server_consultation_state is not None:
+            execution.resolve_memory_needs = resolve_memory_needs
         heartbeat = asyncio.create_task(
             self._heartbeat(owner_id, room_id, request_id, 1, lease_seconds, stop)
         )
@@ -574,7 +704,7 @@ class ConversationService:
             with capture_prompt_dependencies() as model_dependencies:
                 response = await self.chat.answer(prepared, principal_key)
             await check_active()
-            if structured or owned_look_read:
+            if structured or owned_look_read or getattr(execution, "semantic_memory_read", False):
                 selected_versions = {
                     entry.id: entry.version for entry in prepared._consultation_memories or ()
                 }
@@ -617,12 +747,15 @@ class ConversationService:
                         else draft
                         for draft in drafts
                     ]
+            memory_scope_partial = False
             if room.subject_json.get("type") == "product":
                 # Product entry may propose only its verified sale option, on explicit request.
                 # It does not gain automatic consultation-memory consumption or AR permission.
-                drafts = [
+                scoped_drafts = [
                     d for d in drafts if d.key == "inventory.product" and d.value.get("optionId")
                 ]
+                memory_scope_partial = len(scoped_drafts) != len(drafts)
+                drafts = scoped_drafts
                 previous_source = False
             if structured:
                 if explicit_memory:
@@ -631,20 +764,43 @@ class ConversationService:
                 prompt := memory_request_prompt(request.message, request.locale)
             ):
                 response.answer = prompt
-            context = updated_context(raw_context, response)
+            candidate = response._next_consultation_state
+            if candidate is not None and (
+                not isinstance(candidate, NextConversationState)
+                or (
+                    candidate.owner_id,
+                    candidate.conversation_id,
+                    candidate.request_id,
+                    candidate.base_version,
+                )
+                != (owner_id, room_id, request_id, version)
+            ):
+                raise ApiError(409, "Request was interrupted", "request_interrupted")
+            try:
+                context = updated_context(raw_context, response)
+            except StateContractViolation as exc:
+                raise ApiError(409, "Request was interrupted", "request_interrupted") from exc
             prior_refs = context.get("memoryRefs", [])
+            if candidate is not None:
+                # Retained private task inputs also fence replayed message history.
+                memory_refs = [*memory_refs, *prior_refs]
             combined = {
                 (ref["memoryId"], ref["version"]): ref for ref in [*prior_refs, *memory_refs]
             }
             if len(combined) > 100:
-                context = {"schemaVersion": 1, "memoryRevocationEpoch": memory_epoch}
+                context = {
+                    "schemaVersion": context.get("schemaVersion", 1),
+                    "memoryRevocationEpoch": memory_epoch,
+                }
                 combined = {(ref["memoryId"], ref["version"]): ref for ref in memory_refs}
             context["memoryRevocationEpoch"] = memory_epoch
             context["memoryRefs"] = list(combined.values())
             display = display_payload(response)
             # Ensure the stored, token-free reply can be replayed before committing it.
             restore_response(response.answer, display)
-            turn_id = uuid4()
+            turn_id = (
+                prepared._server_consultation_state.turn_id if candidate is not None else uuid4()
+            )
             async with self._sessions().begin() as session:
                 repo = ConversationRepository(session)
                 if get_settings().g7_memory_enabled != global_memory_enabled:
@@ -669,10 +825,11 @@ class ConversationService:
                 if not written:
                     raise ApiError(409, "Request was interrupted", "request_interrupted")
                 if structured:
+                    proposal_outcome = None
                     if structured_memory_enabled() and (drafts or previous_source):
                         try:
                             async with session.begin_nested():
-                                await issue_group(
+                                proposal_outcome = await issue_group(
                                     session,
                                     owner_id,
                                     room_id,
@@ -683,7 +840,24 @@ class ConversationService:
                                 )
                         except (SQLAlchemyError, ValueError):
                             # A proposal failure leaves the completed consultation intact.
+                            proposal_outcome = None
                             logger.warning("Structured memory proposal could not be issued")
+                    elif structured_memory_enabled() and explicit_memory:
+                        proposal_outcome = "not_proposed"
+                    if proposal_outcome == "already_saved" and memory_scope_partial:
+                        proposal_outcome = "not_proposed"
+                    if proposal_outcome in _MEMORY_OUTCOME_REPLIES:
+                        answer = _MEMORY_OUTCOME_REPLIES[proposal_outcome][request.locale]
+                        if not await repo.finalize_reply_text(
+                            owner_id,
+                            room_id,
+                            request_id,
+                            turn_id,
+                            version + 1,
+                            answer,
+                        ):
+                            raise ApiError(409, "Request was interrupted", "request_interrupted")
+                        response.answer = answer
                 elif memory_enabled and not owned_look_read:
                     response.memory_proposal = await create_candidate(
                         session, owner_id, room_id, request_id, memory_epoch, request.message
@@ -795,7 +969,7 @@ class ConversationService:
         ):
             raise _unavailable()
         try:
-            read_context(payload["context"])
+            read_internal_context(payload["context"])
         except (ValueError, TypeError) as exc:
             raise _unavailable() from exc
         return payload
@@ -809,7 +983,7 @@ class ConversationService:
             versions = {}
         if _safe_context(payload["context"], epoch, versions) != payload["context"]:
             raise ApiError(409, "Memory context changed", "memory_context_changed")
-        return payload
+        return {**payload, "context": public_context(payload["context"])}
 
     async def update_state(
         self, owner_id: str, conversation_id: UUID, body: UpdateConversationStateRequest
@@ -850,6 +1024,14 @@ class ConversationService:
                 else:
                     status = None
                 if status is None:
+                    if room.context_json.get("schemaVersion", 1) == 2 and not state_writing_enabled(
+                        get_settings()
+                    ):
+                        raise ApiError(
+                            409,
+                            "Stored context requires revalidation",
+                            "consultation_state_transition_required",
+                        )
                     if room.conversation_version != body.expected_conversation_version:
                         raise ApiError(409, "Conversation version changed", "conversation_conflict")
                     if body.expected_conversation_version >= 2**53 - 1:
@@ -911,7 +1093,7 @@ class ConversationService:
                 )
                 if snapshot is None:
                     raise ApiError(409, "Request was interrupted", "request_interrupted")
-            return snapshot
+            return {**snapshot, "context": public_context(snapshot["context"])}
         except asyncio.CancelledError:
             await asyncio.shield(self._interrupt(owner_id, body.request_id, 1))
             raise

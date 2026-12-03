@@ -53,6 +53,7 @@ class LlmClient:
         messages: list[dict[str, str]],
         *,
         observation: ChatObservation | None = None,
+        return_usage: bool = False,
         **options,
     ) -> dict:
         payload = {"model": self._model, "messages": messages, **options}
@@ -67,18 +68,48 @@ class LlmClient:
             message = result["choices"][0]["message"]
             if observation is not None:
                 observation.set_usage(result.get("usage"))
-            return message
+            return (message, result.get("usage")) if return_usage else message
         except (httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
             raise UpstreamError("LLM request failed") from exc
 
+    async def complete_with_usage(
+        self,
+        messages,
+        *,
+        max_output_tokens: int,
+        json_mode: bool = False,
+    ):
+        """Bounded read generation; existing complete() callers keep their native contract."""
+        if type(max_output_tokens) is not int or max_output_tokens < 1:
+            raise ValueError("An explicit output token limit is required")
+        if type(json_mode) is not bool:
+            raise ValueError("JSON mode must be a boolean")
+        with observe_chat("llm.read", kind="generation", model=self._model) as observation:
+            message, usage = await self._request(
+                messages,
+                observation=observation,
+                return_usage=True,
+                max_completion_tokens=max_output_tokens,
+                store=False,
+                **({"response_format": {"type": "json_object"}} if json_mode else {}),
+            )
+            content = message.get("content")
+            if not isinstance(content, str) or not content.strip():
+                raise UpstreamError("Empty LLM response")
+            return content.strip(), usage
+
     async def complete_with_tools(
-        self, messages, tools, *, required_tool=None
+        self, messages, tools, *, required_tool=None, max_output_tokens=None
     ) -> tuple[dict, float]:
         payload = {
             "model": self._model,
             "messages": messages,
             "store": False,
         }
+        if max_output_tokens is not None:
+            if type(max_output_tokens) is not int or max_output_tokens < 1:
+                raise ValueError("An explicit output token limit is required")
+            payload["max_completion_tokens"] = max_output_tokens
         if tools:
             payload["tools"] = tools
             payload["parallel_tool_calls"] = False

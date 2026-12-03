@@ -1,6 +1,7 @@
 """Real parent/ChatService and structured proposals; models and Catalog are synthetic."""
 
 import json
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -13,6 +14,7 @@ from app.services.chat_service import ChatService
 from app.services.consultation_intent_service import TOOL, validate_intent
 from app.services.consultation_parent_graph import execute_request
 from app.services.conversation_context import prepare_request, updated_context
+from app.services.general_consultation_service import READ_ROUTING_POLICY
 from tests.test_g8_partial_success import Catalog, CombinedModel, request
 
 
@@ -848,6 +850,73 @@ async def test_initial_delegate_leaves_no_empty_parent():
     req = ChatRequest(message="토너 찾아줘", locale="ko")
     assert await prepare_entry(req, EntryModel(action="delegate")) is None
     assert req._consultation_parent is None and req._parent_intent is None
+
+
+@pytest.mark.anyio
+async def test_scripted_general_entry_reaches_general_path_without_catalog_reads():
+    req = ChatRequest(message="처음 화장하는 사람의 기본 순서와 주의점이 궁금해", locale="ko")
+    model = EntryModel(action="delegate")
+    model.complete_with_tools = AsyncMock(wraps=model.complete_with_tools)
+    catalog = AsyncMock()
+    service = ChatService(None, model, catalog)
+    service._dispatch_parent_read = AsyncMock(side_effect=AssertionError("unexpected read"))
+    service._answer_single = AsyncMock(
+        return_value=ChatResponse(answer="scripted general response", products=[])
+    )
+
+    result = await service.answer(req)
+
+    assert result.answer == "scripted general response"
+    service._answer_single.assert_awaited_once()
+    service._dispatch_parent_read.assert_not_awaited()
+    assert catalog.mock_calls == []
+    assert req._consultation_parent is None and req._parent_intent is None
+    system = model.complete_with_tools.call_args.args[0][0]["content"]
+    assert READ_ROUTING_POLICY in system
+    assert "delegate: ONLY requests to change" not in system
+    assert "delegate also routes standalone" in system
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("capability", ["style", "knowledge", "product"])
+async def test_shared_policy_keeps_scripted_specialist_entry(capability):
+    from app.services.consultation_intent_service import prepare_entry
+
+    req = ChatRequest(message="등록된 자료를 확인해줘", locale="ko")
+    addition = {"capability": capability, "quote": req.message}
+    if capability == "product":
+        addition["productOperation"] = "search"
+    model = EntryModel([addition])
+    model.complete_with_tools = AsyncMock(wraps=model.complete_with_tools)
+
+    assert await prepare_entry(req, model) is None
+    assert req._parent_intent.additions[0].capability == capability
+    assert req._consultation_parent is not None
+    assert READ_ROUTING_POLICY in model.complete_with_tools.call_args.args[0][0]["content"]
+
+
+@pytest.mark.anyio
+async def test_shared_policy_keeps_task_owned_followup_in_existing_parent():
+    from app.services.consultation_intent_service import prepare_turn
+
+    req = ChatRequest(message="설명은 짧게 이어서 해줘", locale="ko")
+    req._consultation_parent = ConsultationParent(
+        tasks=[ParentTask(goal="knowledge", version=1, objective="기존 설명")]
+    )
+    parent_id = req._consultation_parent.plan_id
+    model = IntentModel("continue", ["knowledge"])
+    model.complete_with_tools = AsyncMock(wraps=model.complete_with_tools)
+
+    assert await prepare_turn(req, model) is None
+    assert req._parent_intent.action == "continue"
+    assert [(c.task_id, c.operation) for c in req._parent_intent.changes] == [
+        ("knowledge", "update")
+    ]
+    assert req._parent_intent.changes[0].quote == req.message
+    assert req._consultation_parent.plan_id == parent_id
+    system = model.complete_with_tools.call_args.args[0][0]["content"]
+    assert READ_ROUTING_POLICY in system
+    assert "This is a FIRST request" not in system
 
 
 @pytest.mark.anyio

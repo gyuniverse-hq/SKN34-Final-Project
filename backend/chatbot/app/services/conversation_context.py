@@ -87,6 +87,30 @@ def read_context(raw: dict) -> StoredConversationContext:
     return context
 
 
+def read_internal_context(raw):
+    if raw.get("schemaVersion", raw.get("schema_version", 1)) == 2:
+        from app.schemas.consultation_state import StoredConversationContextV2
+
+        return StoredConversationContextV2.model_validate(raw)
+    return read_context(raw)
+
+
+def public_context(raw):
+    context = read_internal_context(raw)
+    if context.schema_version == 2:
+        from app.services.consultation_state_contract import _public_v2
+
+        result, issues = _public_v2(context)
+        if issues:
+            raise ApiError(
+                409,
+                "Stored context requires revalidation",
+                "conversation_needs_revalidation",
+            )
+        return result
+    return _sanitize(context.model_dump(mode="json", by_alias=True, exclude_none=True))
+
+
 def prepare_request(
     request: ChatRequest,
     raw: dict,
@@ -95,7 +119,9 @@ def prepare_request(
     removed_sources: set[str] | None = None,
     history_cutoff=None,
 ) -> ChatRequest:
-    context = read_context(raw)
+    internal = read_internal_context(raw)
+    is_v2 = internal.schema_version == 2
+    context = read_context(public_context(raw)) if is_v2 else internal
     recent = []
     budget = 8000
     # Take complete user/assistant pairs, newest first, then restore chronological order.
@@ -208,7 +234,7 @@ def prepare_request(
         context.consultation_parent.question = next(
             iter(context.consultation_parent.pending_questions), None
         )
-    return restore_followup(result, context.consultation_parent)
+    return result if is_v2 else restore_followup(result, context.consultation_parent)
 
 
 async def revalidate_request(chat, request: ChatRequest) -> None:
@@ -263,8 +289,15 @@ async def revalidate_request(chat, request: ChatRequest) -> None:
 
 
 def updated_context(raw: dict, response: ChatResponse) -> dict:
-    context = read_context(raw)
-    context.consultation_parent = response._consultation_parent
+    candidate = response._next_consultation_state
+    if candidate is not None:
+        from app.services.consultation_state_contract import checked_next_context
+
+        context = checked_next_context(candidate, raw)
+    else:
+        context = read_internal_context(raw)
+    if context.schema_version == 1:
+        context.consultation_parent = response._consultation_parent
     context.product_style = response._product_style_context
     context.owned_look = response._owned_look_context
     compound = response.compound
@@ -323,7 +356,14 @@ def updated_context(raw: dict, response: ChatResponse) -> dict:
 async def apply_state_update(
     raw: dict, subject: dict, body: UpdateConversationStateRequest, chat
 ) -> dict:
-    context = read_context(raw)
+    context = read_internal_context(raw)
+    selected_before = (
+        context.product.selected_product_id if context.product else None,
+        context.product.selected_option_id if context.product else None,
+        context.product.selected_shade_id if context.product else None,
+        context.style.kind if context.style else None,
+        context.style.look_id if context.style else None,
+    )
     operation, payload = body.operation, body.payload
     if operation == "clear_selection":
         if context.product:
@@ -333,6 +373,10 @@ async def apply_state_update(
         context.style = None
         context.owned_look = None
         context.consultation_parent = None
+        if context.schema_version == 2:
+            context.reference_results = ()
+            context.active_reference_snapshot_id = None
+            context.selection_revision = (context.selection_revision or 0) + 1
         return context.model_dump(mode="json", by_alias=True, exclude_none=True)
 
     catalog = getattr(chat, "_catalog", None)
@@ -419,6 +463,19 @@ async def apply_state_update(
                 )
     except UpstreamError as exc:
         raise ApiError(503, "Catalog is unavailable", "catalog_unavailable") from exc
+    if context.schema_version == 2:
+        selected_after = (
+            context.product.selected_product_id if context.product else None,
+            context.product.selected_option_id if context.product else None,
+            context.product.selected_shade_id if context.product else None,
+            context.style.kind if context.style else None,
+            context.style.look_id if context.style else None,
+        )
+        if selected_after != selected_before:
+            context.selection_revision = (context.selection_revision or 0) + 1
+        if context.consultation_parent is None:
+            context.reference_results = ()
+            context.active_reference_snapshot_id = None
     return context.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
@@ -431,6 +488,11 @@ def display_payload(response: ChatResponse) -> dict:
         payload["ownedLookOptions"] = response.owned_look_options.model_dump(
             mode="json", by_alias=True
         )
+    if response.ingredient_results is not None:
+        # Unknown identities are explicit nulls, including required nullable condition fields.
+        payload["ingredientResults"] = [
+            item.model_dump(mode="json", by_alias=True) for item in response.ingredient_results
+        ]
     result = _sanitize({key: value for key, value in payload.items() if key in _DISPLAY_FIELDS})
     for item in result.get("ingredientResults", []):
         item.setdefault("shadeId", None)

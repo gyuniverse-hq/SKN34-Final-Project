@@ -19,6 +19,10 @@ api:
 chatbot:
   env:
     G1_SUPERVISOR_ENABLED: "true"
+    UNIFIED_CONSULTATION_ENABLED: "true"
+    UNIFIED_STATE_CONTRACT_ENABLED: "false"
+    G8_ENABLED: "true"
+    LLM_MODEL: "gpt-6-luna"
   replicas: 1
   autoscaling: { enabled: false }
 
@@ -42,5 +46,9 @@ secrets:
     NAVER_CLIENT_SECRET: ""
     YOUTUBE_API_KEY: ""
     SUPABASE_SECRET_KEY: ""
+    G5_OPENAI_API_KEY: ""
+    G5_INTERNAL_TOKEN: ""
   chatbot:
     LLM_API_KEY: ""
+    G5_OPENAI_API_KEY: ""
+    G5_INTERNAL_TOKEN: ""

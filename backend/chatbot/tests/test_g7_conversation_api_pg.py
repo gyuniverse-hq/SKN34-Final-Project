@@ -2,6 +2,7 @@ import json
 import os
 from types import SimpleNamespace
 from typing import TypedDict
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
@@ -46,6 +47,705 @@ pytestmark = [
 ]
 AUTH = {"Authorization": "Bearer ok-1"}
 OTHER = {"Authorization": "Bearer ok-2"}
+
+
+@pytest.mark.parametrize("status", ["unknown", "error"])
+def test_nullable_ingredient_error_is_saved_and_replayed_without_promoting_evidence(
+    api,
+    monkeypatch,
+    status,
+):
+    from tests.test_g7_conversation_service import ingredient_display_response
+
+    client, fake = api
+    calls = []
+
+    async def answer(req, principal):
+        calls.append((req.request_id, principal))
+        return ingredient_display_response(status)
+
+    monkeypatch.setattr(fake, "answer", answer)
+    room = create(client)[0]["conversationId"]
+    body = {
+        "conversationId": room,
+        "requestId": str(uuid4()),
+        "expectedConversationVersion": 0,
+        "message": "ingredient fixture",
+        "locale": "ko",
+    }
+    first = client.post("/api/chat", headers=AUTH, json=body)
+    assert first.status_code == 200, first.text
+    assert first.json()["ingredientResults"][0]["status"] == status
+    assert first.json()["ingredientResults"][0]["verdict"] == status.upper()
+    dsn = make_url(URL).set(drivername="postgresql").render_as_string(hide_password=False)
+    with psycopg.connect(dsn) as connection:
+        row = connection.execute(
+            "SELECT display_payload FROM chat_messages "
+            "WHERE conversation_id=%s AND role='assistant'",
+            (room,),
+        ).fetchone()
+    stored = row[0]["ingredientResults"][0]["conditions"][0]
+    assert "shadeId" in stored and stored["shadeId"] is None
+    assert "optionId" in stored and stored["optionId"] is None
+    replay = client.post("/api/chat", headers=AUTH, json=body)
+    assert replay.status_code == 200 and replay.json() == first.json()
+    assert len(calls) == 1
+    assert client.get(f"/api/chat/conversations/{room}", headers=AUTH).status_code == 200
+    assert client.get(f"/api/chat/conversations/{room}", headers=OTHER).status_code == 404
+    other = client.post("/api/chat", headers=OTHER, json=body)
+    assert other.status_code == 404 and len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "shade_answer,duplicate,resolved,alternatives",
+    [
+        ("Catalog Shade", False, True, None),
+        ("Missing Shade", False, False, None),
+        ("Catalog Shade", True, False, None),
+        ("Catalog Shade", False, True, 1),
+        ("Catalog Shade", False, True, 2),
+    ],
+)
+def test_unified_pending_shade_answer_survives_general_turn_in_real_storage(
+    api,
+    monkeypatch,
+    shade_answer,
+    duplicate,
+    resolved,
+    alternatives,
+):
+    from app.schemas.catalog import CatalogIngredients
+    from tests.test_beauty_consultation import product
+    from tests.test_ingredient_consultation import evidence
+    from tests.test_unified_app_wiring import PendingSelectionModel
+    from tests.test_unified_request_preparation import settings as unified_settings
+
+    client, _ = api
+    cfg = unified_settings(
+        unified_consultation_enabled=True,
+        unified_state_contract_enabled=True,
+        g8_enabled=True,
+        unified_request_cost_limit_usd="1",
+    )
+    for key in (
+        "unified_consultation_enabled",
+        "unified_state_contract_enabled",
+        "g8_enabled",
+        "unified_pricing_model",
+        "unified_model_rates_usd_per_million",
+        "unified_request_cost_limit_usd",
+    ):
+        monkeypatch.setattr(get_settings(), key, getattr(cfg, key))
+    catalog = AsyncMock()
+    item = product("a", 10000)
+    if duplicate:
+        item.shades.append(item.shades[0].model_copy(update={"id": "another-real-shade"}))
+    if alternatives is not None:
+        item.shades.extend(
+            item.shades[0].model_copy(
+                update={
+                    "id": f"other-{index}",
+                    "name": f"Alternative {index}",
+                }
+            )
+            for index in range(alternatives)
+        )
+    catalog.get_product.return_value = item
+    catalog.get_product_detail.return_value = item
+    catalog.get_ingredients.return_value = CatalogIngredients.model_validate(
+        evidence("a", "real-shade", name="향료"),
+    )
+    if alternatives is not None:
+
+        async def actual_ingredients(pid, shade, *, ingredient_name=None, operator="includes"):
+            return CatalogIngredients.model_validate(
+                evidence(
+                    pid,
+                    shade,
+                    name=ingredient_name,
+                    operator=operator,
+                    ingredients=[
+                        {"name": "향료" if shade == "real-shade" else "글리세린", "sequence": 1}
+                    ],
+                    optionId="option-" + shade,
+                    evidenceId="synthetic-" + shade,
+                    sourceVersion="fixture-" + shade,
+                    reason="ingredient_present" if shade == "real-shade" else "ingredient_absent",
+                )
+            )
+
+        catalog.get_ingredients.side_effect = actual_ingredients
+    model = PendingSelectionModel(alternate_turn=4 if alternatives is not None else None)
+    service = get_chat_service(
+        llm=model, ar_llm=model, catalog=catalog, requests=None, sessions=None
+    )
+    client.app.dependency_overrides[get_chat_service] = lambda: service
+    room = create(client)[0]["conversationId"]
+    chosen = client.patch(
+        f"/api/chat/conversations/{room}/state",
+        headers=AUTH,
+        json={
+            "requestId": str(uuid4()),
+            "expectedConversationVersion": 0,
+            "operation": "select_product",
+            "payload": {"productId": "a"},
+        },
+    )
+    assert chosen.status_code == 200, chosen.text
+    dsn = make_url(URL).set(drivername="postgresql").render_as_string(hide_password=False)
+
+    def stored():
+        with psycopg.connect(dsn) as connection:
+            return connection.execute(
+                "SELECT context_json FROM chat_conversations WHERE id=%s", (room,)
+            ).fetchone()[0]
+
+    for index, message in enumerate(("ingredient question", "ordinary question", shade_answer)):
+        ingredient_reads = catalog.get_ingredients.await_count
+        response = client.post(
+            "/api/chat",
+            headers=AUTH,
+            json={
+                "conversationId": room,
+                "requestId": str(uuid4()),
+                "expectedConversationVersion": index + 1,
+                "message": message,
+                "locale": "ko",
+            },
+        )
+        assert response.status_code == 200, response.text
+        context = stored()
+        parent = context["consultationParent"]
+        if index < 2 or not resolved:
+            assert parent["pendingQuestions"][0]["inputKey"] == "selection"
+            assert parent["tasks"][0]["status"] == "waiting_user"
+            assert context["product"].get("selectedShadeId") is None
+            if index == 2:
+                assert catalog.get_ingredients.await_count == ingredient_reads
+        else:
+            assert parent["pendingQuestions"] == []
+            assert context["product"]["selectedShadeId"] == "real-shade"
+            assert parent["tasks"][0]["boundReferences"][0]["entity"]["shade_id"] == "real-shade"
+        assert parent["tasks"][0]["conditions"][0]["value"] == [
+            {"ingredient_name": "향료", "operator": "includes"},
+        ]
+    assert model.semantic_calls == 3
+    assert client.get(f"/api/chat/conversations/{room}", headers=OTHER).status_code == 404
+    final_state = stored()
+    calls = len(model.calls)
+    for headers, version, expected in ((AUTH, 3, 409), (OTHER, 4, 404)):
+        blocked = client.post(
+            "/api/chat",
+            headers=headers,
+            json={
+                "conversationId": room,
+                "requestId": str(uuid4()),
+                "expectedConversationVersion": version,
+                "message": shade_answer,
+                "locale": "ko",
+            },
+        )
+        assert blocked.status_code == expected, blocked.text
+    assert len(model.calls) == calls and stored() == final_state
+    if alternatives is not None:
+        before_reads = catalog.get_ingredients.await_count
+        other = client.post(
+            "/api/chat",
+            headers=AUTH,
+            json={
+                "conversationId": room,
+                "requestId": str(uuid4()),
+                "expectedConversationVersion": 4,
+                "message": "other shade",
+                "locale": "ko",
+            },
+        )
+        assert other.status_code == 200, other.text
+        state = stored()
+        if alternatives == 2:
+            assert state["product"]["selectedShadeId"] == "real-shade"
+            assert state["consultationParent"]["pendingQuestions"][0]["inputKey"] == "selection"
+            assert catalog.get_ingredients.await_count == before_reads
+            confirmed = client.post(
+                "/api/chat",
+                headers=AUTH,
+                json={
+                    "conversationId": room,
+                    "requestId": str(uuid4()),
+                    "expectedConversationVersion": 5,
+                    "message": "Alternative 0",
+                    "locale": "ko",
+                },
+            )
+            assert confirmed.status_code == 200, confirmed.text
+            state = stored()
+        assert state["product"]["selectedShadeId"] == "other-0"
+        assert state["consultationParent"]["pendingQuestions"] == []
+        assert state["consultationParent"]["tasks"][0]["conditions"][0]["value"] == [
+            {"ingredient_name": "향료", "operator": "includes"},
+        ]
+        new_reads = catalog.get_ingredients.await_args_list[before_reads:]
+        assert new_reads and all(call.args[1] == "other-0" for call in new_reads)
+
+
+def test_unified_v2_condition_followup_topic_change_and_replay_use_one_g7_commit(api, monkeypatch):
+    """Real PostgreSQL and API, scripted semantics; no language-understanding claim."""
+    from app.schemas.skincare_recommendation import SkincareRecommendation
+    from tests.test_common_specialist_contracts import option_result
+    from tests.test_skincare_recommendation_tool import match, payload
+    from tests.test_unified_app_wiring import Model
+    from tests.test_unified_request_preparation import settings as unified_settings
+
+    first_question = (
+        "오후에 피부가 건조하고 화장이 들떠. 원인과 관리법을 설명하고 2만원 이하 크림도 찾아줘."
+    )
+    followup = "예산을 3만원 이하로 바꾸고, 원인 설명은 이제 빼줘."
+    topic = "일반 주제로 전환"
+
+    class StateModel(Model):
+        def __init__(self):
+            super().__init__(None)
+
+        async def complete_with_usage(self, messages, **kwargs):
+            if messages[0]["content"].startswith("Interpret one read-only"):
+                self.calls.append(messages)
+                material = json.loads(messages[1]["content"])
+                canonical = material["canonical"]
+                if material["message"] == topic:
+                    result = {"mode": "direct", "answer": "일반 설명"}
+                elif canonical["tasks"]:
+                    result = {
+                        "mode": "tasks",
+                        "plan_id": canonical["plan_id"],
+                        "version": canonical["version"],
+                        "changes": [
+                            {
+                                "task_id": "P",
+                                "operation": "update",
+                                "quote": followup,
+                                "condition_changes": [
+                                    {
+                                        "field": "max_price_krw",
+                                        "action": "set",
+                                        "value": 30000,
+                                        "quote": "3만원 이하",
+                                    }
+                                ],
+                                "requirement_changes": [
+                                    {
+                                        "field": "include_explanation",
+                                        "value": False,
+                                        "quote": "원인 설명은 이제 빼줘",
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                else:
+                    result = {
+                        "mode": "tasks",
+                        "new_tasks": [
+                            {
+                                "task_id": "G",
+                                "capability": "general",
+                                "operation": "explain",
+                                "source_quotes": ["오후에 피부가 건조하고 화장이 들떠."],
+                            },
+                            {
+                                "task_id": "P",
+                                "capability": "product",
+                                "operation": "recommend_profile",
+                                "source_quotes": [first_question],
+                                "conditions": [
+                                    {
+                                        "field": "skin_goals",
+                                        "action": "set",
+                                        "value": ["dryness"],
+                                        "quote": "건조",
+                                    },
+                                    {
+                                        "field": "product_requirement",
+                                        "action": "set",
+                                        "value": {"kind": "cream"},
+                                        "quote": "크림",
+                                    },
+                                    {
+                                        "field": "max_price_krw",
+                                        "action": "set",
+                                        "value": 20000,
+                                        "quote": "2만원 이하",
+                                    },
+                                ],
+                            },
+                        ],
+                    }
+                return json.dumps(result, ensure_ascii=False), {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                }
+            if not messages[0]["content"].startswith("Write the final"):
+                self.calls.append(messages)
+                return "기초 관리 설명", {"prompt_tokens": 100, "completion_tokens": 20}
+            return await super().complete_with_usage(messages, **kwargs)
+
+    client, _ = api
+    cfg = unified_settings(
+        unified_consultation_enabled=True,
+        unified_state_contract_enabled=True,
+        g8_enabled=True,
+        g1_supervisor_enabled=True,
+        # Synthetic rates amplify the prompt reservation; test storage, not that ceiling.
+        unified_request_cost_limit_usd="1",
+    )
+    for key in (
+        "unified_consultation_enabled",
+        "unified_state_contract_enabled",
+        "g8_enabled",
+        "g1_supervisor_enabled",
+        "unified_pricing_model",
+        "unified_model_rates_usd_per_million",
+        "unified_request_cost_limit_usd",
+    ):
+        monkeypatch.setattr(get_settings(), key, getattr(cfg, key))
+    raw = option_result(("크림",))
+    raw.items[0].price.requested_basis = "catalog_reference"
+    raw.items[0].price.observed_basis = "catalog_reference"
+    raw.items[0].price.amount_krw = raw.products[0].price_krw
+    recommendation_row = match("dryness")
+    recommendation_row["product"].update(raw.products[0].model_dump(by_alias=True))
+    recommendation_row["product"]["nameKo"] = raw.products[0].name_ko or raw.products[0].name
+    recommendation_row["optionId"] = raw.items[0].option_id
+    skincare = AsyncMock()
+    skincare.recommend.return_value = SkincareRecommendation.model_validate(
+        payload(("dryness",), matches=[recommendation_row]),
+    )
+    monkeypatch.setattr("app.services.chat_service.SkincareRecommendationTool", lambda _: skincare)
+    catalog = AsyncMock()
+    catalog.search_options.return_value = raw
+    model = StateModel()
+    service = get_chat_service(
+        llm=model, ar_llm=model, catalog=catalog, requests=None, sessions=None
+    )
+    client.app.dependency_overrides[get_chat_service] = lambda: service
+    room = create(client)[0]["conversationId"]
+    dsn = make_url(URL).set(drivername="postgresql").render_as_string(hide_password=False)
+
+    def stored():
+        with psycopg.connect(dsn) as conn:
+            return conn.execute(
+                "SELECT context_json FROM chat_conversations WHERE id = %s", (room,)
+            ).fetchone()[0]
+
+    body = {
+        "conversationId": room,
+        "requestId": str(uuid4()),
+        "expectedConversationVersion": 0,
+        "locale": "ko",
+        "requestType": "style_consultation",
+        "styleSearch": True,
+        "message": first_question,
+    }
+    first = client.post("/api/chat", headers=AUTH, json=body)
+    assert first.status_code == 200, first.text
+    state = stored()
+    assert state["schemaVersion"] == 2
+    assert [t["taskId"] for t in state["consultationParent"]["tasks"]] == ["P"]
+    assert first.json()["conversation"]["version"] == 1
+    assert first.json()["products"], first.text
+    assert state["referenceResults"][0]["sourceTurnId"] == first.json()["conversation"]["turnId"]
+    second_body = {
+        **body,
+        "requestId": str(uuid4()),
+        "expectedConversationVersion": 1,
+        "message": followup,
+    }
+    second = client.post("/api/chat", headers=AUTH, json=second_body)
+    assert second.status_code == 200, second.text
+    task = stored()["consultationParent"]["tasks"][0]
+    values = {c["field"]: c["value"] for c in task["conditions"]}
+    assert values == {
+        "skin_goals": ["dryness"],
+        "product_requirement": {"kind": "cream"},
+        "max_price_krw": 30000,
+    }
+    assert task["requirements"] == {"include_explanation": False, "include_products": True}
+    material = json.loads(model.calls[-1][1]["content"])
+    assert len(material["reads"]) == 1 and material["reads"][0]["capability"] == "product"
+    assert not material["reads"][0]["output_requirements"]["include_explanation"]
+    calls = len(model.calls)
+    replay = client.post("/api/chat", headers=AUTH, json=second_body).json()
+    expected_replay = second.json()
+    expected_replay.pop("chatContext", None)  # Ephemeral capabilities are never restored by G7.
+    assert replay == expected_replay and "chatContext" not in replay
+    assert len(model.calls) == calls
+    switched = client.post(
+        "/api/chat",
+        headers=AUTH,
+        json={
+            **body,
+            "requestId": str(uuid4()),
+            "expectedConversationVersion": 2,
+            "message": topic,
+        },
+    )
+    assert switched.status_code == 200 and stored()["consultationParent"]["tasks"][0] == task
+    detail = client.get(f"/api/chat/conversations/{room}", headers=AUTH)
+    assert detail.status_code == 200 and detail.json()["context"]["schemaVersion"] == 1
+    assert "referenceResults" not in detail.json()["context"]
+    assert client.get(f"/api/chat/conversations/{room}", headers=OTHER).status_code == 404
+    monkeypatch.setattr(get_settings(), "unified_state_contract_enabled", False)
+    calls = len(model.calls)
+    blocked = client.post(
+        "/api/chat",
+        headers=AUTH,
+        json={
+            **second_body,
+            "requestId": str(uuid4()),
+            "expectedConversationVersion": 3,
+        },
+    )
+    assert blocked.status_code == 409 and len(model.calls) == calls
+    assert stored()["consultationParent"]["tasks"][0] == task
+
+
+@pytest.mark.parametrize("style_hint", [False, True])
+@pytest.mark.parametrize("policy", ["enabled", "disabled", "optout", "other_owner", "changed"])
+def test_unified_memory_read_uses_confirmed_profile_independently_of_ui_hint(
+    api,
+    monkeypatch,
+    style_hint,
+    policy,
+):
+    from app.schemas.consultation_request import SemanticProposal, TaskProposal
+    from tests.test_unified_app_wiring import Model
+    from tests.test_unified_consultation_service import profile_tools
+    from tests.test_unified_request_preparation import settings as unified_settings
+
+    client, _ = api
+    # Amplified synthetic token prices must not turn this permission test into a cost test.
+    cfg = unified_settings(
+        unified_consultation_enabled=True,
+        unified_state_contract_enabled=True,
+        unified_request_cost_limit_usd="1",
+    )
+    for key in (
+        "unified_consultation_enabled",
+        "unified_state_contract_enabled",
+        "unified_pricing_model",
+        "unified_model_rates_usd_per_million",
+        "unified_request_cost_limit_usd",
+    ):
+        monkeypatch.setattr(get_settings(), key, getattr(cfg, key))
+    for key in ("g7_memory_enabled", "g7_structured_memory_enabled", "g8_enabled"):
+        monkeypatch.setattr(get_settings(), key, True)
+    headers = {"Authorization": "Bearer ok-semantic-memory-" + str(uuid4())}
+    setting = client.get("/api/chat/v2/memory-settings", headers=headers).json()
+    consent = client.patch(
+        "/api/chat/v2/memory-settings",
+        headers=headers,
+        json={
+            "requestId": str(uuid4()),
+            "expectedVersion": setting["version"],
+            "enabled": True,
+            "acknowledgeNotice": True,
+        },
+    )
+    assert consent.status_code == 200, consent.text
+    origin = create(client, headers=headers)[0]["conversationId"]
+    first = client.post(
+        "/api/chat",
+        headers=headers,
+        json={
+            "conversationId": origin,
+            "expectedConversationVersion": 0,
+            "requestId": str(uuid4()),
+            "message": "내 피부 타입은 건성이야. 기억해줘.",
+            "locale": "ko",
+            "structuredMemory": True,
+        },
+    )
+    assert first.status_code == 200, first.text
+    group = client.get(
+        "/api/chat/v2/memory-proposals", headers=headers, params={"conversationId": origin}
+    ).json()[0]
+    item = next(i for i in group["items"] if i["key"] == "skin.type")
+    approved = client.post(
+        f"/api/chat/v2/memory-proposals/{group['groupId']}/decisions",
+        headers=headers,
+        json={
+            "requestId": str(uuid4()),
+            "decisions": [
+                {
+                    "itemId": item["itemId"],
+                    "expectedVersion": item["version"],
+                    "action": "approve",
+                    "confirmed": True,
+                }
+            ],
+        },
+    )
+    assert approved.status_code == 200, approved.text
+    if policy == "disabled":
+        current = client.get("/api/chat/v2/memory-settings", headers=headers).json()
+        disabled = client.patch(
+            "/api/chat/v2/memory-settings",
+            headers=headers,
+            json={
+                "requestId": str(uuid4()),
+                "expectedVersion": current["version"],
+                "enabled": False,
+            },
+        )
+        assert disabled.status_code == 200, disabled.text
+    if policy == "other_owner":
+        headers = {"Authorization": "Bearer ok-without-profile-" + str(uuid4())}
+    question = "기억한 내 피부 타입에 맞춰 기초화장품을 추천해줘."
+    if policy == "optout":
+        question += " 기억 쓰지 마."
+
+    class ChangingModel(Model):
+        async def complete_with_usage(self, messages, **kwargs):
+            result = await super().complete_with_usage(messages, **kwargs)
+            if policy == "changed" and len(self.calls) == 1:
+                from psycopg import sql
+
+                from app.models.conversation import ChatOwnerStatus
+
+                dsn = (
+                    make_url(URL)
+                    .set(drivername="postgresql")
+                    .render_as_string(
+                        hide_password=False,
+                    )
+                )
+                with psycopg.connect(dsn) as conn:
+                    conn.execute(
+                        sql.SQL(
+                            "UPDATE {} SET revocation_epoch = revocation_epoch + 1 "
+                            "WHERE owner_id = %s"
+                        ).format(sql.Identifier(ChatOwnerStatus.__tablename__)),
+                        ("user-" + headers["Authorization"].removeprefix("Bearer "),),
+                    )
+            return result
+
+    model = ChangingModel(
+        SemanticProposal(
+            mode="tasks",
+            new_tasks=(
+                TaskProposal(
+                    task_id="P",
+                    capability="product",
+                    operation="recommend_profile",
+                    source_quotes=(question,),
+                    memory_needs=({"key": "skin.type"},),
+                ),
+            ),
+        )
+    )
+    catalog, skincare = profile_tools()
+    monkeypatch.setattr("app.services.chat_service.SkincareRecommendationTool", lambda _: skincare)
+    service = get_chat_service(
+        llm=model, ar_llm=model, catalog=catalog, requests=None, sessions=None
+    )
+    client.app.dependency_overrides[get_chat_service] = lambda: service
+    room = create(client, headers=headers)[0]["conversationId"]
+    response = client.post(
+        "/api/chat",
+        headers=headers,
+        json={
+            "conversationId": room,
+            "requestId": str(uuid4()),
+            "expectedConversationVersion": 0,
+            "message": question,
+            "locale": "ko",
+            "structuredMemory": True,
+            "requestType": "style_consultation" if style_hint else "chat",
+            "styleSearch": style_hint,
+        },
+    )
+    if policy != "enabled":
+        assert response.status_code == 409, response.text
+        skincare.recommend.assert_not_awaited()
+        return
+    assert response.status_code == 200, response.text
+    assert skincare.recommend.call_args.args[0].skin_type == "dry"
+    detail = client.get(f"/api/chat/conversations/{room}", headers=headers)
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["context"]["memoryRefs"]
+
+
+def test_v2_opt_in_only_marks_new_rooms_and_preserves_prechat_state_updates(api, monkeypatch):
+    from psycopg import sql
+
+    from app.models.conversation import ChatOwnerStatus
+
+    client, fake = api
+    settings = get_settings()
+    token = "ok-v2-opt-" + str(uuid4())
+    headers = {"Authorization": "Bearer " + token}
+    legacy_room = create(client, headers=headers)[0]["conversationId"]
+    dsn = make_url(URL).set(drivername="postgresql").render_as_string(hide_password=False)
+    with psycopg.connect(dsn) as conn:
+        conn.execute(
+            sql.SQL("UPDATE {} SET revocation_epoch = 5 WHERE owner_id = %s").format(
+                sql.Identifier(ChatOwnerStatus.__tablename__),
+            ),
+            ("user-" + token,),
+        )
+    monkeypatch.setattr(settings, "unified_consultation_enabled", True)
+    monkeypatch.setattr(settings, "unified_state_contract_enabled", True)
+    new_room = create(client, headers=headers)[0]["conversationId"]
+
+    def stored(room):
+        with psycopg.connect(dsn) as conn:
+            return conn.execute(
+                "SELECT context_json FROM chat_conversations WHERE id = %s", (room,)
+            ).fetchone()[0]
+
+    assert stored(legacy_room).get("schemaVersion", 1) == 1
+    assert stored(new_room)["schemaVersion"] == 2
+    assert stored(new_room)["memoryRevocationEpoch"] == 5
+    updated = client.patch(
+        f"/api/chat/conversations/{new_room}/state",
+        headers=headers,
+        json={
+            "requestId": str(uuid4()),
+            "expectedConversationVersion": 0,
+            "operation": "clear_selection",
+            "payload": {},
+        },
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["context"]["schemaVersion"] == 1
+    assert stored(new_room)["schemaVersion"] == 2
+    for room, version, expected_binding in ((legacy_room, 0, False), (new_room, 1, True)):
+        result = client.post(
+            "/api/chat",
+            headers=headers,
+            json={
+                "conversationId": room,
+                "requestId": str(uuid4()),
+                "expectedConversationVersion": version,
+                "message": "일반 상담",
+            },
+        )
+        assert result.status_code == 200, result.text
+        assert (fake.requests[-1][0]._server_consultation_state is not None) is expected_binding
+    assert stored(legacy_room).get("schemaVersion", 1) == 1
+    before = stored(new_room)
+    monkeypatch.setattr(settings, "unified_state_contract_enabled", False)
+    blocked = client.patch(
+        f"/api/chat/conversations/{new_room}/state",
+        headers=headers,
+        json={
+            "requestId": str(uuid4()),
+            "expectedConversationVersion": 2,
+            "operation": "clear_selection",
+            "payload": {},
+        },
+    )
+    assert blocked.status_code == 409
+    assert stored(new_room) == before
 
 
 @pytest.mark.parametrize("mode", ["changed", "same", "failure"])
@@ -2473,3 +3173,598 @@ def test_owned_parent_reads_memory_after_request_type_change_pg(
         assert result.status_code == 200, result.text
     assert (observed[1] is not None) is expected_read
     assert client.get(f"/api/chat/conversations/{room}", headers=headers).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        "coral",
+        "pink",
+        "deleted",
+        "disabled",
+        "other_owner",
+        "changed",
+    ],
+)
+def test_unified_color_memory_lookup_ranking_and_revocation_in_real_storage(
+    api,
+    monkeypatch,
+    policy,
+):
+    from app.schemas.consultation_request import SemanticProposal, TaskProposal
+    from tests.test_unified_app_wiring import Model
+    from tests.test_unified_consultation_service import color_tools
+    from tests.test_unified_request_preparation import settings as unified_settings
+
+    client, _ = api
+    cfg = unified_settings(
+        unified_consultation_enabled=True,
+        unified_state_contract_enabled=True,
+        unified_request_cost_limit_usd="1",
+    )
+    for key in (
+        "unified_consultation_enabled",
+        "unified_state_contract_enabled",
+        "unified_pricing_model",
+        "unified_model_rates_usd_per_million",
+        "unified_request_cost_limit_usd",
+    ):
+        monkeypatch.setattr(get_settings(), key, getattr(cfg, key))
+    for key in ("g7_memory_enabled", "g7_structured_memory_enabled", "g8_enabled"):
+        monkeypatch.setattr(get_settings(), key, True)
+    headers = {"Authorization": "Bearer ok-color-memory-" + str(uuid4())}
+    current = client.get("/api/chat/v2/memory-settings", headers=headers).json()
+    consent = client.patch(
+        "/api/chat/v2/memory-settings",
+        headers=headers,
+        json={
+            "requestId": str(uuid4()),
+            "expectedVersion": current["version"],
+            "enabled": True,
+            "acknowledgeNotice": True,
+        },
+    )
+    assert consent.status_code == 200, consent.text
+    origin = create(client, headers=headers)[0]["conversationId"]
+    first = client.post(
+        "/api/chat",
+        headers=headers,
+        json={
+            "conversationId": origin,
+            "expectedConversationVersion": 0,
+            "requestId": str(uuid4()),
+            "message": "나는 코랄 립을 좋아해. 다음에도 기억해줘",
+            "locale": "ko",
+            "structuredMemory": True,
+        },
+    )
+    assert first.status_code == 200, first.text
+    group = client.get(
+        "/api/chat/v2/memory-proposals", headers=headers, params={"conversationId": origin}
+    ).json()[0]
+    item = next(i for i in group["items"] if i["key"] == "makeup.color")
+    assert client.get("/api/chat/v2/memories", headers=headers).json()["memories"] == []
+    approval = client.post(
+        f"/api/chat/v2/memory-proposals/{group['groupId']}/decisions",
+        headers=headers,
+        json={
+            "requestId": str(uuid4()),
+            "decisions": [
+                {
+                    "itemId": item["itemId"],
+                    "expectedVersion": item["version"],
+                    "action": "approve",
+                    "confirmed": True,
+                }
+            ],
+        },
+    )
+    assert approval.status_code == 200, approval.text
+    memory = client.get("/api/chat/v2/memories", headers=headers).json()["memories"][0]
+    if policy == "pink":
+        edited = client.patch(
+            f"/api/chat/v2/memories/{memory['id']}",
+            headers=headers,
+            json={
+                "requestId": str(uuid4()),
+                "expectedVersion": memory["version"],
+                "confirmed": True,
+                "value": "pink",
+                "locale": "ko",
+            },
+        )
+        assert edited.status_code == 200, edited.text
+    if policy == "deleted":
+        deleted = client.delete(
+            f"/api/chat/v2/memories/{memory['id']}",
+            headers={**headers, "Idempotency-Key": str(uuid4())},
+        )
+        assert deleted.status_code == 204, deleted.text
+    if policy == "disabled":
+        current = client.get("/api/chat/v2/memory-settings", headers=headers).json()
+        assert (
+            client.patch(
+                "/api/chat/v2/memory-settings",
+                headers=headers,
+                json={
+                    "requestId": str(uuid4()),
+                    "expectedVersion": current["version"],
+                    "enabled": False,
+                },
+            ).status_code
+            == 200
+        )
+    if policy == "other_owner":
+        headers = {"Authorization": "Bearer ok-no-color-" + str(uuid4())}
+        current = client.get("/api/chat/v2/memory-settings", headers=headers).json()
+        assert (
+            client.patch(
+                "/api/chat/v2/memory-settings",
+                headers=headers,
+                json={
+                    "requestId": str(uuid4()),
+                    "expectedVersion": current["version"],
+                    "enabled": True,
+                    "acknowledgeNotice": True,
+                },
+            ).status_code
+            == 200
+        )
+
+    question = "내 취향에 맞는 립 제품 추천해줘"
+
+    class ColorModel(Model):
+        async def complete_with_usage(self, messages, **kwargs):
+            if not self.calls:
+                result = await super().complete_with_usage(messages, **kwargs)
+                if policy == "changed":
+                    dsn = (
+                        make_url(URL)
+                        .set(drivername="postgresql")
+                        .render_as_string(
+                            hide_password=False,
+                        )
+                    )
+                    owner = "user-" + headers["Authorization"].removeprefix("Bearer ")
+                    with psycopg.connect(dsn) as connection:
+                        connection.execute(
+                            "UPDATE chat_owner_status SET revocation_epoch=revocation_epoch+1 "
+                            "WHERE owner_id=%s",
+                            (owner,),
+                        )
+                return result
+            self.calls.append(messages)
+            material = json.loads(messages[1]["content"])
+            return json.dumps(
+                {
+                    "answer": "Color fixture response",
+                    "used_evidence_ids": [s["id"] for s in material["evidence"]][:1],
+                }
+            ), {"prompt_tokens": 100, "completion_tokens": 20}
+
+    model = ColorModel(
+        SemanticProposal(
+            mode="tasks",
+            new_tasks=(
+                TaskProposal(
+                    task_id="P",
+                    capability="product",
+                    operation="search",
+                    source_quotes=(question,),
+                    conditions=(
+                        {"field": "category", "action": "set", "value": "lip", "quote": "립"},
+                    ),
+                    memory_needs=({"key": "makeup.color", "area": "lip"},),
+                ),
+            ),
+        )
+    )
+    catalog = color_tools()
+    service = get_chat_service(
+        llm=model, ar_llm=model, catalog=catalog, requests=None, sessions=None
+    )
+    client.app.dependency_overrides[get_chat_service] = lambda: service
+    room = create(client, headers=headers)[0]["conversationId"]
+    body = {
+        "conversationId": room,
+        "requestId": str(uuid4()),
+        "expectedConversationVersion": 0,
+        "message": question,
+        "locale": "ko",
+        "structuredMemory": True,
+    }
+    response = client.post("/api/chat", headers=headers, json=body)
+    if policy in {"disabled", "changed"}:
+        assert response.status_code == 409, response.text
+        catalog.search_options.assert_not_awaited()
+        return
+    assert response.status_code == 200, response.text
+    if policy in {"deleted", "other_owner"}:
+        assert not response.json()["products"]
+        assert not response.json().get("appliedMemories")
+        catalog.search_options.assert_not_awaited()
+    else:
+        assert response.json()["products"][0]["id"] == ("p2" if policy == "coral" else "p1")
+        dsn = make_url(URL).set(drivername="postgresql").render_as_string(hide_password=False)
+        with psycopg.connect(dsn) as connection:
+            context = connection.execute(
+                "SELECT context_json FROM chat_conversations WHERE id=%s",
+                (room,),
+            ).fetchone()[0]
+        assert context["memoryRefs"] == [
+            {
+                "memoryId": memory["id"],
+                "version": 2 if policy == "pink" else 1,
+            }
+        ]
+        assert context["consultationParent"]["tasks"][0]["memoryNeeds"][0]["area"] == "lip"
+    calls = len(model.calls)
+    replay = client.post("/api/chat", headers=headers, json=body)
+    expected = response.json()
+    expected.pop("chatContext", None)  # Ephemeral execution capabilities are not replayed.
+    assert replay.status_code == 200 and replay.json() == expected
+    assert len(model.calls) == calls
+    assert client.get(f"/api/chat/conversations/{room}", headers=OTHER).status_code == 404
+    if policy in {"coral", "pink"}:
+        if policy == "coral":
+            changed = client.patch(
+                f"/api/chat/v2/memories/{memory['id']}",
+                headers=headers,
+                json={
+                    "requestId": str(uuid4()),
+                    "expectedVersion": 1,
+                    "confirmed": True,
+                    "value": "pink",
+                    "locale": "ko",
+                },
+            )
+            assert changed.status_code == 200, changed.text
+        else:
+            removed = client.delete(
+                f"/api/chat/v2/memories/{memory['id']}",
+                headers={**headers, "Idempotency-Key": str(uuid4())},
+            )
+            assert removed.status_code == 204, removed.text
+        detail = client.get(f"/api/chat/conversations/{room}", headers=headers)
+        assert detail.status_code == 200, detail.text
+        assert not detail.json()["context"].get("memoryRefs")
+        assert not detail.json()["messages"][-1]["displayPayload"].get("appliedMemories")
+        replay_after_change = client.post("/api/chat", headers=headers, json=body)
+        assert replay_after_change.status_code == 200, replay_after_change.text
+        assert not replay_after_change.json().get("appliedMemories")
+        assert len(model.calls) == calls
+
+        # Resume the same room with a new semantic proposal and a fresh authorized snapshot.
+        fresh_model = ColorModel(model.proposal)
+        service = get_chat_service(
+            llm=fresh_model, ar_llm=fresh_model, catalog=catalog, requests=None, sessions=None
+        )
+        client.app.dependency_overrides[get_chat_service] = lambda: service
+        continued = client.post(
+            "/api/chat",
+            headers=headers,
+            json={
+                **body,
+                "requestId": str(uuid4()),
+                "expectedConversationVersion": 1,
+            },
+        )
+        assert continued.status_code == 200, continued.text
+        if policy == "coral":
+            assert continued.json()["products"][0]["id"] == "p1"
+            assert all(m["version"] == 2 for m in continued.json().get("appliedMemories", []))
+        else:
+            assert not continued.json()["products"]
+            assert not continued.json().get("appliedMemories")
+
+
+def test_explicit_profile_after_clarification_executes_without_kind_or_budget_pg(api, monkeypatch):
+    from app.schemas.consultation_request import SemanticProposal, TaskProposal
+    from tests.test_unified_app_wiring import Model
+    from tests.test_unified_consultation_service import profile_tools
+    from tests.test_unified_request_preparation import settings as unified_settings
+
+    client, _ = api
+    cfg = unified_settings(
+        unified_consultation_enabled=True,
+        unified_state_contract_enabled=True,
+        unified_request_cost_limit_usd="1",
+        g8_enabled=True,
+    )
+    for key in (
+        "unified_consultation_enabled",
+        "unified_state_contract_enabled",
+        "g8_enabled",
+        "unified_pricing_model",
+        "unified_model_rates_usd_per_million",
+        "unified_request_cost_limit_usd",
+    ):
+        monkeypatch.setattr(get_settings(), key, getattr(cfg, key))
+    message = "fixture profile and hydration"
+
+    class ProfileModel(Model):
+        async def complete_with_usage(self, messages, **kwargs):
+            if messages[0]["content"].startswith("Interpret one read-only"):
+                material = json.loads(messages[1]["content"])
+                if material["message"] != message:
+                    self.calls.append(messages)
+                    result = SemanticProposal(mode="direct", answer="필요한 정보를 알려주세요")
+                    return result.model_dump_json(), {
+                        "prompt_tokens": 100,
+                        "completion_tokens": 20,
+                    }
+                self.calls.append(messages)
+                state = material["canonical"]
+                proposal = SemanticProposal.model_validate(
+                    {
+                        **self.proposal.model_dump(),
+                        "plan_id": state["plan_id"],
+                        "version": state["version"] if state["plan_id"] else None,
+                    }
+                )
+                return proposal.model_dump_json(), {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                }
+            return await super().complete_with_usage(messages, **kwargs)
+
+    proposal = SemanticProposal(
+        mode="tasks",
+        new_tasks=(
+            TaskProposal(
+                task_id="P",
+                capability="product",
+                operation="recommend_profile",
+                source_quotes=(message,),
+                conditions=(
+                    {"field": "skin_type", "action": "set", "value": "dry", "quote": message},
+                    {"field": "moisturizing", "action": "set", "value": True, "quote": message},
+                ),
+            ),
+        ),
+    )
+    model = ProfileModel(proposal)
+    catalog, skincare = profile_tools()
+    monkeypatch.setattr("app.services.chat_service.SkincareRecommendationTool", lambda _: skincare)
+    service = get_chat_service(
+        llm=model, ar_llm=model, catalog=catalog, requests=None, sessions=None
+    )
+    client.app.dependency_overrides[get_chat_service] = lambda: service
+    room = create(client)[0]["conversationId"]
+    first = client.post(
+        "/api/chat",
+        headers=AUTH,
+        json={
+            "conversationId": room,
+            "requestId": str(uuid4()),
+            "expectedConversationVersion": 0,
+            "locale": "ko",
+            "message": "fixture needs clarification",
+        },
+    )
+    assert first.status_code == 200, first.text
+    skincare.recommend.assert_not_awaited()
+    second = client.post(
+        "/api/chat",
+        headers=AUTH,
+        json={
+            "conversationId": room,
+            "requestId": str(uuid4()),
+            "expectedConversationVersion": 1,
+            "locale": "ko",
+            "message": message,
+        },
+    )
+    assert second.status_code == 200, second.text
+    sent = skincare.recommend.call_args.args[0]
+    assert sent.skin_type == "dry"
+    assert catalog.search_options.call_args.args[0].max_price_krw is None
+    assert second.json()["products"] and not second.json().get("appliedMemories")
+    dsn = make_url(URL).set(drivername="postgresql").render_as_string(hide_password=False)
+    with psycopg.connect(dsn) as connection:
+        state = connection.execute(
+            "SELECT context_json FROM chat_conversations WHERE id=%s", (room,)
+        ).fetchone()[0]
+    conditions = state["consultationParent"]["tasks"][0]["conditions"]
+    assert {c["field"] for c in conditions} == {"skin_type", "moisturizing"}
+    assert client.get(f"/api/chat/conversations/{room}", headers=OTHER).status_code == 404
+
+
+def test_unified_owned_look_declarations_restore_through_real_g7_storage(api, monkeypatch):
+    from app.services.unified_consultation_service import UnifiedConsultationService
+    from tests.test_g8_owned_look import FilteredCatalog
+    from tests.test_unified_app_wiring import Model
+    from tests.test_unified_request_preparation import settings as unified_settings
+
+    client, fake = api
+    events = []
+    original_event = UnifiedConsultationService._event
+
+    def observe(self, packet, phase, **kwargs):
+        events.append((phase, kwargs.get("code")))
+        return original_event(self, packet, phase, **kwargs)
+
+    monkeypatch.setattr(UnifiedConsultationService, "_event", observe)
+    cfg = unified_settings(
+        unified_consultation_enabled=True,
+        unified_state_contract_enabled=True,
+        unified_request_cost_limit_usd="1",
+        g8_enabled=True,
+    )
+    for key in (
+        "unified_consultation_enabled",
+        "unified_state_contract_enabled",
+        "unified_pricing_model",
+        "unified_model_rates_usd_per_million",
+        "unified_request_cost_limit_usd",
+        "g8_enabled",
+    ):
+        monkeypatch.setattr(get_settings(), key, getattr(cfg, key))
+    for key in ("g7_memory_enabled", "g7_structured_memory_enabled"):
+        monkeypatch.setattr(get_settings(), key, True)
+    headers = {"Authorization": "Bearer ok-unified-owned-" + str(uuid4())}
+    current = client.get("/api/chat/v2/memory-settings", headers=headers).json()
+    consent = client.patch(
+        "/api/chat/v2/memory-settings",
+        headers=headers,
+        json={
+            "requestId": str(uuid4()),
+            "expectedVersion": current["version"],
+            "enabled": True,
+            "acknowledgeNotice": True,
+        },
+    )
+    assert consent.status_code == 200, consent.text
+    catalog = FilteredCatalog()
+    catalog.look.items = [i for i in catalog.look.items if i.product_id == "lip-a"]
+    fake._catalog = catalog
+    created = client.post(
+        "/api/chat/conversations",
+        headers=headers,
+        json={
+            "requestId": str(uuid4()),
+            "entry": {"type": "look", "kind": "catalog", "lookId": "fixture-look"},
+        },
+    )
+    assert created.status_code == 201, created.text
+    room = created.json()["conversationId"]
+
+    class OwnedModel(Model):
+        def __init__(self):
+            super().__init__(None)
+
+        async def complete_with_usage(self, messages, **kwargs):
+            if not messages[0]["content"].startswith("Interpret one read-only"):
+                return await super().complete_with_usage(messages, **kwargs)
+            self.calls.append(messages)
+            material = json.loads(messages[1]["content"])
+            state, message = material["canonical"], material["message"]
+            if message == "일반 설명":
+                proposal = {"mode": "direct", "answer": "합성 일반 설명"}
+            elif not state["tasks"]:
+                proposal = {
+                    "mode": "tasks",
+                    "new_tasks": [
+                        {
+                            "task_id": "O",
+                            "capability": "owned_look",
+                            "operation": "recommend_missing",
+                            "source_quotes": [message],
+                            "references": [
+                                {
+                                    "selector": "selected",
+                                    "target": "look",
+                                    "revision": state["selection_revision"],
+                                }
+                            ],
+                            "memory_needs": [{"key": "inventory.product"}],
+                            "owned_changes": [
+                                {"zone": "blush", "status": "missing", "quote": message}
+                            ],
+                            "conditions": [
+                                {
+                                    "field": "max_price_krw",
+                                    "action": "set",
+                                    "value": 20000,
+                                    "quote": message,
+                                }
+                            ],
+                        }
+                    ],
+                }
+            else:
+                proposal = {
+                    "mode": "tasks",
+                    "plan_id": state["plan_id"],
+                    "version": state["version"],
+                    "changes": [
+                        {
+                            "task_id": "O",
+                            "operation": "update",
+                            "quote": message,
+                            "read_operation": "refine_missing",
+                            "condition_changes": [
+                                {
+                                    "field": "max_price_krw",
+                                    "action": "set",
+                                    "value": 10000,
+                                    "quote": message,
+                                }
+                            ],
+                        }
+                    ],
+                }
+            self.last_proposal = proposal
+            return json.dumps(proposal), {"prompt_tokens": 100, "completion_tokens": 20}
+
+    model = OwnedModel()
+    service = get_chat_service(
+        llm=model, ar_llm=model, catalog=catalog, requests=None, sessions=None
+    )
+    client.app.dependency_overrides[get_chat_service] = lambda: service
+    selection = client.patch(
+        f"/api/chat/conversations/{room}/state",
+        headers=headers,
+        json={
+            "requestId": str(uuid4()),
+            "expectedConversationVersion": 0,
+            "operation": "select_look",
+            "payload": {"kind": "catalog", "lookId": "fixture-look"},
+        },
+    )
+    assert selection.status_code == 200, selection.text
+    dsn = make_url(URL).set(drivername="postgresql").render_as_string(hide_password=False)
+
+    def stored():
+        with psycopg.connect(dsn) as connection:
+            return connection.execute(
+                "SELECT context_json FROM chat_conversations WHERE id=%s",
+                (room,),
+            ).fetchone()[0]
+
+    for version, message in enumerate(("declared missing", "일반 설명", "budget update")):
+        response = client.post(
+            "/api/chat",
+            headers=headers,
+            json={
+                "conversationId": room,
+                "expectedConversationVersion": version + 1,
+                "requestId": str(uuid4()),
+                "message": message,
+                "locale": "ko",
+                "structuredMemory": True,
+                **(
+                    {"styleContext": {"kind": "catalog", "lookId": "fixture-look"}}
+                    if version == 0
+                    else {}
+                ),
+            },
+        )
+        if response.status_code != 200:
+            from app.schemas.consultation_request import SemanticProposal
+
+            SemanticProposal.model_validate(model.last_proposal)
+        assert response.status_code == 200, (response.text, version, events)
+        state = stored()
+        assert state["schemaVersion"] == 2
+        assert state["ownedLook"]["declarations"]["blush"]["status"] == "missing"
+        assert state["ownedLook"]["lookId"] == "fixture-look"
+        if version == 0:
+            assert [p["id"] for p in response.json()["products"]] == ["blush-b"]
+        if version == 2:
+            assert not response.json()["products"]
+            assert state["ownedLook"]["filters"]["maxPriceKRW"] == 10000
+    assert client.get(f"/api/chat/conversations/{room}", headers=OTHER).status_code == 404
+    assert client.get("/api/chat/v2/memories", headers=headers).json()["memories"] == []
+    assert [r.max_price_krw for r in catalog.option_calls] == [20000, 10000]
+    drafts = [
+        json.loads(messages[1]["content"])
+        for messages in model.calls
+        if messages[0]["content"].startswith("Write the final")
+    ]
+    first_data = drafts[0]["reads"][0]["data"]
+    assert first_data["additional_requested_zones"] == ["blush"]
+    assert first_data["recommendation_candidates"][0]["optionId"] == "blush-b-sale"
+    assert first_data["recommendation_candidates"][0]["price"]["amountKRW"] == 15000
+    assert first_data["recommendation_candidates"][0]["price"]["observedAt"]
+    assert not any(p["zone"] == "blush" for p in first_data["registered_products"])

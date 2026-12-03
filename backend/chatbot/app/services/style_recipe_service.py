@@ -8,6 +8,7 @@ from math import isfinite
 from app.core.errors import UpstreamError
 from app.core.trusted_style_videos import TRUSTED_STYLE_VIDEO_IDS
 from app.schemas.chat import ChatResponse, ProductRef
+from app.schemas.specialist_read import StyleReadFocus
 from app.schemas.style_recipe import RecipeProduct, RecipeStep, StyleContext, StyleRecipe
 from app.schemas.supervisor import EvidenceRef, ToolResult
 
@@ -353,6 +354,47 @@ _GENERAL_TIP_NOTICE = {
     "ja": "一般的なコツです。動画で使われた方法かどうかは未確認です。",
     "zh": "这是一般技巧，尚未确认视频中是否采用了这种方法。",
 }
+_FOCUS_MISSING = {
+    "ko": "요청한 부분을 설명할 확인된 룩 자료가 없습니다.",
+    "en": "Verified look information for the requested part is unavailable.",
+    "ja": "ご指定の部分を説明できる確認済みのルック情報がありません。",
+    "zh": "没有可用于说明所请求部位的已核实妆容资料。",
+}
+_CATALOG_PRODUCTS = {
+    "ko": ("선택한 룩에 등록된 제품이에요:", "요청한 부분에 연결된 등록 제품이 없습니다."),
+    "en": ("Products registered for the selected look:", "No registered products match this part."),
+    "ja": ("選択したルックに登録された商品です：", "ご指定の部分に登録された商品はありません。"),
+    "zh": ("所选妆容中登记的产品：", "请求部位没有对应的登记产品。"),
+}
+_CHEEK_FOCUS = {
+    "ko": {
+        "position": (
+            "블러셔는 볼의 도톰한 부분에서 바깥쪽으로 조금씩 펴고 경계를 부드럽게 풀어 주세요."
+        ),
+        "tool": (
+            "파우더 블러셔는 부드러운 블러셔 브러시로, "
+            "크림은 손가락이나 깨끗한 스펀지로 소량씩 펴 발라요."
+        ),
+    },
+    "en": {
+        "position": (
+            "Place a little blush on the fuller part of the cheek, "
+            "blend outward, and soften the edges."
+        ),
+        "tool": (
+            "Use a soft blush brush for powder, or a fingertip or clean sponge "
+            "for small amounts of cream blush."
+        ),
+    },
+    "ja": {
+        "position": "頬のふっくらした部分から外側へ少量ずつ広げ、境目をぼかします。",
+        "tool": "パウダーチークは柔らかいブラシ、クリームは指や清潔なスポンジで少量ずつ塗ります。",
+    },
+    "zh": {
+        "position": "从面颊饱满处少量向外晕开腮红，并柔化边缘。",
+        "tool": "粉状腮红用柔软的腮红刷，膏状腮红用指腹或干净海绵少量涂开。",
+    },
+}
 
 
 def step_guidance_line(step, locale, *, reviewed):
@@ -413,7 +455,7 @@ def style_advice(message, steps, index, locale, followup):
     return TIPS[locale].get(zone)
 
 
-async def execute_style(req, catalog):
+async def execute_style(req, catalog, *, focus: StyleReadFocus | None = None):
     text, context = TEXT[req.locale], req.style_context
 
     def empty(status, reason, key):
@@ -514,23 +556,61 @@ async def execute_style(req, catalog):
         )
         index = 0 if changed else min(context.current_step, max(0, len(steps) - 1))
         message = req.message.casefold()
-        eye_request = re.search(r"눈 화장|eye makeup|アイメイク|眼妆", message)
+        eye_request = not focus and re.search(r"눈 화장|eye makeup|アイメイク|眼妆", message)
         if eye_request and not any(s.zone in {"eyeshadow", "eyeliner", "mascara"} for s in steps):
             return empty("clarification", "eye_step_unavailable", "zone_missing")
-        requested_step = explicit_step(message)
+        requested_step = focus.step if focus else explicit_step(message)
+        if focus and focus.operation == "step" and changed:
+            return empty("clarification", "recipe_changed", "step_missing")
         if requested_step is not None and not changed:
             if requested_step < 1 or requested_step > len(steps):
                 return empty("clarification", "step_unavailable", "step_missing")
             index = requested_step - 1
-        order_request = bool(
-            re.search(r"순서|단계별|\border\b|step.by.step|順番|順序|顺序", message)
+            if focus and focus.zone and steps[index].zone != focus.zone:
+                return empty("clarification", "step_zone_mismatch", "step_missing")
+        order_request = (
+            focus.operation == "guide"
+            if focus
+            else bool(re.search(r"순서|단계별|\border\b|step.by.step|順番|順序|顺序", message))
         )
         tip = (
             None
             if order_request or (reviewed and requested_step is not None)
             else style_advice(message, steps, index, req.locale, context.recipe_id is not None)
         )
-        if not changed and requested_step is None and not tip and not _ADVICE.search(message):
+        focused_steps = [s for s in steps if focus and s.zone == focus.zone]
+        if focus:
+            tip = None
+            if focus.operation == "advice":
+                zone = {"blush": "cheek", "foundation": "base"}.get(focus.zone, focus.zone)
+                if focus.allow_general:
+                    tip = (
+                        _CHEEK_FOCUS[req.locale].get(focus.advice_kind) if zone == "cheek" else None
+                    ) or TIPS[req.locale].get(zone)
+                elif reviewed and focused_steps:
+                    tip = "\n".join(
+                        step_guidance_line(s, req.locale, reviewed=True) for s in focused_steps
+                    )
+                if not tip:
+                    response = ChatResponse(
+                        answer=_FOCUS_MISSING[req.locale], products=[], style_status="clarification"
+                    )
+                    return response, ToolResult(
+                        tool="style", status="clarification", reason="focused_advice_unavailable"
+                    )
+            elif focus.operation == "guide" and focus.zone and not focused_steps:
+                return ChatResponse(
+                    answer=_FOCUS_MISSING[req.locale], products=[], style_status="clarification"
+                ), ToolResult(
+                    tool="style", status="clarification", reason="focused_guide_unavailable"
+                )
+        if (
+            not focus
+            and not changed
+            and requested_step is None
+            and not tip
+            and not _ADVICE.search(message)
+        ):
             if re.search(
                 r"첫 단계|처음 단계|처음부터|first step|from the beginning|最初|第一步|从头",
                 message,
@@ -555,7 +635,9 @@ async def execute_style(req, catalog):
                 )
         links, refs, cache = [], {}, {}
         entries = look.products if context.kind == "video" else look.items
-        requested_zone = source_zone(message)
+        if focus and focus.operation != "registered_products":
+            entries = []
+        requested_zone = focus.zone if focus else source_zone(message)
         specific_product = next(
             (
                 pattern
@@ -567,15 +649,21 @@ async def execute_style(req, catalog):
             ),
             None,
         )
-        product_question = bool(
-            re.search(r"제품|상품|product|商品|製品|产品", message, re.I)
-            or (
-                (requested_zone or specific_product)
-                and re.search(
-                    r"사용한|사용된|사용했|썼|쓴|바른|\bused\b|使った|使用", message, re.I
+        product_question = (
+            focus.operation == "registered_products"
+            if focus
+            else bool(
+                re.search(r"제품|상품|product|商品|製品|产品", message, re.I)
+                or (
+                    (requested_zone or specific_product)
+                    and re.search(
+                        r"사용한|사용된|사용했|썼|쓴|바른|\bused\b|使った|使用", message, re.I
+                    )
                 )
             )
         )
+        if focus:
+            specific_product = None
         listed, failed_ids, unlinked = [], set(), False
         for entry in entries:
             video = context.kind == "video"
@@ -719,7 +807,13 @@ async def execute_style(req, catalog):
                 link.mapping_status = "verified"
             if usages and not link.product_usages:
                 link.zone, link.ar_eligible = "unknown", False
+            if focus and product_question and requested_zone and link.zone != requested_zone:
+                continue
             links.append(link)
+        if focus and product_question:
+            refs = {
+                pid: ref for pid, ref in refs.items() if any(p.product_id == pid for p in links)
+            }
         result = StyleRecipe(
             look_id=look.id,
             source_look_id=look.id,
@@ -770,22 +864,41 @@ async def execute_style(req, catalog):
                 answer += "\n" + text["video_product_unlinked"]
             if failed_ids:
                 answer += "\n" + text["video_product_lookup_failed"]
+        elif focus and product_question:
+            header, missing = _CATALOG_PRODUCTS[req.locale]
+            answer = header + "\n" + "\n".join(f"- {p.label}" for p in links) if links else missing
         if steps and not changed and not product_question:
             if tip and requested_step is not None:
                 answer = f"{requested_step}. {steps[index].title}: {tip}"
             elif not tip:
-                is_single_step = requested_step is not None or bool(
-                    re.search(
-                        r"다음\s*단계|이전\s*단계|next\s+step|previous\s+step|次の手順|下一步",
-                        message,
+                is_single_step = (
+                    focus.operation == "step"
+                    if focus
+                    else requested_step is not None
+                    or bool(
+                        re.search(
+                            r"다음\s*단계|이전\s*단계|next\s+step|previous\s+step|次の手順|下一步",
+                            message,
+                        )
                     )
                 )
-                shown = [steps[index]] if is_single_step else steps
+                shown = (
+                    [steps[index]]
+                    if is_single_step
+                    else focused_steps
+                    if focus and focus.zone
+                    else steps
+                )
                 lines = []
                 for step in shown:
                     lines.append(step_guidance_line(step, req.locale, reviewed=reviewed))
                 answer += "\n" + "\n".join(lines)
-        if tip and context.kind == "video" and not product_question:
+        if (
+            tip
+            and context.kind == "video"
+            and not product_question
+            and (not focus or focus.allow_general)
+        ):
             answer += "\n" + _GENERAL_TIP_NOTICE[req.locale]
         if result.synthetic:
             answer += "\n" + text["synthetic"]

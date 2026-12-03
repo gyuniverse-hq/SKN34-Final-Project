@@ -17,8 +17,10 @@ from app.schemas.catalog import (
     ProductDiscoveryOrder,
     Store,
 )
+from app.schemas.product_consultation import ProductFactResponse
 from app.services.image_service import get_image_service
 from app.services.rating_score_service import confidence_adjusted_rating
+from app.services.skincare_service import recommend_hybrid
 
 CATALOG_CACHE_PREFIXES = ("products:", "looks")
 DISCOVERY_PREVIEW_SIZE = 8
@@ -41,12 +43,30 @@ CONCERN_TAGS: dict[str, tuple[str, ...]] = {
     "wrinkles": ("firming",),
 }
 
+# Exact labels of the existing serving taxonomy; never classify a whole user utterance.
+SKINCARE_KIND_LABELS = {
+    "토너": "toner",
+    "toner": "toner",
+    "에센스": "essence",
+    "essence": "essence",
+    "세럼": "serum",
+    "serum": "serum",
+    "앰플": "ampoule",
+    "ampoule": "ampoule",
+    "로션": "lotion",
+    "lotion": "lotion",
+    "크림": "cream",
+    "cream": "cream",
+}
+
 
 def concern_tags(concerns: list[str]) -> list[str]:
     return sorted({tag for c in concerns for tag in CONCERN_TAGS.get(c, ())})
 
 
 class CatalogStore(Protocol):
+    async def consultation_skincare_snapshot(self): ...
+    async def consultation_facts(self, request): ...
     async def search_products(
         self,
         terms: list[str],
@@ -70,6 +90,43 @@ class ProductImages(Protocol):
 
 
 class CatalogService:
+    async def consultation_facts(self, request):
+        if request.skincare is not None:
+            snapshot = await self._store.consultation_skincare_snapshot()
+            if snapshot is not None:
+                terms = request.query.casefold().split()
+                subcategory = SKINCARE_KIND_LABELS.get(request.query.strip().casefold())
+                options = [
+                    o
+                    for o in snapshot.options
+                    if (request.product_ids is None or o.product.id in request.product_ids)
+                    and (subcategory is None or o.subcategory == subcategory)
+                    and all(
+                        word in (o.product.name + " " + o.product.name_ko).casefold()
+                        for word in terms
+                    )
+                ]
+                snapshot = snapshot.model_copy(update={"options": options})
+            return ProductFactResponse(
+                products=[],
+                recommendation=recommend_hybrid(snapshot, request.skincare),
+            )
+        rows = await self._store.consultation_facts(request)
+        if len(rows) > request.limit or len({r.product.id for r in rows}) != len(rows):
+            raise ValueError("Invalid product fact scope")
+        for row in rows:
+            product = row.product
+            if (
+                product.category != request.category
+                or request.product_ids is not None
+                and product.id not in request.product_ids
+                or request.max_price_krw is not None
+                and not 0 < product.price_krw <= request.max_price_krw
+                or any(f.product_id != product.id for f in row.facts)
+            ):
+                raise ValueError("Product facts outside request scope")
+        return ProductFactResponse(products=rows)
+
     def __init__(
         self,
         store: CatalogStore,

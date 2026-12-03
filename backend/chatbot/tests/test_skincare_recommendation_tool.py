@@ -10,6 +10,77 @@ from app.schemas.skincare_recommendation import SkincareToolInput
 from app.services.skincare_recommendation_tool import SkincareRecommendationTool
 
 
+@pytest.mark.anyio
+async def test_explicit_product_kind_is_filtered_before_bounded_option_verification(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.schemas.chat import BeautyFilters, ChatRequest, ChatResponse
+    from app.schemas.consultation_request import RecommendationInput
+    from app.schemas.skincare_recommendation import SkincareRecommendation
+    from app.schemas.supervisor import SearchPlan
+    from app.services.beauty_consultation_service import _recommend_with_skin_type
+
+    rows = []
+    for index in range(8):
+        row = match("dryness")
+        row["product"]["id"] = f"p-{index}"
+        row["product"]["nameKo"] = "FixtureKind" if index == 7 else "OtherKind"
+        row["optionId"] = f"o-{index}"
+        rows.append(row)
+    skincare = AsyncMock()
+    skincare.recommend.return_value = SkincareRecommendation.model_validate(
+        payload(("dryness",), matches=rows),
+    )
+    read = AsyncMock(return_value=ChatResponse(answer="fixture", products=[]))
+    monkeypatch.setattr("app.services.beauty_consultation_service._option_search", read)
+    await _recommend_with_skin_type(
+        ChatRequest(message="fixture FixtureKind", locale="ko"),
+        SearchPlan(intent="search"),
+        AsyncMock(),
+        BeautyFilters(category="skincare"),
+        skincare,
+        recommendation=RecommendationInput(
+            goals=("dryness",),
+            product_requirement={"name_term": "FixtureKind"},
+        ),
+        allow_user_profile=True,
+    )
+    scope = read.call_args.kwargs["candidate_scope"]
+    assert [(r.product_id, r.option_id) for r in scope] == [("p-7", "o-7")]
+    assert skincare.recommend.call_args.args[0].skin_type is None
+
+
+@pytest.mark.anyio
+async def test_supplied_profile_still_requires_actual_profile_evidence(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.schemas.chat import BeautyFilters, ChatRequest
+    from app.schemas.consultation_request import RecommendationInput
+    from app.schemas.skincare_recommendation import SkincareRecommendation
+    from app.schemas.supervisor import SearchPlan
+    from app.services.beauty_consultation_service import _recommend_with_skin_type
+
+    skincare = AsyncMock()
+    skincare.recommend.return_value = SkincareRecommendation.model_validate(payload())
+    read = AsyncMock()
+    monkeypatch.setattr("app.services.beauty_consultation_service._option_search", read)
+    result = await _recommend_with_skin_type(
+        ChatRequest(message="fixture", locale="ko"),
+        SearchPlan(intent="search"),
+        AsyncMock(),
+        BeautyFilters(category="skincare"),
+        skincare,
+        recommendation=RecommendationInput(
+            goals=("pores",),
+            skin_type="dry",
+            skin_type_source="user",
+        ),
+        allow_user_profile=True,
+    )
+    assert result is None
+    read.assert_not_awaited()
+
+
 @pytest.fixture
 def anyio_backend():
     return "asyncio"

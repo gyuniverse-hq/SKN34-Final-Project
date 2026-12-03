@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.conversation import ChatConversation, ChatMessage, ChatOwnerStatus, ChatTurn
 from app.repositories.memory_repository import MemoryRepository
+from app.schemas.consultation_state import StoredConversationContextV2
 from app.schemas.conversation import ConversationEntry
 
 _ENTRY = TypeAdapter(ConversationEntry)
@@ -30,6 +31,12 @@ _CONTEXT_KEYS = {
     "memoryRefs",
 }
 _FORBIDDEN = {
+    "executionauthority",
+    "executionhandle",
+    "requestbudget",
+    "checkactive",
+    "memoryaccess",
+    "principalkey",
     "authorization",
     "sessiontoken",
     "sessionid",
@@ -88,6 +95,26 @@ def _check_safe(value: object) -> None:
 def _check_display(value: dict) -> None:
     if set(value) - _DISPLAY_KEYS:
         raise ValueError("Unknown display field")
+    _check_safe(value)
+
+
+def _check_context(value: dict) -> None:
+    version = value.get("schemaVersion", 1)
+    if type(version) is not int or version not in {1, 2}:
+        raise ValueError("Unknown conversation context version")
+    keys = _CONTEXT_KEYS | (
+        {
+            "referenceResults",
+            "activeReferenceSnapshotId",
+            "selectionRevision",
+        }
+        if version == 2
+        else set()
+    )
+    if set(value) - keys:
+        raise ValueError("Unknown conversation context field")
+    if version == 2:
+        StoredConversationContextV2.model_validate(value)
     _check_safe(value)
 
 
@@ -247,9 +274,7 @@ class ConversationRepository:
     async def update_context(
         self, owner_id: str, conversation_id: UUID, expected_version: int, context: dict
     ) -> int | None:
-        if set(context) - _CONTEXT_KEYS:
-            raise ValueError("Unknown conversation context field")
-        _check_safe(context)
+        _check_context(context)
         if not await self.ensure_active_owner(owner_id):
             return None
         result = await self.session.execute(
@@ -579,9 +604,7 @@ class ConversationRepository:
         memory_generation: str | None = None,
         memory_enabled: bool = False,
     ) -> bool:
-        if set(context) - _CONTEXT_KEYS:
-            raise ValueError("Unknown conversation context field")
-        _check_safe(context)
+        _check_context(context)
         if len(messages) != 2 or [item.role for item in messages] != ["user", "assistant"]:
             raise ValueError("A completed turn requires a user and an assistant message")
         for message in messages:
@@ -660,9 +683,7 @@ class ConversationRepository:
         memory_generation: str | None = None,
         memory_enabled: bool = False,
     ) -> dict | None:
-        if set(context) - _CONTEXT_KEYS:
-            raise ValueError("Unknown conversation context field")
-        _check_safe(context)
+        _check_context(context)
         if not await self.ensure_active_owner(owner_id):
             return None
         if memory_epoch is not None:
@@ -741,7 +762,8 @@ class ConversationRepository:
         memory_enabled: bool = False,
     ) -> bool:
         sequence = await self.last_sequence(conversation_id)
-        return await self.finish_turn(
+        self._pending_reply_text = None
+        written = await self.finish_turn(
             owner_id,
             conversation_id,
             request_id,
@@ -773,6 +795,64 @@ class ConversationRepository:
             memory_generation,
             memory_enabled,
         )
+        if written:
+            self._pending_reply_text = (
+                owner_id,
+                conversation_id,
+                request_id,
+                turn_id,
+                base_version + 1,
+            )
+        return written
+
+    async def finalize_reply_text(
+        self,
+        owner_id: str,
+        conversation_id: UUID,
+        request_id: UUID,
+        turn_id: UUID,
+        committed_version: int,
+        answer: str,
+    ) -> bool:
+        """Finalize only this transaction's new reply after its memory proposal is checked."""
+        if getattr(self, "_pending_reply_text", None) != (
+            owner_id,
+            conversation_id,
+            request_id,
+            turn_id,
+            committed_version,
+        ):
+            return False
+        target = (
+            select(ChatTurn.response_message_id)
+            .join(ChatConversation, ChatConversation.id == ChatTurn.conversation_id)
+            .where(
+                ChatTurn.owner_id == owner_id,
+                ChatTurn.conversation_id == conversation_id,
+                ChatTurn.request_id == request_id,
+                ChatTurn.turn_id == turn_id,
+                ChatTurn.operation == "chat",
+                ChatTurn.status == "COMMITTED",
+                ChatTurn.committed_version == committed_version,
+                ChatConversation.owner_id == owner_id,
+                ChatConversation.deleted_at.is_(None),
+                ChatConversation.conversation_version == committed_version,
+            )
+        )
+        result = await self.session.execute(
+            update(ChatMessage)
+            .where(
+                ChatMessage.id.in_(target),
+                ChatMessage.conversation_id == conversation_id,
+                ChatMessage.request_id == request_id,
+                ChatMessage.role == "assistant",
+            )
+            .values(text=answer)
+            .returning(ChatMessage.id)
+        )
+        written = result.scalar_one_or_none() is not None
+        self._pending_reply_text = None
+        return written
 
     async def mark_deleted(self, owner_id: str, conversation_id: UUID) -> bool:
         if not await self.ensure_active_owner(owner_id):

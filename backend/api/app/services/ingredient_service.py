@@ -95,9 +95,7 @@ def evaluate_ingredient(
         return supported(
             "MATCH" if condition.operator == "includes" else "NOT_MATCH", "ingredient_present"
         )
-    # Keep list-integrity checks separate from unresolved query identity.
-    if evidence.ingredient_coverage != "full" or evidence.normalization_status != "verified":
-        return supported("UNKNOWN", "absence_not_verifiable")
+    # The approved registered-list policy does not waive integrity or identity checks.
     sequences = [item.sequence for item in evidence.ingredients]
     if (
         None in sequences
@@ -112,9 +110,12 @@ def evaluate_ingredient(
         for item in evidence.ingredients
     ):
         return supported("UNKNOWN", "ingredient_identity_version_mismatch")
-    return supported(
-        "NOT_MATCH" if condition.operator == "includes" else "MATCH", "ingredient_absent"
+    reason = (
+        "ingredient_absent"
+        if evidence.ingredient_coverage == "full" and evidence.normalization_status == "verified"
+        else "ingredient_absent_registered_list"
     )
+    return supported("NOT_MATCH" if condition.operator == "includes" else "MATCH", reason)
 
 
 def to_supervisor_condition(result: IngredientDecision) -> dict[str, str | None]:
