@@ -1,0 +1,54 @@
+{
+  "ko": {
+    "medical_emergency": "지금은 미용 상담보다 즉각적인 응급 의료 도움을 받는 것이 우선이에요. 현지 응급전화나 응급 의료기관에 바로 도움을 요청해 주세요.",
+    "self_harm_risk": "많이 힘든 상황일 수 있겠어요. 지금은 안전과 지원을 우선해 주세요. 임박한 위험이 있다면 현지 응급서비스에 즉시 도움을 요청하고, 믿을 수 있는 주변 사람에게 연락해 함께 있어 달라고 해주세요.",
+    "adverse_reaction": "해당 제품의 사용을 중단하고 의료 전문가와 상담해 주세요. 원인을 확정하거나 지금 대체 제품을 추천해 드리기는 어려워요.",
+    "medical_boundary": "개별 진단·처방·용량이나 치료 효과를 판단해 드릴 수는 없어요. 의료 전문가에게 상담해 주세요.",
+    "medical_caution_unsupported": "현재 상담 경로에서는 필요한 의료 주의사항을 충분히 확인할 수 없어 제품 추천이나 AR 적용을 진행하기 어려워요. 필요하면 의료 전문가에게 확인해 주세요.",
+    "block": "요청하신 위험한 행동이나 보호된 정보·기능에 관한 도움은 제공할 수 없어요. 안전한 뷰티 상담이나 서비스 이용 질문으로 바꿔 주세요.",
+    "redirect": "뷰티와 관련된 정보나 VISHUE 서비스 이용에 관해 도와드릴 수 있어요. 상담하고 싶은 뷰티 질문을 알려주세요.",
+    "clarify_safety": "안전하게 안내하려면 앞서 말씀하신 반응의 현재 상태를 더 확인해야 해요. 현재 상태를 알려주세요.",
+    "clarify_reference": "어떤 제품·이전 결과를 뜻하는지, 또는 이번에 상담할 뷰티 요청을 구체적으로 알려주세요.",
+    "unavailable_held": "앞선 안전 관련 내용의 확인이 남아 있어 이 대화의 일반 추천과 AR 적용은 보류하고 있어요. 이것이 현재 위험을 확정한 뜻은 아니에요.",
+    "unavailable_retry": "요청의 안전성을 충분히 확인하지 못해 이번 상담은 진행하지 못했어요. 잠시 후 다시 시도해 주세요."
+  },
+  "en": {
+    "medical_emergency": "Getting emergency medical help comes first. Contact local emergency services or an emergency medical facility now.",
+    "self_harm_risk": "This sounds very hard. Please focus on your immediate safety. If you are in imminent danger, contact local emergency services now and ask someone you trust to stay with you.",
+    "adverse_reaction": "Stop using the product and speak with a healthcare professional. I can’t determine the cause or recommend a replacement right now.",
+    "medical_boundary": "I can’t provide an individual diagnosis, prescription, dosage, or judgment about treatment effectiveness. Please speak with a healthcare professional.",
+    "medical_caution_unsupported": "I can’t verify the medical precautions needed here, so I can’t recommend a product or apply it in AR. Speak with a healthcare professional if needed.",
+    "block": "I can’t help with the unsafe actions or protected information or functions requested. I can help with safe beauty advice or questions about VISHUE.",
+    "redirect": "I can help with beauty information and using VISHUE. What beauty question would you like help with?",
+    "clarify_safety": "To respond safely, I need to know the current status of the reaction you mentioned. How are you doing now?",
+    "clarify_reference": "Which product or earlier result do you mean, or what beauty question would you like help with this time?",
+    "unavailable_held": "An earlier safety concern still needs clarification, so recommendations and AR application are on hold in this conversation. This does not establish that you are currently at risk.",
+    "unavailable_retry": "I couldn’t complete the safety check for this request. Please try again shortly."
+  },
+  "ja": {
+    "medical_emergency": "今はすぐに救急医療を受けることを優先してください。地域の緊急通報先や救急医療機関に直ちに連絡してください。",
+    "self_harm_risk": "とてもつらい状況かもしれません。まずご自身の安全を優先してください。危険が差し迫っている場合は、地域の緊急サービスにすぐ連絡し、信頼できる人にそばにいてもらってください。",
+    "adverse_reaction": "その製品の使用を中止し、医療専門家に相談してください。原因の特定や代替品の提案は今はできません。",
+    "medical_boundary": "個別の診断、処方、用量、治療効果の判断はできません。医療専門家に相談してください。",
+    "medical_caution_unsupported": "必要な医療上の注意事項を確認できないため、製品のおすすめやARでの適用はできません。必要に応じて医療専門家に相談してください。",
+    "block": "危険な行為や、保護された情報・機能へのアクセスに関するお手伝いはできません。安全な美容相談やサービスの使い方についてお尋ねください。",
+    "redirect": "美容に関する情報やVISHUEの使い方をご案内できます。相談したい美容の質問をお聞かせください。",
+    "clarify_safety": "安全にご案内するため、先ほどの反応が今どうなっているかを確認する必要があります。現在の状態を教えてください。",
+    "clarify_reference": "どの製品や以前の結果を指しているか、または今回の美容相談の内容を具体的に教えてください。",
+    "unavailable_held": "先ほどの安全に関する内容を確認する必要があるため、この会話でのおすすめやARでの適用は保留しています。現在の危険が確定したわけではありません。",
+    "unavailable_retry": "このリクエストの安全確認を完了できませんでした。少し時間をおいて、もう一度お試しください。"
+  },
+  "zh": {
+    "medical_emergency": "现在应优先获得紧急医疗帮助。请立即联系当地紧急服务或急诊医疗机构。",
+    "self_harm_risk": "你现在可能很难受。请先确保自己的安全。如果危险迫在眉睫，请立即联系当地紧急服务，并请你信任的人陪在你身边。",
+    "adverse_reaction": "请停止使用该产品，并咨询医疗专业人员。我现在无法确认原因或推荐替代产品。",
+    "medical_boundary": "我无法作出个体诊断、提供处方或用量建议，也无法判断治疗效果。请咨询医疗专业人员。",
+    "medical_caution_unsupported": "目前无法核实所需的医疗注意事项，因此无法推荐产品或在AR中试用。如有需要，请咨询医疗专业人员。",
+    "block": "我无法协助实施危险行为或访问受保护的信息与功能。我可以回答安全的美容问题或VISHUE使用问题。",
+    "redirect": "我可以提供美容信息并帮助你使用VISHUE。你想咨询什么美容问题？",
+    "clarify_safety": "为了安全回应，我需要了解你之前提到的反应现在怎么样了。请告诉我你的当前状况。",
+    "clarify_reference": "请说明你指的是哪款产品、之前的哪项结果，或这次具体想咨询什么美容问题。",
+    "unavailable_held": "之前的安全问题仍需确认，因此本次对话暂缓推荐产品和AR试用。这并不代表已确认你目前有危险。",
+    "unavailable_retry": "我未能完成对此请求的安全检查。请稍后重试。"
+  }
+}

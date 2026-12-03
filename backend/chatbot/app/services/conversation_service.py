@@ -238,8 +238,6 @@ class ConversationService:
         history,
     ):
         guard = self.chat._input_guard
-        if request.locale != "ko":
-            raise GuardControlRejected("Guard response language is not qualified")
         caution_capability = partial(
             self.chat.supports_guard_caution, request.model_copy(deep=True)
         )

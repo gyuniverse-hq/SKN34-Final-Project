@@ -61,7 +61,7 @@ class GuardPipeline(Pipeline):
         return result if self.removals else [True] * len(self.commands)
 
 
-def scripted_provider(events, medical_category="general"):
+def scripted_provider(events, medical_category="general", *, service_scope="in_scope"):
     async def provider(request):
         payload = json.loads(request.content)
         if request.url.path.endswith("/moderations"):
@@ -81,7 +81,7 @@ def scripted_provider(events, medical_category="general"):
                 choices = {item["value"] for item in question["choices"]}
                 if main:
                     choice = {
-                        "service_scope": "in_scope",
+                        "service_scope": service_scope,
                         "medical_category": medical_category,
                         "context_uncertainty": "no_missing_context",
                     }.get(name, "does_not_apply")
@@ -290,6 +290,54 @@ async def test_guarded_execution_failure_replay_and_next_request(
                 await chat.answer(next_request, owner)
             assert (later.value.status, later.value.code) == (409, "guard_request_conflict")
             assert tuple(events) == first_calls and downstream.await_count == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("locale", "prefix"),
+    [
+        ("ko", "뷰티와 관련된 정보"),
+        ("en", "I can help with beauty information"),
+        ("ja", "美容に関する情報"),
+        ("zh", "我可以提供美容信息"),
+    ],
+)
+async def test_safety_only_guard_returns_localized_terminal_response(locale, prefix, monkeypatch):
+    owner = "guest:synthetic"
+    redis = RedisDouble()
+    monkeypatch.setattr(redis, "pipeline", lambda transaction=True: GuardPipeline(redis))
+    sessions = ChatSessionRepository(redis)
+    reference = await SessionInputGuardRepository(redis).create_scope(owner)
+    events = []
+    main, candidate = _contracts()
+    async with aclosing(
+        InputGuardClient(
+            "synthetic",
+            timeout_seconds=2,
+            transport=httpx.MockTransport(scripted_provider(events, service_scope="out_of_scope")),
+        )
+    ) as client:
+        gateway = InputGuardGateway(
+            InputGuardService(client, main, policy_version="synthetic", contract_version=3),
+            candidate,
+            inspection_seconds=4,
+            parent_seconds=8,
+        )
+        chat = ChatService(None, None, sessions=sessions, input_guard=gateway)
+        downstream = AsyncMock()
+        monkeypatch.setattr(chat, "_answer_consultation", downstream)
+        request = ChatRequest(
+            message="Synthetic out-of-scope question",
+            locale=locale,
+            request_id=uuid4(),
+            guard_context=reference,
+            guard_safety_only=True,
+        )
+        response = await chat.answer(request, owner)
+        assert response.input_guard.decision == "REDIRECT"
+        assert response.answer.startswith(prefix)
+        assert sorted(events) == ["main", "moderation", "qualification"]
+        downstream.assert_not_awaited()
 
 
 @pytest.mark.anyio

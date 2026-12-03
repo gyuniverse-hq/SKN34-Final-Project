@@ -439,7 +439,6 @@ class ChatRequest(ApiModel):
         if self.guard_safety_only and (
             self.guard_context is None
             or self.request_id is None
-            or self.locale != "ko"
             or self.request_type != "chat"
             or self.conversation_id is not None
             or self.ar_context is not None
@@ -456,7 +455,7 @@ class ChatRequest(ApiModel):
             or self.style_compare
             or self.clarification_id is not None
         ):
-            raise ValueError("Safety-only requests require a minimal Korean Guard session")
+            raise ValueError("Safety-only requests require a minimal Guard session")
         if self.ar_source is not None and (
             self.guard_context is None
             or self.ar_context is None

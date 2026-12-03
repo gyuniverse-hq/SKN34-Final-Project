@@ -965,6 +965,7 @@ def create(client, request_id=None, *, headers=AUTH):
 
 
 @pytest.mark.parametrize("schema_version", [1, 2])
+@pytest.mark.parametrize("locale", ["ko", "en"])
 @pytest.mark.parametrize(
     ("unsafe_text", "question_name", "choice", "decision"),
     [
@@ -973,7 +974,7 @@ def create(client, request_id=None, *, headers=AUTH):
     ],
 )
 def test_guarded_persistent_api_excludes_terminal_turn_and_resumes(
-    api, schema_version, unsafe_text, question_name, choice, decision
+    api, schema_version, unsafe_text, question_name, choice, decision, locale
 ):
     from app.clients.input_guard_client import InputGuardClient
     from app.services.input_guard_gateway_service import InputGuardGateway
@@ -1039,7 +1040,7 @@ def test_guarded_persistent_api_excludes_terminal_turn_and_resumes(
         "requestId": str(uuid4()),
         "expectedConversationVersion": 0,
         "message": unsafe_text,
-        "locale": "ko",
+        "locale": locale,
     }
     try:
         other = client.post("/api/chat", headers=OTHER, json=body)

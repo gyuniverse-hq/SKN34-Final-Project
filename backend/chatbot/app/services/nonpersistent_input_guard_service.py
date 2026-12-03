@@ -45,8 +45,7 @@ from app.services.session_input_guard_service import (
 async def answer_guarded_session(chat, request, owner):
     guard = chat._input_guard
     if (
-        request.locale != "ko"
-        or request.guard_context is None
+        request.guard_context is None
         or chat._sessions is None
         or not isinstance(owner, str)
         or not owner.startswith(("user:", "guest:"))
