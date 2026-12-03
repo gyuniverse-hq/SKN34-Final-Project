@@ -71,7 +71,7 @@ class SearchPlan(SupervisorModel):
     )
     intent: Literal["search", "refine", "detail", "price", "general"]
     scope: Literal["catalog", "previous"] = "catalog"
-    selection: Literal["lowest_price", "price_ascending"] | None = None
+    selection: Literal["lowest_price", "price_ascending", "option_usage"] | None = None
     category: Literal["lip", "cheek", "eye", "base", "skincare", "suncare"] | None = None
     max_price_krw: int | None = Field(
         default=None, alias="maxPriceKRW", strict=True, ge=0, le=100_000_000

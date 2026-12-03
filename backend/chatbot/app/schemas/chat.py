@@ -335,6 +335,7 @@ class ChatRequest(ApiModel):
     _product_style_context: ProductStyleContext | None = PrivateAttr(default=None)
     structured_memory: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
     _server_history: bool = PrivateAttr(default=False)
+    _previous_displayed_product_ids: tuple[str, ...] = PrivateAttr(default=())
     _historical_product_ids: tuple[str, ...] = PrivateAttr(default=())
     _compound_context: CompoundContext | None = PrivateAttr(default=None)
     _owned_look_context: OwnedLookContext | None = PrivateAttr(default=None)

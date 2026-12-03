@@ -1578,6 +1578,12 @@ class ChatService:
             req.style_context = None
         # Client candidate lists/filters are never promoted into a server-owned snapshot.
         req.chat_context = state.context.model_copy(deep=True) if state else None
+        if state is not None:
+            req._previous_displayed_product_ids = tuple(
+                item["id"]
+                for item in state.last_response.get("products", [])
+                if isinstance(item, dict) and item.get("id") in state.context.candidate_ids
+            )
         if req._native_product_read is not None:
             requirement = req._native_product_read.product_requirement
             req._product_requirement = requirement.model_copy(deep=True) if requirement else None

@@ -187,6 +187,75 @@ async def test_ascending_price_uses_only_previous_verified_options(setup, monkey
 
 
 @pytest.mark.anyio
+async def test_option_usage_preserves_the_prior_scope_and_states_evidence_limits(setup):
+    from app.schemas.catalog import IngredientSelection
+
+    service, redis, repo = setup
+    first = await service.answer(request(message="현재 만원 이하 립 옵션 찾아줘"), "user:a")
+    prior = first.chat_context
+    original_state = await repo.load("user:a", prior.session)
+    original_state.context.candidate_ids.append("b")
+    original_state.context.option_scope.append(
+        IngredientSelection(product_id="b", shade_id="b-03", option_id="reference-option")
+    )
+    await redis.set(
+        repo.key(prior.session.session_id), original_state.model_dump_json(), ex=600, nx=False
+    )
+    service._llm.plan = {"intent": "detail", "scope": "previous", "selection": "option_usage"}
+    next_request = request(prior, "지성이 쓰기엔 유분감이 강해?")
+    answer = await service.answer(next_request, "user:a")
+
+    query = service._catalog.calls[-1]
+    assert len(service._catalog.calls) == 2
+    assert query.product_ids == prior.candidate_ids and query.option_scope == prior.option_scope
+    assert query.max_price_krw == prior.filters.max_price_krw
+    assert query.price_basis == prior.filters.price_basis
+    assert not query.include_option_prices and query.texture is None
+    assert answer.chat_context.filters == prior.filters
+    assert [p.id for p in answer.products] == prior.candidate_ids
+    assert answer.chat_context.candidate_ids == original_state.context.candidate_ids
+    assert "유분감이나 사용감을 판단하기 어려워요" in answer.answer
+    assert answer.chat_context.session.result_set_id == prior.session.result_set_id
+    assert answer.chat_context.session.state_version == prior.session.state_version + 1
+    stored = await repo.load("user:a", answer.chat_context.session)
+    assert stored.context.option_scope == original_state.context.option_scope
+    assert (await service.answer(next_request, "user:a")).model_dump() == answer.model_dump()
+    assert len(service._catalog.calls) == 2
+
+
+@pytest.mark.anyio
+async def test_option_usage_never_reranks_existing_profile_results(setup, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.schemas.supervisor import SearchPlan
+    from app.services.beauty_consultation_service import execute_beauty
+    from tests.test_chat_session_service import profile_read
+
+    service, _, _ = setup
+    first = await service.answer(request(), "user:a")
+    prior = first.chat_context
+    followup = request(prior, "지성이 쓰기엔 유분감이 강해?")
+    followup._native_product_read = profile_read(requires_memory=True)
+    followup._previous_displayed_product_ids = tuple(p.id for p in first.products)
+    ranked = AsyncMock(side_effect=AssertionError("Read-only question must not rerank options"))
+    monkeypatch.setattr(
+        "app.services.beauty_consultation_service._recommend_with_skin_type", ranked
+    )
+    answer = await execute_beauty(
+        followup,
+        SearchPlan(intent="detail", scope="previous", selection="option_usage"),
+        service._catalog,
+    )
+
+    assert len(service._catalog.calls) == 2
+    query = service._catalog.calls[-1]
+    assert query.option_scope == prior.option_scope and query.query == prior.filters.query
+    assert answer.chat_context.candidate_ids == prior.candidate_ids
+    assert "사용감을 판단하기 어려워요" in answer.answer
+    ranked.assert_not_awaited()
+
+
+@pytest.mark.anyio
 async def test_failure_does_not_commit_and_foreign_owner_cannot_search(setup):
     service, redis, _ = setup
     first = await service.answer(request(), "user:a")
