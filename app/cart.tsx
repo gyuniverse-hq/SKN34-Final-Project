@@ -1,5 +1,6 @@
 import { useRouter } from 'expo-router';
 import { FlatList, Pressable, StyleSheet, Text, View } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { CartRecommendationShelf } from '@/components/cart/CartRecommendationShelf';
 import { Button } from '@/components/ui/Button';
 import { Mascot } from '@/components/ui/Mascot';
@@ -78,7 +79,7 @@ export default function CartScreen() {
     ) : undefined;
 
   return (
-    <View style={styles.screen}>
+    <SafeAreaView style={styles.screen} edges={['bottom']}>
       <View ref={viewportRef} collapsable={false} style={styles.listViewport}>
         <FlatList
           data={lines}
@@ -164,7 +165,7 @@ export default function CartScreen() {
             : '/checkout')}
         />
       </View>
-    </View>
+    </SafeAreaView>
   );
 }
 
@@ -207,7 +208,9 @@ const styles = StyleSheet.create({
   sellerLink: { alignSelf: 'flex-start', marginTop: 6, minHeight: 28, justifyContent: 'center' },
   sellerText: { fontSize: 12, fontWeight: '700', color: theme.colors.rose },
   footer: {
-    padding: theme.spacing.lg,
+    paddingTop: theme.spacing.lg,
+    paddingHorizontal: theme.spacing.lg,
+    paddingBottom: theme.spacing.sm,
     gap: 6,
     borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: theme.colors.border,
