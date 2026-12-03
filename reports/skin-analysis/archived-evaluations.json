@@ -1,0 +1,86 @@
+[
+  {
+    "version": "skin-analysis-v3",
+    "report": "ml/runs/skin-analysis-v3/bundle-four-models-20261030/INTEGRATED_EVALUATION.md",
+    "results": [
+      {
+        "task": "pore",
+        "target": "0~5등급",
+        "dataset": "스마트폰 ROI · 등급 Test (탐색 평가)",
+        "checkpoint_sha256": "9f519c601f7b9719ae40cd402e08cef1615f25de8cd48c8420f71e4fafbafcaa",
+        "samples": 819,
+        "accuracy": 0.4908,
+        "macro_f1": 0.3471
+      },
+      {
+        "task": "pigmentation",
+        "target": "0~5등급",
+        "dataset": "스마트폰 ROI · 등급 Test (탐색 평가)",
+        "checkpoint_sha256": "9cb525fedd6fa98d28f2e54513caab8de26f10ab7df814db33a571f702eca034",
+        "samples": 1230,
+        "accuracy": 0.5049,
+        "macro_f1": 0.4248
+      },
+      {
+        "task": "wrinkle",
+        "target": "0~6등급",
+        "dataset": "스마트폰 ROI · 등급 Test (탐색 평가)",
+        "checkpoint_sha256": "27212b490e7c154fd710c8c0ceb421a7a1dd9d8df28834be68f4af1826260350",
+        "samples": 1386,
+        "accuracy": 0.412,
+        "macro_f1": 0.3931
+      },
+      {
+        "task": "skin_type_roi",
+        "target": "피부 타입 3종",
+        "dataset": "스마트폰 피부 타입 ROI · 인물 분할 Test",
+        "checkpoint_sha256": "65c1a6f950dc804924e1c18babf5c1794199df8e1097d018581774b47531b730",
+        "samples": 852,
+        "accuracy": 0.4977,
+        "macro_f1": 0.4698
+      }
+    ]
+  },
+  {
+    "version": "skin-analysis-v4",
+    "report": "reports/skin-analysis/skin-binary-bundle-20261101/INTEGRATED_EVALUATION.md",
+    "results": [
+      {
+        "task": "pore",
+        "target": "양호 / 유의",
+        "dataset": "스마트폰 ROI · 이진 분류 Test",
+        "checkpoint_sha256": "ad2a100ba2d61eb7169cd41dd0075b2f6641dba824dccc7aecbd81e9dc203034",
+        "samples": 822,
+        "accuracy": 0.7336,
+        "macro_f1": 0.6459
+      },
+      {
+        "task": "pigmentation",
+        "target": "양호 / 유의",
+        "dataset": "스마트폰 ROI · 이진 분류 Test",
+        "checkpoint_sha256": "33bcb1ed459d4d3801c04e53b7f6714756e75b522d3c33fa3d0c4aa0cab3215b",
+        "samples": 1245,
+        "accuracy": 0.8217,
+        "macro_f1": 0.803
+      },
+      {
+        "task": "wrinkle",
+        "target": "양호 / 유의",
+        "dataset": "스마트폰 ROI · 이진 분류 Test",
+        "checkpoint_sha256": "9a80807e704e10463099e5acc3a3f698cefb83e848b8233e5671007fee6110ef",
+        "samples": 1410,
+        "accuracy": 0.8809,
+        "macro_f1": 0.8724
+      },
+      {
+        "task": "skin_type_roi",
+        "target": "피부 타입 3종",
+        "dataset": "스마트폰 피부 타입 ROI · 인물 분할 Test",
+        "checkpoint_sha256": "65c1a6f950dc804924e1c18babf5c1794199df8e1097d018581774b47531b730",
+        "samples": 852,
+        "accuracy": 0.4977,
+        "macro_f1": 0.4698
+      }
+    ]
+  }
+]

@@ -20,6 +20,7 @@ def publish_run(
     params: Mapping[str, object],
     metrics: Mapping[str, float],
     artifacts: Sequence[Path],
+    archive_sha256: str | None = None,
 ) -> str:
     from mlflow import MlflowClient
     from mlflow.entities import Metric, Param
@@ -44,6 +45,15 @@ def publish_run(
                 raise
             experiment_id = experiment.experiment_id
 
+    if archive_sha256 is not None:
+        existing = client.search_runs(
+            [experiment_id],
+            f"attributes.status = 'FINISHED' AND tags.archive_sha256 = '{archive_sha256}'",
+            max_results=1,
+        )
+        if existing:
+            return existing[0].info.run_id
+        tags = {**tags, "archive_sha256": archive_sha256}
     run_id = client.create_run(experiment_id, run_name=run_name, tags=tags).info.run_id
     try:
         timestamp = time.time_ns() // 1_000_000
@@ -144,3 +154,27 @@ async def ar_run_history(
             limit=10,
             page_token=page_token,
         )
+
+
+async def skin_evaluation_runs(uri: str, experiment_name: str) -> list[dict]:
+    async with httpx.AsyncClient(base_url=uri, timeout=3.0, trust_env=False) as client:
+        experiment_id = await _find_experiment(client, experiment_name)
+        if experiment_id is None:
+            return []
+        query = {
+            "experiment_ids": [experiment_id],
+            "filter": (
+                "attributes.status = 'FINISHED' AND tags.`skin.stage` = 'archived-evaluation'"
+            ),
+            "order_by": ["attributes.start_time DESC"],
+            "max_results": 100,
+        }
+        runs = []
+        while True:
+            response = await client.post("api/2.0/mlflow/runs/search", json=query)
+            response.raise_for_status()
+            page = response.json()
+            runs.extend(page.get("runs", []))
+            if not page.get("next_page_token"):
+                return runs
+            query["page_token"] = page["next_page_token"]

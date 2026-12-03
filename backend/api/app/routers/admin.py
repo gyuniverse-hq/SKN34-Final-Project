@@ -4,6 +4,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, File, Query, UploadFile
 from fastapi.responses import PlainTextResponse, Response
 
+from app.core.config import Settings, get_settings
 from app.schemas.admin import (
     AccountDeletionSummary,
     AdminStatePatch,
@@ -34,6 +35,7 @@ from app.schemas.admin import (
     ProductBulkVisibility,
     ProductResponse,
     SkincareServingSummary,
+    SkinEvaluationHistory,
     StaffListResponse,
     StaffResponse,
     StaffRoleBody,
@@ -51,6 +53,7 @@ from app.services.admin_staff_service import AdminStaffService, get_admin_staff_
 from app.services.lip_eval_panel_service import LipEvalPanelService, get_lip_eval_panel_service
 from app.services.lip_triad_eval_service import LipTriadEvalService, get_lip_triad_eval_service
 from app.services.naturalness_criteria_service import get_naturalness_criteria
+from app.services.skin_evaluation_service import evaluation_history
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
@@ -299,6 +302,14 @@ async def ops_mlflow(
     service: AdminOpsService = Depends(get_admin_ops_service),
 ):
     return await service.mlflow()
+
+
+@router.get("/ops/skin-evaluations", response_model=SkinEvaluationHistory)
+async def ops_skin_evaluations(
+    user=Depends(staff_user),
+    settings: Settings = Depends(get_settings),
+):
+    return await evaluation_history(settings.admin_mlflow_internal_url)
 
 
 @router.get("/ops/mlflow/history", response_model=OpsMlflowHistory)

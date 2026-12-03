@@ -103,6 +103,8 @@ export function demoResponse(path: string): unknown {
         cartRecommendationVisits: 2,
       },
     };
+  if (url.pathname === "/ops/skin-evaluations")
+    return { status: "unconfigured", models: [] };
   if (url.pathname === "/ops/mlflow")
     return {
       status: "ready",

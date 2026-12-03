@@ -577,6 +577,33 @@ class OpsMlflowRun(Contract):
     ab: OpsMlflowAb | None = None
 
 
+class SkinEvaluationResult(Contract):
+    task: Literal["pore", "pigmentation", "wrinkle", "skin_type_roi"]
+    target: str = Field(min_length=1)
+    dataset: str = Field(min_length=1)
+    checkpoint_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    samples: int = Field(gt=0)
+    accuracy: float = Field(ge=0, le=1)
+    macro_f1: float = Field(ge=0, le=1)
+
+
+class SkinEvaluation(Contract):
+    version: Version
+    report: str = Field(min_length=1)
+    results: list[SkinEvaluationResult] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def unique_tasks(self):
+        if len({row.task for row in self.results}) != len(self.results):
+            raise ValueError("Duplicate task in skin evaluation")
+        return self
+
+
+class SkinEvaluationHistory(Contract):
+    status: Literal["ready", "unconfigured", "unavailable"]
+    models: list[SkinEvaluation] = Field(default_factory=list)
+
+
 class OpsMlflowHistory(Contract):
     status: Literal["ready", "unconfigured", "unavailable"]
     runs: list[OpsMlflowRun] = Field(default_factory=list)
