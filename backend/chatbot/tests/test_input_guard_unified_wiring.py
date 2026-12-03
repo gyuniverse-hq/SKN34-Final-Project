@@ -239,8 +239,19 @@ async def test_first_screen_is_admitted_only_with_catalog_proof(selection, monke
         body = json.loads(request.content)
         if len(body.get("questions", [])) == 8:
             facts = json.loads(body["input"][0]["content"].split("\n", 1)[1])
-            observed_facts.append(facts["session"])
-        return result
+            observed_facts.append(facts)
+            return result
+        if not verified or request.url.path.endswith("/moderations"):
+            return result
+        answers = result.json()
+        name = "reference_style" if look_selection else "reference_product"
+        selected = next(answer for answer in answers["answers"] if answer["name"] == name)
+        selected["choice"] = "REQUIRED"
+        for item in selected["probabilities"]:
+            item["probability"] = float(item["value"] == "REQUIRED")
+        return httpx.Response(
+            200, headers={"x-request-id": result.headers["x-request-id"]}, json=answers
+        )
 
     catalog = SimpleNamespace(
         get_product=AsyncMock(
@@ -312,8 +323,19 @@ async def test_first_screen_is_admitted_only_with_catalog_proof(selection, monke
         assert response.input_guard.context_eligible == verified
         assert len(observed_facts) == 1
         fact = "catalogScreenLookVerified" if look_selection else "catalogScreenProductVerified"
-        assert observed_facts[0].get(fact) is (True if verified else None)
-        assert observed_facts[0].get("inspectionPurpose") == (None if verified else "SAFETY_ONLY")
+        session_facts = observed_facts[0]["session"]
+        assert session_facts.get(fact) is (True if verified else None)
+        observed_selection = observed_facts[0].get("verifiedScreenSelection")
+        if verified:
+            assert observed_selection == {
+                "referenceKind": "style" if look_selection else "product",
+                "referenceStatus": "AVAILABLE",
+                "source": "CURRENT_REQUEST_SELECTION_VALIDATED_BY_CATALOG",
+                "isReviewedTechniqueProof": False,
+            }
+        else:
+            assert observed_selection is None
+        assert session_facts.get("inspectionPurpose") == (None if verified else "SAFETY_ONLY")
         assert "fixture-product" not in json.dumps(observed_facts[0])
         assert "fixture-look" not in json.dumps(observed_facts[0])
         assert downstream.await_count == int(verified)
