@@ -15,11 +15,101 @@ from app.routers.voice import MAX_RECORDING_BYTES
 from app.services.transcription_service import AR_TRANSCRIPTION_PROMPTS
 
 URL = "/api/chat/ar-control/transcribe"
+SPEECH_URL = "/api/chat/ar-control/speech"
 HEADERS = {
     "X-Vishue-Anonymous-Id": "guest-recording-test-0123456789-abcd",
     "Content-Type": "audio/mp4",
 }
 CONTEXT_HEADER = "X-Vishue-Transcription-Context"
+
+
+def test_speech_requires_sign_in(client, monkeypatch):
+    service = AsyncMock()
+    monkeypatch.setattr("app.routers.voice.synthesize_ar_reply", service)
+    response = client.post(
+        SPEECH_URL,
+        json={"text": "안녕하세요"},
+        headers={"X-Vishue-Anonymous-Id": HEADERS["X-Vishue-Anonymous-Id"]},
+    )
+    assert response.status_code == 401
+    service.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("subscribed", "realtime_status", "http_status"),
+    [
+        (True, "completed", 200),
+        (False, "completed", 204),
+        ("true", "completed", 503),
+        (True, "incomplete", 502),
+    ],
+)
+def test_speech_checks_membership_and_returns_only_complete_audio(
+    client, monkeypatch, subscribed, realtime_status, http_status
+):
+    settings = Settings(
+        llm_api_key="test",
+        llm_base_url="https://example.test/v1",
+        catalog_api_url="https://members.test",
+    )
+    monkeypatch.setattr("app.clients.member_access_client.get_settings", lambda: settings)
+    provider_path = "app.clients.realtime_speech_client"
+    monkeypatch.setattr(f"{provider_path}.get_settings", lambda: settings)
+
+    def respond(request):
+        assert str(request.url) == "https://members.test/api/me/skin-access"
+        assert request.headers["authorization"] == "Bearer ok-member"
+        return httpx.Response(200, json={"subscribed": subscribed})
+
+    async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: async_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    audio = b"\x01\x02\x03\x04"
+    socket = AsyncMock()
+    socket.recv.side_effect = [
+        '{"type":"session.created"}',
+        *[
+            json.dumps(
+                {"type": "response.output_audio.delta", "delta": base64.b64encode(part).decode()}
+            )
+            for part in (audio[:2], audio[2:])
+        ],
+        json.dumps({"type": "response.done", "response": {"status": realtime_status}}),
+    ]
+    connector = MagicMock()
+    connector.return_value.__aenter__.return_value = socket
+    monkeypatch.setattr(f"{provider_path}.connect", connector)
+    text = "입술에 로즈 틴트를 발랐어요."
+    response = client.post(
+        SPEECH_URL, json={"text": text}, headers={"Authorization": "Bearer ok-member"}
+    )
+    assert response.status_code == http_status
+    if subscribed is not True:
+        connector.assert_not_called()
+        if http_status == 204:
+            assert response.content == b""
+        else:
+            assert response.json()["code"] == "membership_unavailable"
+        return
+
+    assert connector.call_args.args == (
+        "wss://example.test/v1/realtime?model=gpt-realtime-2.1-mini",
+    )
+    event = json.loads(socket.send.await_args.args[0])
+    assert event["type"] == "response.create"
+    assert event["response"]["input"][0]["content"] == [{"type": "input_text", "text": text}]
+    assert event["response"]["output_modalities"] == ["audio"]
+    if http_status == 502:
+        assert response.json()["code"] == "speech_failed"
+        return
+    assert response.headers["content-type"] == "audio/wav"
+    assert response.headers["cache-control"] == "private, no-store"
+    with wave.open(io.BytesIO(response.content)) as wav:
+        assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, 24_000)
+        assert wav.readframes(wav.getnframes()) == audio
 
 
 def test_transcribes_one_guest_recording(client):

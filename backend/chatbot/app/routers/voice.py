@@ -1,17 +1,34 @@
 from urllib.parse import unquote
 
-from fastapi import APIRouter, Depends, Header, Request
+from fastapi import APIRouter, Depends, Header, Request, Response
 from pydantic import ValidationError
 
-from app.core.auth import ChatPrincipal, chat_principal
+from app.core.auth import AuthUser, ChatPrincipal, chat_principal, require_user
 from app.core.errors import ApiError
 from app.core.ratelimit import RateLimiter, get_rate_limiter
-from app.schemas.voice import ArTranscriptionContext
+from app.schemas.voice import ArSpeechRequest, ArTranscriptionContext
+from app.services.speech_service import synthesize_ar_reply
 from app.services.transcription_service import TranscriptionService
 from app.services.voice_session_service import VoiceOffer, create_voice_session
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 MAX_RECORDING_BYTES = 1024 * 1024
+
+
+@router.post("/ar-control/speech")
+async def speech(
+    body: ArSpeechRequest,
+    request: Request,
+    user: AuthUser = Depends(require_user),
+    limiter: RateLimiter = Depends(get_rate_limiter),
+) -> Response:
+    if not await limiter.allow("ar-voice-speech:user:" + user.id):
+        raise ApiError(429, "Too many speech requests", "rate_limited")
+    audio = await synthesize_ar_reply(body.text, request.headers["authorization"])
+    headers = {"Cache-Control": "private, no-store"}
+    if audio is None:
+        return Response(status_code=204, headers=headers)
+    return Response(audio, media_type="audio/wav", headers=headers)
 
 
 @router.post("/ar-control/voice-session")

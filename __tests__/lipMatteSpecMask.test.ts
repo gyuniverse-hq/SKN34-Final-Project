@@ -270,6 +270,33 @@ describe('natural lashes, liner on the lid edge, brow hair overlay (11-16)', () 
     expect(html).toContain('eyeSegEveryMs: 400,');
     expect(html).toContain('return Math.max(TUNING.eyeSegEveryMs, fps >= TUNING.segmentMinFps ? 0 : still ? TUNING.foundSegStillMs : TUNING.foundSegEveryLowFpsMs);');
   });
+  it('12-02 PERF-AR-01: lip-only makeup draws through a lip scissor and colour-only makeup refreshes the mask slower', () => {
+    expect(html).toContain('const lipOnly = !!lip && !blush && !eye && !liner && !mascara && !browZ && !hl && !contourZ && !foundZ;');
+    expect(html).toContain('if (lipOnly && TUNING.lipScissor) {');
+    expect(html).toContain('lipScissorPad: [0.25, 0.6],');
+    expect(html).toContain('const occOnly = !makeup.contour && !makeup.foundation;');
+    expect(html).toContain('if (occOnly && foundSkinReady) {');
+    expect(html).toContain('occGlideK = 1 - Math.pow(1 - TUNING.occGlide, steps);');
+  });
+  it('12-02 PERF-AR-01: the segmenter makes confidence masks only for the zones that read the soft skin edge', () => {
+    expect(html).toContain('return !!(makeup.foundation || makeup.contour || makeup.brow || makeup.highlighter);');
+    expect(html).toContain('segmenter.setOptions({ outputConfidenceMasks: wantConf })');
+    // light ms no longer includes the segmentation call
+    expect(html.indexOf('lightMs = performance.now() - t0;')).toBeLessThan(html.indexOf('runSegmenter(now, lightDue, skinDue);'));
+  });
+  it('12-02 PERF-AR-01: the occlusion gate falls as fast per second at the 400 ms pace as at 120 ms', () => {
+    const glide = 0.35, every = 120;
+    const gateAfter = (gapMs: number, totalMs: number) => {
+      let gate = 1;
+      for (let t = gapMs; t <= totalMs; t += gapMs) {
+        const steps = Math.min(4, Math.max(1, gapMs / every));
+        gate += (1 - Math.pow(1 - glide, steps)) * (0 - gate);
+      }
+      return gate;
+    };
+    // Hand over the mouth: after 1.2 s both paces have cut the paint to about the same level.
+    expect(Math.abs(gateAfter(400, 1200) - gateAfter(120, 1200))).toBeLessThan(0.02);
+  });
   it('11-17 v3: brow ring is soft and wide, head and tail fade on their own', () => {
     const num = (k: string) => Number(html.match(new RegExp(k + ': ([0-9.]+)'))![1]);
     expect(num('skinFloor')).toBeGreaterThanOrEqual(0.7);
