@@ -711,6 +711,7 @@ class ChatService:
         return await self._answer_consultation(req, principal_key)
 
     async def _answer_consultation(self, req, principal_key):
+        from app.services.consultation_parent_graph import wants_explanation
         from app.services.consultation_result_service import finalize_result
         from app.services.consultation_state_contract import state_writing_enabled
         from app.services.memory_registry import is_explicit_request
@@ -786,6 +787,17 @@ class ChatService:
                 await revalidate_request(self, req.model_copy(deep=True))
             elif receipt is not None:
                 await receipt.check_active()
+
+        if (
+            req.style_search
+            and not protected
+            and not _requires_catalog_search(req.message)
+            and not wants_explanation(req.message)
+            and req._g7_execution is None
+            and req.conversation_id is None
+            and req._server_consultation_state is None
+        ):
+            return finalize_result(await search_style(req, self._catalog, self._llm))
 
         if self._unified is not None and not protected and not legacy_context:
             return await self._unified.answer(

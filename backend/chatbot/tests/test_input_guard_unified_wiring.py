@@ -213,6 +213,74 @@ async def test_guard_precedes_unified_and_replays(safety_only, monkeypatch):
             legacy.assert_awaited_once()
 
 
+@pytest.mark.anyio
+async def test_guarded_style_search_keeps_catalog_candidates_and_conditions(monkeypatch):
+    from app.schemas.style_recipe import StyleCandidate, StyleCondition
+
+    owner = "guest:synthetic-style-search"
+    redis = RedisDouble()
+    monkeypatch.setattr(redis, "pipeline", lambda transaction=True: GuardPipeline(redis))
+    sessions = ChatSessionRepository(redis)
+    reference = await SessionInputGuardRepository(redis).create_scope(owner)
+    events = []
+    conditions = [StyleCondition(slot="occasion", value="wedding_guest")]
+    candidate = StyleCandidate(kind="catalog", look_id="guest-look", title="Synthetic guest look")
+
+    async def search(req, catalog, llm):
+        assert set(events[-3:]) == {"main", "moderation", "qualification"}
+        assert req.style_conditions == (conditions if "야외" in req.message else None)
+        events.append("style_catalog")
+        return ChatResponse(
+            answer=candidate.title,
+            products=[],
+            style_candidates=[candidate],
+            style_conditions=conditions,
+            style_status="ready",
+        )
+
+    monkeypatch.setattr("app.services.chat_service.search_style", search)
+    main, qualification = _contracts()
+    transport = httpx.MockTransport(scripted_provider(events))
+    async with aclosing(
+        InputGuardClient("synthetic", timeout_seconds=2, transport=transport)
+    ) as client:
+        gateway = InputGuardGateway(
+            InputGuardService(client, main, policy_version="synthetic", contract_version=3),
+            qualification,
+            inspection_seconds=4,
+            parent_seconds=8,
+        )
+        unified = UnifiedConsultationService(AsyncMock())
+        downstream = AsyncMock(side_effect=AssertionError("Style search needs its Catalog path"))
+        monkeypatch.setattr(unified, "_answer", downstream)
+        chat = ChatService(None, None, sessions=sessions, unified=unified, input_guard=gateway)
+        req = ChatRequest(
+            message="결혼식 하객룩 메이크업 추천해줘",
+            locale="ko",
+            request_type="style_consultation",
+            style_search=True,
+            request_id=uuid4(),
+            guard_context=reference,
+        )
+        first = await chat.answer(req, owner)
+        assert first.input_guard.decision == "ALLOW"
+        assert first.style_candidates == [candidate]
+        followup = req.model_copy(
+            update={
+                "message": "봄 야외 결혼식이면 뭐가 달라?",
+                "request_id": uuid4(),
+                "guard_context": first.guard_context,
+                "style_conditions": conditions,
+            }
+        )
+        second = await chat.answer(followup, owner)
+        assert second.input_guard.decision == "ALLOW"
+        assert second.style_candidates == [candidate]
+        assert second.style_conditions == conditions
+        assert events.count("style_catalog") == 2
+        downstream.assert_not_awaited()
+
+
 async def selected_product_session(sessions, owner, product_id):
     now = int(time.time())
     ref = ChatSessionRef(
