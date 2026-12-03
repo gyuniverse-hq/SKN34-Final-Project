@@ -223,6 +223,11 @@ remaining previous ingredientConditions, unchanged. Omitting an ingredient alone
 clearFilters [fragranceFree] when removing the broad fragranceFree flag.
 Adding a named ingredient merges it; changing its includes/excludes replaces that name's predicate.
 For G4 keep the user's ingredient spelling as written.
+Keep broad ingredient names as asked so Catalog can ask about scope. Do not substitute
+a specific member for an ambiguous family term. For alternative products keep a requested
+same type and explicit ingredient exclusion separate from equivalence of effects.
+Do not claim the effects are equivalent. If an effect must be verified before the
+search and is unspecified, ask which property matters.
 The Catalog resolves names and suggests corrections.
 A priceBasis-only change is a refine; preserve all other previous conditions.
 Specific historical dates or periods for prices are unsupported. Preserve the original date
@@ -2689,6 +2694,15 @@ async def _ingredient_consultation(req, plan, catalog, filters):
         )
     )
     lines = [words["fragrance"]] if fragrance_only else []
+    if req.locale == "ko" and any(
+        " ".join(unicodedata.normalize("NFKC", c.ingredient_name).casefold().split())
+        in {"알코올", "알코올 성분", "알코올성분", "alcohol", "alcohols"}
+        for c in conditions
+    ):
+        lines.append(
+            "어떤 알코올을 말씀하시나요? 에탄올·변성알코올과 지방알코올 "
+            "(예: 세틸알코올)은 구분해서 확인해야 해요."
+        )
     if fragrance_only and any(result.reason == "shade_required" for result in results):
         lines.append(labels[0])
     ingredient_results = []

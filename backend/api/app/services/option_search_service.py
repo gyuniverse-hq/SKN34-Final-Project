@@ -30,7 +30,11 @@ from app.schemas.option_search import (
     OptionSearchRequest,
     OptionSearchResponse,
 )
-from app.services.ingredient_service import evaluate_ingredient, normalize_ingredient_name
+from app.services.ingredient_service import (
+    evaluate_ingredient,
+    ingredient_scope_choices,
+    normalize_ingredient_name,
+)
 
 _INGREDIENT_GROUPS = {
     "파라벤",
@@ -140,7 +144,10 @@ class OptionSearchService:
         for condition in conditions:
             name = condition.ingredient_name
             group = normalize_ingredient_name(name).replace(" ", "").removesuffix("성분군")
-            if group in _INGREDIENT_GROUPS:
+            choices = ingredient_scope_choices(name)
+            if choices:
+                match = OptionIngredientMatch(status="ambiguous", suggestions=choices)
+            elif group in _INGREDIENT_GROUPS:
                 match = OptionIngredientMatch(status="unsupported_group")
             else:
                 match = await self.ingredients.resolve_option_name(name)

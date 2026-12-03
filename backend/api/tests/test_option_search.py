@@ -213,6 +213,20 @@ def request(**changes):
 
 
 @pytest.mark.anyio
+async def test_excluding_broad_alcohol_requires_scope_before_search(setup):
+    service, repo = setup
+    result = await service.search(
+        request(ingredient_conditions=[{"ingredient_name": "알코올", "operator": "excludes"}])
+    )
+    assert result.checked_scope.stopped_reason == "INGREDIENT_CONFIRMATION"
+    assert result.items == [] and result.products == []
+    (resolution,) = result.ingredient_resolutions
+    assert resolution.status == "ambiguous"
+    assert resolution.suggestions == ["에탄올", "변성알코올", "지방알코올"]
+    assert not repo.name_calls and not repo.lookup_calls
+
+
+@pytest.mark.anyio
 async def test_unbudgeted_option_prices_keep_the_ingredient_predicate(setup, monkeypatch):
     service, repo = setup
     original = repo.option_price

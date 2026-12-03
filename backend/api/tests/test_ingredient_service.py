@@ -71,6 +71,16 @@ def test_presence_and_unresolved_absence(evidence, name, operator, expected):
 
 
 @pytest.mark.parametrize("operator", ["includes", "excludes"])
+def test_broad_alcohol_does_not_become_a_confirmed_ingredient(evidence, operator):
+    evidence.ingredients[1].name = "알코올"
+    broad = evaluate(evidence, "알코올", operator)
+    assert (broad.verdict, broad.reason) == ("UNKNOWN", "ingredient_scope_ambiguous")
+    evidence.ingredients[1].name = "에탄올"
+    exact = evaluate(evidence, "에탄올", operator)
+    assert exact.verdict == ("MATCH" if operator == "includes" else "NOT_MATCH")
+
+
+@pytest.mark.parametrize("operator", ["includes", "excludes"])
 def test_partial_list_without_canonical_identity_does_not_prove_absence(evidence, operator):
     evidence.ingredient_coverage = "partial"
     assert evaluate(evidence, "Fragrance", operator).verdict == "UNKNOWN"
