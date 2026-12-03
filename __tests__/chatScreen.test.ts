@@ -146,6 +146,41 @@ it('pins a preissued Guard reference to the screen retry snapshot before the fir
   await act(async () => view.unmount());
 });
 
+it('sends a Guard replacement while the prior answer is pending and discards the cancelled turn', async () => {
+  mockUseChat.mockReturnValue({ mutateAsync: mockMutateAsync, isPending: false, guardEnabled: true });
+  const ref = { sessionId: 'guard-scope', sessionToken: 's'.repeat(40), version: 0,
+    expiresAt: Math.floor(Date.now() / 1000) + 300 };
+  const replaceRequest = jest.spyOn(chatApi, 'apiRequestGuardReplacement')
+    .mockResolvedValue({ status: 'pending' });
+  let cancel!: (error: ApiError) => void;
+  mockMutateAsync.mockImplementationOnce(async (args) => {
+    expect(args.onGuardContext(ref)).toBe(true);
+    return new Promise((_, reject) => { cancel = reject; });
+  }).mockResolvedValueOnce({ answer: '치크 추천 결과', products: [], guardContext: { ...ref, version: 1 },
+    inputGuard: { decision: 'ALLOW', contextEligible: true } });
+  const view = await renderScreen();
+  const input = () => view.root.findByType(TextInput);
+  const send = () => view.root.findByProps({ accessibilityLabel: 'chat.ui.send' }).props.onPress();
+  await act(async () => input().props.onChangeText('립 제품 추천해줘'));
+  await act(async () => send());
+  expect(input().props.editable).toBe(true);
+  await act(async () => input().props.onChangeText('아니, 치크로 바꿔줘'));
+  await act(async () => send());
+  const [first] = mockMutateAsync.mock.calls;
+  expect(replaceRequest).toHaveBeenCalledWith(first[0].requestId, ref, null);
+  expect(mockMutateAsync).toHaveBeenCalledTimes(1);
+  await act(async () => cancel(new ApiError('cancelled', 503, 'consultation_cancelled')));
+  expect(mockMutateAsync).toHaveBeenCalledTimes(2);
+  const second = mockMutateAsync.mock.calls[1][0];
+  expect(second).toMatchObject({ message: '아니, 치크로 바꿔줘', guardContext: ref });
+  expect(second.requestId).not.toBe(first[0].requestId);
+  const output = JSON.stringify(view.toJSON());
+  expect(output).toContain('치크 추천 결과');
+  expect(output).not.toContain('립 제품 추천해줘');
+  await act(async () => view.unmount());
+  replaceRequest.mockRestore();
+});
+
 it('shows the server memory candidate and saves it only after confirmation', async () => {
   mockAuth.mockReturnValue({ user: { id: 'A' }, ready: true });
   mockMemoryRefresh.mockResolvedValue([]);

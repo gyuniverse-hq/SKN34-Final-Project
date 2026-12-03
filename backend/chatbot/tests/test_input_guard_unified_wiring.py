@@ -1,5 +1,6 @@
 """Exercise the Guard and unified session handoff with synthetic provider transport."""
 
+import asyncio
 import json
 import time
 from contextlib import aclosing
@@ -250,6 +251,129 @@ async def test_guard_precedes_unified_and_replays(safety_only, commit_at, monkey
             assert followup.input_guard.decision == "ALLOW"
             assert verified_sizes == [None, 1]
             legacy.assert_awaited_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stage", ["execution", "inspection", "normal-commit"])
+async def test_replacement_keeps_safety_results_and_fences_normal_commits(stage, monkeypatch):
+    owner = "guest:replacement"
+    terminal = stage == "inspection"
+    redis = RedisDouble()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class RacingPipeline(GuardPipeline):
+        async def execute(self):
+            if (
+                stage == "normal-commit"
+                and not started.is_set()
+                and any(
+                    ":guard:request:" in key and json.loads(value).get("phase") == "NORMAL"
+                    for key, value, _ in self.commands
+                )
+            ):
+                started.set()
+                await release.wait()
+            return await super().execute()
+
+    monkeypatch.setattr(redis, "pipeline", lambda transaction=True: RacingPipeline(redis))
+    sessions = ChatSessionRepository(redis)
+    scope = await SessionInputGuardRepository(redis).create_scope(owner)
+    events = []
+    scripted = scripted_provider(events)
+    terminal_provider = scripted_provider(events, service_scope="out_of_scope")
+
+    async def provider(request):
+        first = not release.is_set()
+        payload = json.loads(request.content)
+        if terminal and first and len(payload.get("questions", [])) == 8:
+            started.set()
+            await release.wait()
+        return await (terminal_provider if terminal and first else scripted)(request)
+
+    async def downstream(req, principal, **kwargs):
+        if stage == "execution" and not started.is_set():
+            started.set()
+            await release.wait()
+        return ChatResponse(
+            answer="Synthetic result",
+            products=[],
+            chat_context=BeautyContext(issued_at=0, filters=BeautyFilters()),
+        )
+
+    unified = UnifiedConsultationService(AsyncMock())
+    monkeypatch.setattr(unified, "_answer", downstream)
+    main, candidate = _contracts()
+    async with aclosing(
+        InputGuardClient("synthetic", timeout_seconds=3, transport=httpx.MockTransport(provider))
+    ) as provider_client:
+        gateway = InputGuardGateway(
+            InputGuardService(
+                provider_client, main, policy_version="synthetic", contract_version=3
+            ),
+            candidate,
+            inspection_seconds=4,
+            parent_seconds=8,
+        )
+        chat = ChatService(None, None, sessions=sessions, unified=unified, input_guard=gateway)
+        app = FastAPI()
+        install_error_handlers(app)
+        app.include_router(router)
+        limiter = MemoryRateLimiter(limit=100)
+        app.dependency_overrides[get_rate_limiter] = lambda: limiter
+        app.dependency_overrides[chat_principal] = lambda: ChatPrincipal(rate_limit_key=owner)
+        app.dependency_overrides[get_chat_service] = lambda: chat
+        request = ChatRequest(
+            message="립 제품 추천해줘",
+            locale="ko",
+            request_id=uuid4(),
+            guard_context=scope,
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as http:
+            work = asyncio.create_task(chat.answer(request, owner))
+            body = {
+                "requestId": str(request.request_id),
+                "guardContext": scope.model_dump(mode="json", by_alias=True),
+            }
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                for _ in range(2):
+                    marked = await http.post("/api/chat/guard-replacement", json=body)
+                    assert marked.status_code == 200 and marked.json() == {"status": "pending"}
+            finally:
+                release.set()
+            if terminal:
+                result = await work
+                assert result.input_guard.decision == "REDIRECT"
+                reference = result.guard_context
+                before = list(events)
+                assert (await chat.answer(request, owner)).model_dump() == result.model_dump()
+            else:
+                with pytest.raises(ApiError, match="Consultation did not complete") as cancelled:
+                    await work
+                assert cancelled.value.code == "consultation_cancelled"
+                reference = scope
+                before = list(events)
+                with pytest.raises(ApiError) as replay:
+                    await chat.answer(request, owner)
+                assert replay.value.code == "consultation_cancelled"
+            assert events == before
+            assert await redis.get(sessions.request_key(owner, request.request_id)) is None
+            settled = await http.post("/api/chat/guard-replacement", json=body)
+            assert settled.status_code == 200 and settled.json() == {"status": "settled"}
+            result = await chat.answer(
+                request.model_copy(
+                    update={
+                        "message": "아니, 치크로 바꿔줘",
+                        "request_id": uuid4(),
+                        "guard_context": reference,
+                    }
+                ),
+                owner,
+            )
+            assert result.input_guard.decision == "ALLOW"
+            assert result.guard_context.version == reference.version + 1
 
 
 @pytest.mark.anyio

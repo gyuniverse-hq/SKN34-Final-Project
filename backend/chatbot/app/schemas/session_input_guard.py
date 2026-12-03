@@ -30,6 +30,11 @@ class SessionGuardRef(GuardModel):
     expires_at: GuardTime
 
 
+class SessionGuardReplacement(GuardModel):
+    guard_context: SessionGuardRef
+    request_id: UUID
+
+
 class SessionGuardArRef(GuardModel):
     """Reference to an owned state report, never proof of current rendering."""
 

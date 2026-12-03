@@ -108,6 +108,10 @@ class SessionInputGuardRepository:
     def request_key(owner, request_id):
         return f"vishue:chat:guard:request:{sha256(owner.encode()).hexdigest()}:{request_id}"
 
+    @classmethod
+    def replacement_key(cls, owner, scope_id, request_id):
+        return f"{cls.scope_key(owner, scope_id)}:replace:{request_id}"
+
     @staticmethod
     def response_key(owner, request_id):
         return f"vishue:chat:guard:response:{sha256(owner.encode()).hexdigest()}:{request_id}"
@@ -706,6 +710,49 @@ class SessionInputGuardRepository:
         except (RedisError, OSError, ValueError) as exc:
             raise ApiError(503, "Guard storage unavailable", "guard_storage_unavailable") from exc
 
+    async def request_replacement(self, owner, reference, request_id):
+        """Register intent without changing a safety decision or the active session version."""
+        self._available()
+        sk = self.scope_key(owner, reference.session_id)
+        rk = self.request_key(owner, request_id)
+        key = self.replacement_key(owner, reference.session_id, request_id)
+        for _ in range(3):
+            try:
+                async with self.client.pipeline(transaction=True) as pipe:
+                    await pipe.watch(sk, rk, key)
+                    raw = await pipe.get(sk)
+                    if raw is None:
+                        raise _expired()
+                    scope = SessionGuardScope.model_validate_json(raw)
+                    now = int(time.time())
+                    self._authorized(scope, reference, owner, now)
+                    raw_request = await pipe.get(rk)
+                    if raw_request is not None:
+                        request = SessionGuardRequest.model_validate_json(raw_request)
+                        if request.binding.scope_id != scope.session_id:
+                            raise _conflict()
+                        if request.phase in {"TERMINAL", "NORMAL", "FAILED"}:
+                            return "settled"
+                    if reference.version != scope.version or scope.active_request_id not in (
+                        None,
+                        request_id,
+                    ):
+                        raise _conflict()
+                    if await pipe.get(key):
+                        return "pending"
+                    pipe.multi()
+                    pipe.set(key, "1", exat=scope.expires_at)
+                    if await pipe.execute() != [True]:
+                        raise ApiError(503, "Guard write unconfirmed", "guard_storage_unavailable")
+                    return "pending"
+            except WatchError:
+                continue
+            except (RedisError, OSError, ValueError) as exc:
+                raise ApiError(
+                    503, "Guard storage unavailable", "guard_storage_unavailable"
+                ) from exc
+        raise _conflict()
+
     async def lookup_completed(self, owner, request_id, input_fingerprint, reference):
         """Before context restoration, replay only an authenticated exact-input stored result."""
         self._available()
@@ -821,7 +868,14 @@ class SessionInputGuardRepository:
             raise ApiError(503, "Guard response unavailable", "guard_storage_unavailable") from exc
 
     async def _change(
-        self, reservation, change, *, domain=None, deadline_failure=False, cache=None
+        self,
+        reservation,
+        change,
+        *,
+        domain=None,
+        deadline_failure=False,
+        cache=None,
+        allow_replacement=False,
     ):
         self._available()
         if deadline_failure and domain is not None:
@@ -839,6 +893,11 @@ class SessionInputGuardRepository:
                 binding.request_id,
             ),
         )
+        replacement = (
+            self.replacement_key(binding.owner_id, binding.scope_id, binding.request_id)
+            if allow_replacement
+            else None
+        )
         try:
             async with self.client.pipeline(transaction=True) as pipe:
                 extra_keys = (
@@ -851,7 +910,11 @@ class SessionInputGuardRepository:
                 )
                 if cache is not None:
                     extra_keys.append(cache[0])
+                if replacement is not None:
+                    extra_keys.append(replacement)
                 await pipe.watch(sk, rk, *extra_keys)
+                if replacement is not None and await pipe.get(replacement):
+                    raise execution_failure_error("consultation_cancelled")
                 raw_scope, raw_request = await pipe.get(sk), await pipe.get(rk)
                 if raw_scope is None or raw_request is None:
                     raise _expired()
@@ -913,6 +976,14 @@ class SessionInputGuardRepository:
                     record,
                 )
         except WatchError as exc:
+            try:
+                replaced = replacement is not None and await self.client.get(replacement)
+            except (RedisError, OSError) as read_error:
+                raise ApiError(
+                    503, "Guard storage unavailable", "guard_storage_unavailable"
+                ) from read_error
+            if replaced:
+                raise execution_failure_error("consultation_cancelled") from exc
             raise _conflict() from exc
         except (RedisError, OSError, ValueError) as exc:
             raise ApiError(503, "Guard storage unavailable", "guard_storage_unavailable") from exc
@@ -982,7 +1053,9 @@ class SessionInputGuardRepository:
 
         return await self._change(reservation, change)
 
-    async def validate_normal_reservation(self, reservation, *, expected_safety_fingerprint):
+    async def validate_normal_reservation(
+        self, reservation, *, expected_safety_fingerprint, allow_replacement=False
+    ):
         """Read-only execution fence; caller still verifies owner and current domain source."""
         self._available()
         if reservation.replay:
@@ -1021,6 +1094,10 @@ class SessionInputGuardRepository:
                 or expected.dispatch != record.dispatch
             ):
                 raise _conflict()
+            if allow_replacement and await self.client.get(
+                self.replacement_key(binding.owner_id, binding.scope_id, binding.request_id)
+            ):
+                raise execution_failure_error("consultation_cancelled")
             return scope
         except (RedisError, OSError, ValueError) as exc:
             raise ApiError(503, "Guard control unavailable", "guard_storage_unavailable") from exc
@@ -1220,6 +1297,7 @@ class SessionInputGuardRepository:
             reservation,
             change,
             domain=(domain_repo, state, expected_version),
+            allow_replacement=action == "ALLOW",
         )
 
     async def complete_response(
@@ -1275,6 +1353,7 @@ class SessionInputGuardRepository:
         return await self._change(
             reservation,
             change,
+            allow_replacement=execution.decision == "ALLOW",
             cache=(
                 self.response_key(cache.binding.owner_id, cache.binding.request_id),
                 cache.model_dump_json(),

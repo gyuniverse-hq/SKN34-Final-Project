@@ -169,6 +169,7 @@ type ChatStore = {
   selectShade: (target: ConversationTarget, productId: string, shadeId: string, message: ChatMessage) => void;
   setRecipeStep: (target: ConversationTarget, messageId: string, index: number) => void;
   beginRequest: (target: ConversationTarget, snapshot: ChatRequestSnapshot, retryId?: string) => ChatRequestTicket | undefined;
+  discardReplacedRequest: (ticket: ChatRequestTicket) => boolean;
   bindGuardContext: (ticket: ChatRequestTicket, reference: NonNullable<ChatResponse['guardContext']>) => boolean;
   beginRequestRecovery: (target: Readonly<ChatConversationState>, requestId: string, ticket?: ChatRequestTicket) => Readonly<ChatConversationState> | undefined;
   finishRequestRecovery: (expected: Readonly<ChatConversationState>, status: RequestRecoveryStatus | 'dismissed') => boolean;
@@ -592,6 +593,18 @@ export const useChatConversationStore = create<ChatStore>((set, get) => {
         ticket = { ...target, messageId, requestId: room.request, generation: room.generation, attempt: room.attempt };
       });
       return ticket;
+    },
+    discardReplacedRequest: (ticket) => {
+      let applied = false;
+      change(ticket, (room, record) => {
+        if (!matches(room, ticket) || room.serverId) return false;
+        if (room.snapshots.get(ticket.messageId)?.automatic) room.bootstrap = 'ready';
+        room.snapshots.delete(ticket.messageId);
+        record.messages = record.messages.filter((item) => item.id !== ticket.messageId);
+        room.request = undefined;
+        applied = true;
+      });
+      return applied;
     },
     bindGuardContext: (ticket, reference) => {
       let applied = false;

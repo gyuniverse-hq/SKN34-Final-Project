@@ -15,6 +15,7 @@ from app.schemas.session_input_guard import (
     SessionGuardArRef,
     SessionGuardBootstrap,
     SessionGuardRef,
+    SessionGuardReplacement,
 )
 from app.services.ar_control_service import ArControlAgent, get_ar_control_agent
 from app.services.chat_observability import trace_chat_request
@@ -26,6 +27,7 @@ from app.services.input_guard_ar_source_service import (
 )
 from app.services.input_guard_gateway_service import InputGuardGateway
 from app.services.input_guard_runtime_service import get_input_guard_gateway
+from app.services.nonpersistent_input_guard_service import request_guard_replacement
 from app.services.owner_deletion_service import OwnerDeletionService
 from app.services.session_input_guard_service import (
     SessionGuardBootstrapService,
@@ -50,6 +52,18 @@ async def create_guard_context(
         if not await limiter.allow(principal.rate_limit_key):
             raise ApiError(429, "Too many questions. Please wait a moment.", "rate_limited")
     return await service.create(principal.rate_limit_key)
+
+
+@router.post("/chat/guard-replacement")
+async def replace_guard_request(
+    body: SessionGuardReplacement,
+    principal: ChatPrincipal = Depends(chat_principal),
+    limiter: RateLimiter = Depends(get_rate_limiter),
+    service: ChatService = Depends(get_chat_service),
+):
+    if not await limiter.allow(principal.rate_limit_key + ":guard-replacement"):
+        raise ApiError(429, "Too many questions. Please wait a moment.", "rate_limited")
+    return {"status": await request_guard_replacement(service, body, principal.rate_limit_key)}
 
 
 @router.post("/chat/guard-ar-context", response_model=SessionGuardArRef)

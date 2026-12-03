@@ -20,7 +20,7 @@ import { theme } from '@/constants/theme';
 import { useChat } from '@/hooks/useChat';
 import { useChatMemory } from '@/hooks/useChatMemory';
 import { useChatConversations } from '@/hooks/useChatConversations';
-import { ApiError, apiChatUserRequest } from '@/lib/api';
+import { ApiError, apiChatUserRequest, apiRequestGuardReplacement } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import { getSupabase } from '@/lib/auth/client';
 import { conditionsFromChatFilters, extractChatConditions } from '@/lib/chatConditions';
@@ -507,6 +507,10 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
   const recoveryPending = isRequestRecoveryPending(requestRecovery);
   const isSending = chatPending || statePending;
   const isPending = isSending || recoveryPending || memory.busy;
+  const replacement = useRef<{ requestId: string; generation: number; text: string } | null>(null);
+  const canReplace = guardEnabled && chatPending && !conversation.serverId && !!conversation.guardContext &&
+    !conversation.guardUnavailable && !statePending && !recoveryPending && !memory.busy;
+  const inputPending = isPending && !canReplace;
   const conditions = extractChatConditions(input);
   const structuredGroups = memory.settings?.enabled !== false && memory.proposalState?.conversationId === conversation.serverId
     ? memory.proposalState?.groups ?? [] : [];
@@ -704,9 +708,20 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
 
   const send = async (textToSend = input, retryId?: string, retryCategory?: Category, automatic = false) => {
     const text = textToSend.trim();
-    if (!text || !owned() || currentRoom()?.request || stateBusy.current || memory.busy ||
+    if (!text || !owned() || stateBusy.current || memory.busy ||
         isRequestRecoveryPending(currentRoom()?.requestRecovery)) return;
     let room = currentRoom()!;
+    if (room.request) {
+      if (!guardEnabled || retryId || automatic || room.serverId || !room.guardContext ||
+          room.guardUnavailable || room.guardContext.expiresAt <= Date.now() / 1000) return;
+      const queued = replacement.current;
+      replacement.current = { requestId: room.request, generation: room.generation, text };
+      if (queued?.requestId !== room.request || queued.generation !== room.generation) {
+        // Only the prior response settles the room. An unconfirmed cancellation leaves its draft.
+        void apiRequestGuardReplacement(room.request, room.guardContext, room.userId).catch(() => {});
+      }
+      return;
+    }
     if (room.guardUnavailable || (room.guardContext && room.guardContext.expiresAt <= Date.now() / 1000)) {
       store().setNotice(target, 'chat.guard.restart');
       return;
@@ -812,6 +827,7 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
     if (!ticket) return;
     if (!failedMatch) nearBottom.current = true;
     let recoveryMarker: string | undefined;
+    let replacementReady = false;
     try {
       const wantsMemory = /기억해|\bremember\b|覚えて|记住/i.test(text) &&
         !/기억하지\s*마|기억하지\s*말|(?:do\s+not|don't|never)\s+remember|\b(?:i|we)\s+remember\b|覚えない|不要记住|别记住/i.test(text);
@@ -889,11 +905,16 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
       const applied = store().completeRequest(
         ticket, response, comparisonTarget && lastReply?.question ? lastReply.question : text,
       );
+      replacementReady = applied;
       if (recoveryMarker && applied) {
         void AsyncStorage.removeItem(recoveryMarker).catch(() => {});
       }
     } catch (error) {
       const api = error instanceof ApiError ? error : undefined;
+      if (api?.code === 'consultation_cancelled' && replacement.current?.requestId === ticket.requestId) {
+        replacementReady = store().discardReplacedRequest(ticket);
+        return;
+      }
       if (recoveryMarker) {
         const uncertain = !api || api.status === 0 || api.status === 401 || api.status >= 500 ||
           api.code === 'request_in_progress' || api.code === 'request_interrupted' || api.code === 'request_failed';
@@ -936,6 +957,12 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
           stateBusy.current = false;
           if (mounted.current) setStatePending(false);
         }
+      }
+    } finally {
+      const queued = replacement.current;
+      if (queued?.requestId === ticket.requestId && queued.generation === ticket.generation) {
+        replacement.current = null;
+        if (replacementReady && mounted.current && owned()) void send(queued.text);
       }
     }
   };
@@ -1430,13 +1457,13 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
             <Text style={styles.selectionActionText}>{t('chat.cancel.action')}</Text>
           </Pressable> : null}
           <View style={styles.inputRow}>
-            <TextInput ref={inputRef} accessibilityLabel={t('chat.ui.placeholder')} editable={!isPending} maxLength={2000}
+            <TextInput ref={inputRef} accessibilityLabel={t('chat.ui.placeholder')} editable={!inputPending} maxLength={2000}
               multiline onChangeText={(value) => setInput(Array.from(value).slice(0, 1000).join(''))} onFocus={() => setEditing(true)} onBlur={() => setEditing(false)}
               placeholder={t('chat.ui.placeholder')} placeholderTextColor={theme.colors.inkFaint}
               style={[styles.input, editing && styles.inputEditing]} value={input} />
             <Pressable accessibilityRole="button" accessibilityLabel={t('chat.ui.send')}
-              accessibilityState={{ disabled: !input.trim() || isPending, busy: isPending }} disabled={!input.trim() || isPending}
-              onPress={() => void send()} style={[styles.send, (!input.trim() || isPending) && styles.sendDisabled]}>
+              accessibilityState={{ disabled: !input.trim() || inputPending, busy: isPending }} disabled={!input.trim() || inputPending}
+              onPress={() => void send()} style={[styles.send, (!input.trim() || inputPending) && styles.sendDisabled]}>
               <Ionicons name="arrow-up" size={20} color={theme.colors.white} />
             </Pressable>
           </View>

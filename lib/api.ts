@@ -282,6 +282,14 @@ export function apiPostChat<T>(
   return postChatForOwner('/api/chat', body, options);
 }
 
+export function apiRequestGuardReplacement(
+  requestId: string,
+  guardContext: InputGuardContext,
+  expectedUserId: string | null,
+): Promise<{ status: 'pending' | 'settled' }> {
+  return postChatForOwner('/api/chat/guard-replacement', { requestId, guardContext }, { expectedUserId });
+}
+
 export async function apiCreateGuardContext(
   options: { expectedUserId: string | null; timeoutMs?: number },
 ): Promise<InputGuardContext> {

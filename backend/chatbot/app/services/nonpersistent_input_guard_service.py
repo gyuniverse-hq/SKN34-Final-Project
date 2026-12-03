@@ -95,6 +95,15 @@ async def _verify_catalog_selection(chat, request, parent_deadline, *, same_sess
         return None
 
 
+async def request_guard_replacement(chat, request, owner):
+    if chat._input_guard is None or chat._sessions is None:
+        raise ApiError(503, "Guard is not configured", "guard_storage_unavailable")
+    owner_id = owner.removeprefix("user:") if owner.startswith("user:") else None
+    async with legacy_owner_access(owner_id):
+        repo = SessionInputGuardRepository(chat._sessions.client, chat._sessions.ttl_seconds)
+        return await repo.request_replacement(owner, request.guard_context, request.request_id)
+
+
 async def answer_guarded_session(chat, request, owner):
     guard = chat._input_guard
     if (
@@ -268,6 +277,7 @@ async def answer_guarded_session(chat, request, owner):
                         await repo.validate_normal_reservation(
                             adapter.reservation,
                             expected_safety_fingerprint=commit.safety_fingerprint,
+                            allow_replacement=resolution.action == "ALLOW",
                         )
                     proof = normal_execution_proof(resolution)
                     with caution_model_context(proof, request, owner):
