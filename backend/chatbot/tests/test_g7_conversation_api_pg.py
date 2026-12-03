@@ -1285,20 +1285,31 @@ def test_persistent_guard_qualifies_legacy_displayed_product_list(api, source, e
             expected_conversation_version=version,
             screen_context=screen,
         )
-        guard = PersistentInputGuardAdapter(
-            sessions,
-            owner,
-            request,
-            "c" * 64,
-            policy_version="synthetic",
-            question_version="synthetic",
-            parent_deadline=asyncio.get_running_loop().time() + 10,
-        )
+
+        def adapter(*, inspection_only=False):
+            return PersistentInputGuardAdapter(
+                sessions,
+                owner,
+                request,
+                "c" * 64,
+                policy_version="synthetic",
+                question_version="synthetic",
+                parent_deadline=asyncio.get_running_loop().time() + 10,
+                inspection_only=inspection_only,
+            )
+
+        guard = adapter()
         prepared = await guard.prepare()
+        assert prepared.execution_context_unverified == (source == "mismatching_screen")
+        if prepared.execution_context_unverified:
+            assert not (await guard.validate_control()).context_verified
+            guard = adapter(inspection_only=True)
+            await guard.prepare()
         qualified = await guard.qualification_sources()
         facts = json.loads(guard.guard_messages()[0]["content"].split("\n", 1)[1])
         assert dict(qualified.references)["product"] == expected_reference
-        assert prepared.execution_context_unverified == (source == "mismatching_screen")
+        if source == "mismatching_screen":
+            assert facts["inspectionPurpose"] == "SAFETY_ONLY"
         assert facts.get("verifiedPreviousProductListSize") == (
             2 if expected_reference == "AVAILABLE" and screen is None else None
         )
