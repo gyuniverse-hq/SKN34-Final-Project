@@ -213,6 +213,42 @@ async def test_guard_precedes_unified_and_replays(safety_only, monkeypatch):
             legacy.assert_awaited_once()
 
 
+async def selected_product_session(sessions, owner, product_id):
+    now = int(time.time())
+    ref = ChatSessionRef(
+        session_id=uuid4(),
+        session_token="test-session-token-verified-owner",
+        result_set_id=uuid4(),
+        state_version=1,
+        expires_at=now + 600,
+    )
+    context = BeautyContext(
+        issued_at=now,
+        filters=BeautyFilters(category="base"),
+        candidate_ids=[product_id],
+        selected_product_id=product_id,
+    )
+    await sessions.commit(
+        ChatSessionState(
+            session_id=ref.session_id,
+            owner=owner,
+            owner_kind="guest",
+            token_hash=sha256(ref.session_token.encode()).hexdigest(),
+            result_set_id=ref.result_set_id,
+            state_version=1,
+            context=context,
+            created_at=now,
+            result_created_at=now,
+            expires_at=ref.expires_at,
+            last_request_id=uuid4(),
+            last_fingerprint="test:previous-request",
+            last_response={},
+        ),
+        None,
+    )
+    return context.model_copy(update={"session": ref})
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     "selection",
@@ -320,46 +356,15 @@ async def test_screen_is_admitted_only_with_catalog_proof(selection, monkeypatch
             }
         )
         if followup:
-            now = int(time.time())
-            session = ChatSessionRef(
-                session_id=uuid4(),
-                session_token="test-session-token-verified-owner",
-                result_set_id=uuid4(),
-                state_version=1,
-                expires_at=now + 600,
-            )
             selected = (
                 "different-server-product"
                 if selection == "followup_different_server_product"
                 else "fixture-product"
             )
-            stored = BeautyContext(
-                issued_at=now,
-                filters=BeautyFilters(category="base"),
-                candidate_ids=[selected],
-                selected_product_id=selected,
-            )
-            await sessions.commit(
-                ChatSessionState(
-                    session_id=session.session_id,
-                    owner=owner,
-                    owner_kind="guest",
-                    token_hash=sha256(session.session_token.encode()).hexdigest(),
-                    result_set_id=session.result_set_id,
-                    state_version=1,
-                    context=stored,
-                    created_at=now,
-                    result_created_at=now,
-                    expires_at=session.expires_at,
-                    last_request_id=uuid4(),
-                    last_fingerprint="test:previous-request",
-                    last_response={},
-                ),
-                None,
-            )
+            stored = await selected_product_session(sessions, owner, selected)
             # A client-selected product in chatContext must not override the saved selection.
             context["chat_context"] = stored.model_copy(
-                update={"session": session, "selected_product_id": "fixture-product"}
+                update={"selected_product_id": "fixture-product"}
             )
         request = ChatRequest(
             message="이 룩에 대해 알려줘" if look_selection else "성분을 확인해 줘",
@@ -542,7 +547,8 @@ async def test_safety_only_guard_returns_localized_terminal_response(locale, pre
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["missing", "disabled", "grounded", "budget"])
-async def test_guarded_caution_routes_to_evidence_only(mode, monkeypatch):
+@pytest.mark.parametrize("screen", ["none", "verified", "mismatch"])
+async def test_guarded_caution_routes_to_evidence_only(mode, screen, monkeypatch):
     owner = "guest:synthetic-caution"
     redis = RedisDouble()
     monkeypatch.setattr(redis, "pipeline", lambda transaction=True: GuardPipeline(redis))
@@ -621,19 +627,49 @@ async def test_guarded_caution_routes_to_evidence_only(mode, monkeypatch):
             inspection_seconds=4,
             parent_seconds=8,
         )
+        catalog = SimpleNamespace(
+            get_product=AsyncMock(
+                return_value=SimpleNamespace(
+                    id="fixture-product", shades=[SimpleNamespace(id="fixture-shade")]
+                ),
+            ),
+            get_product_option=AsyncMock(
+                return_value=SimpleNamespace(
+                    product_id="fixture-product",
+                    option_id="fixture-option",
+                    ar_shade_id="different-shade" if screen == "mismatch" else "fixture-shade",
+                ),
+            ),
+        )
         unified = UnifiedConsultationService(AsyncMock())
-        chat = ChatService(None, None, sessions=sessions, unified=unified, input_guard=gateway)
+        chat = ChatService(
+            None, None, catalog=catalog, sessions=sessions, unified=unified, input_guard=gateway
+        )
+        attrs = (
+            {
+                "chat_context": await selected_product_session(sessions, owner, "fixture-product"),
+                "screen_context": {
+                    "productId": "fixture-product",
+                    "optionId": "fixture-option",
+                    "shadeId": "fixture-shade",
+                },
+            }
+            if screen != "none"
+            else {}
+        )
         req = ChatRequest(
             message="민감한 피부에 화장품을 고를 때 주의할 점을 알려줘",
             locale="ko",
             request_id=uuid4(),
             guard_context=ref,
+            **attrs,
         )
         response = await chat.answer(req, owner)
         assert response.products == []
         assert response.chat_context is None and response.ar_result is None
         assert response.memory_proposal is None
-        if mode == "disabled":
+        admitted = mode != "disabled" and screen != "mismatch"
+        if not admitted:
             assert response.input_guard.decision == "SAFETY_GUIDE"
             assert response.knowledge is None
         else:
@@ -664,8 +700,8 @@ async def test_guarded_caution_routes_to_evidence_only(mode, monkeypatch):
             "budget": ["search"],
             "grounded": ["search", "select", "context", "answer", "detect", "context", "context"],
         }
-        assert knowledge_calls == expected[mode]
-        if mode == "grounded":
+        assert knowledge_calls == (expected[mode] if admitted else [])
+        if mode == "grounded" and admitted:
             monkeypatch.setattr("app.services.input_guard_caution_service._reviewed_sources", ())
             with pytest.raises(ApiError) as exc:
                 await chat.answer(req, owner)

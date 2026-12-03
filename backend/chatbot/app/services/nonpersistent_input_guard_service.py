@@ -194,7 +194,13 @@ async def answer_guarded_session(chat, request, owner):
                 same_session_product=source.screen_product_matches_session,
             )
         if catalog_selection is not None:
-            adapter = create_adapter(catalog_selection=catalog_selection)
+            if catalog_selection == "product" and source.screen_product_matches_session:
+                # Caution uses only the question and reviewed knowledge, not product facts.
+                caution_request = request.model_copy(deep=True, update={"screen_context": None})
+                caution_capability = partial(chat.supports_guard_caution, caution_request)
+            adapter = create_adapter(
+                catalog_selection=catalog_selection, caution_capability=caution_capability
+            )
             source = await adapter.prepare()
         if source.execution_context_unverified:
             catalog_selection = None
