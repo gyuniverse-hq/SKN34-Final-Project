@@ -12,7 +12,7 @@ from app.core.config import get_settings
 from app.core.errors import ApiError, UpstreamError
 from app.core.request_budget import BudgetLimits
 from app.schemas.catalog import CatalogIngredients
-from app.schemas.chat import BeautyContext, BeautyFilters, ChatResponse
+from app.schemas.chat import BeautyContext, BeautyFilters, ChatResponse, RecentChatMessage
 from app.schemas.consultation_request import (
     CanonicalRequestState,
     Condition,
@@ -357,6 +357,25 @@ async def test_direct_general_uses_one_semantic_call_and_skips_every_legacy_entr
     }
     assert [event.phase for event in events] == ["semantic", "complete"]
     assert packets[0].budget.snapshot().model_calls == 1
+
+
+async def test_missing_ingredient_exclusion_clarification_does_not_start_a_product_read():
+    model = SemanticModel(SemanticProposal(mode="direct", answer="어떤 성분을 제외하고 찾을까요?"))
+    catalog = AsyncMock()
+    service, events, _ = connected(model, runtime=SpecialistRuntime(catalog=catalog))
+    req = request().model_copy(update={"message": "없는 걸로 바꾼다면 뭐가 있어?"})
+    req.recent_messages = [
+        RecentChatMessage(id="previous", role="user", text="피해야 하는 성분 알려줘"),
+        RecentChatMessage(id="error", role="assistant", text="지식 상담을 처리하지 못했어요."),
+    ]
+    req._server_history = True
+
+    response = await service.answer(req, OWNER)
+
+    assert response.answer == "어떤 성분을 제외하고 찾을까요?"
+    assert response.products == []
+    assert not catalog.mock_calls
+    assert [event.phase for event in events] == ["semantic", "complete"]
 
 
 @pytest.mark.parametrize("fault", [None, "syntax", "authority", "mixed", "shape"])

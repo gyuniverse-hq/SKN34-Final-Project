@@ -212,6 +212,12 @@ a result snapshot absent from canonical.result_snapshots. History is not executi
 If a followup needs an earlier candidate but no usable current result or selected reference
 exists, use direct for a brief targeted clarification. Do not reuse a removed ordering, invent
 a selection, relax prior conditions, or substitute a fresh catalog search for "among those".
+A request for an alternative that omits a previously discussed ingredient has a required
+exclusion. Before planning any product read for that request, identify which ingredient or
+explicitly defined set the user wants excluded. A broad concern, an earlier error or an
+unanswered question does not establish that set. If the exclusion cannot be resolved to
+executable ingredient conditions, use direct to ask what to exclude. Do not return a
+general recommendation or reference candidates with the required exclusion omitted.
 An empty current snapshot list does not prove that the entire catalog has no matching products.
 Use actual history to explain the missing referent without claiming unobserved product facts.
 Do not ask the user to resend names or lists already available in server history. If the
