@@ -420,12 +420,24 @@ class SemanticProposal(RequestModel):
     answer: Text | None = None
     plan_id: UUID | None = None
     version: Revision | None = None
+    product_set_size: int | None = Field(default=None, strict=True, ge=2, le=5)
     new_tasks: tuple[TaskProposal, ...] = Field(default=(), max_length=5)
     changes: tuple[TaskDelta, ...] = Field(default=(), max_length=5)
     question_changes: tuple[QuestionChange, ...] = ()
 
     @model_validator(mode="after")
     def exclusive_mode(self) -> Self:
+        if self.product_set_size is not None and (
+            self.mode != "tasks"
+            or self.changes
+            or self.question_changes
+            or len(self.new_tasks) != self.product_set_size
+            or any(
+                task.capability != "product" or task.operation != "search" or task.depends_on
+                for task in self.new_tasks
+            )
+        ):
+            raise ValueError("A product set needs one independent search per requested role")
         work = bool(self.new_tasks or self.changes or self.question_changes)
         if self.mode == "direct":
             if not self.answer or work:

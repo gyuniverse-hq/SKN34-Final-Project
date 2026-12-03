@@ -17,9 +17,103 @@ PRODUCT_LABELS = {
     "cheek": "블러셔",
     "eye": "아이 메이크업 제품",
     "base": "베이스 제품",
+    "cushion": "쿠션",
+    "foundation": "파운데이션",
     "skincare": "스킨케어 제품",
     "suncare": "자외선 차단 제품",
 }
+
+_SET_TEXT = {
+    "ko": (
+        "{total}가지 중 {count}가지에 맞는 등록 상품을 찾았어요.",
+        "색상이나 호수가 있는 상품은 아직 색상이나 호수를 고르지 않았어요.",
+    ),
+    "en": (
+        "I found catalog products for {count} of the {total} roles.",
+        "Shades are still open for products with shade options.",
+    ),
+    "ja": (
+        "{total}種類のうち{count}種類に合う登録商品が見つかりました。",
+        "色や品番の選択はまだ行っていません。",
+    ),
+    "zh": (
+        "已为 {total} 类中的 {count} 类找到目录商品。",
+        "有色号选项的商品尚未选定色号。",
+    ),
+}
+
+_KO_SET_PURPOSE = {
+    "base": "피부 톤 정돈",
+    "eye": "눈매나 눈썹 정돈",
+    "cheek": "볼에 혈색 더하기",
+    "lip": "입술 관리 또는 메이크업",
+    "suncare": "자외선 차단",
+}
+
+
+def render_product_set(response, tasks, results, locale):
+    """Show one product-level card per role from validated, eligible options."""
+    summary, shade_note = _SET_TEXT[locale]
+    products, lines, shown = [], [], set()
+    shade_open = False
+    for task in tasks:
+        accepted = results.get(task.task_id)
+        if accepted is None or task.unresolved_requirements:
+            continue
+        result = accepted.result
+        payload = result.payload
+        eligible = {ref.product_id for ref in result.display.eligible} - shown
+        selected = next((p for p in payload.products if p.id in eligible), None)
+        if selected is None:
+            continue
+        products.append(selected)
+        shown.add(selected.id)
+        shade_open |= any(
+            ref.product_id == selected.id and ref.shade_id is not None
+            for ref in result.display.eligible
+        )
+        category = next(
+            (c.value for c in task.effective_conditions if c.field == "category"),
+            selected.category,
+        )
+        kind = next(
+            (c.value for c in task.effective_conditions if c.field == "product_type"),
+            None,
+        )
+        requirement = next(
+            (c.value for c in task.effective_conditions if c.field == "product_requirement"),
+            {},
+        )
+        label = requirement.get("name_term") or (
+            PRODUCT_LABELS.get(kind or category, "상품") if locale == "ko" else kind or category
+        )
+        purpose = _KO_SET_PURPOSE.get(category) if locale == "ko" else None
+        if purpose and purpose not in label:
+            label = f"{label} ({purpose})"
+        name = selected.name
+        if selected.brand.casefold() not in name.casefold():
+            name = f"{selected.brand} {name}"
+        lines.append(f"- {label} · {name}")
+    parts = [summary.format(count=len(products), total=len(tasks))]
+    if lines:
+        parts.append("\n".join(lines))
+    if shade_open:
+        parts.append(shade_note)
+    consultation = response.consultation
+    if consultation is not None and len(products) == len(tasks):
+        consultation = consultation.model_copy(
+            update={"status": "completed", "has_pending_input": False}
+        )
+    return response.model_copy(
+        update={
+            "answer": "\n\n".join(parts),
+            "products": products,
+            "result_type": "recommendations" if products else "empty",
+            "consultation": consultation,
+            "option_search": None,
+            "chat_context": None,
+        }
+    )
 
 
 def independent_answer(task, result, previous=None, *, cards_visible=True, locale="ko"):

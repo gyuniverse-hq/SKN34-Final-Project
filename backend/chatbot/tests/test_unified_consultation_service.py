@@ -378,6 +378,71 @@ async def test_missing_ingredient_exclusion_clarification_does_not_start_a_produ
     assert [event.phase for event in events] == ["semantic", "complete"]
 
 
+@pytest.mark.parametrize("has_second_role", [True, False])
+async def test_product_set_returns_one_verified_card_per_available_role_without_a_shade(
+    has_second_role,
+):
+    catalog = AsyncMock()
+
+    async def search(value):
+        if value.category == "lip" and not has_second_role:
+            return option_result(())
+        rows = option_result((f"{value.category} first", f"{value.category} extra"))
+        for item, candidate in zip(rows.items, rows.products, strict=True):
+            candidate.id = item.product_id = f"{value.category}-{candidate.id}"
+            candidate.category = value.category
+            if value.category == "base":
+                candidate.shades = product("shade-source", 12000).shades
+                item.shade_id = candidate.shades[0].id
+        return rows
+
+    catalog.search_options.side_effect = search
+    model = SemanticModel(
+        SemanticProposal(
+            mode="tasks",
+            product_set_size=2,
+            new_tasks=tuple(
+                task("product", "search", tid, conditions=(condition("category", category),))
+                for tid, category in (("T1", "base"), ("T2", "lip"))
+            ),
+        )
+    )
+    service, _, _ = connected(model, runtime=SpecialistRuntime(catalog=catalog))
+
+    result = await service.answer(request(), OWNER)
+
+    assert [p.id for p in result.products] == ["base-p1"] + (["lip-p1"] if has_second_role else [])
+    assert f"2가지 중 {len(result.products)}가지" in result.answer
+    assert "호수를 고르지 않았어요" in result.answer
+    assert "Catalog Shade" not in result.answer
+    if has_second_role:
+        assert result.consultation.status == "completed"
+        assert not result.consultation.has_pending_input
+    assert result.option_search is None and result.chat_context is None
+    assert catalog.search_options.await_count == 2 and len(model.calls) == 1
+
+
+async def test_product_set_with_duplicate_role_is_rejected_before_catalog_reads():
+    duplicate = SemanticProposal(
+        mode="tasks",
+        product_set_size=2,
+        new_tasks=tuple(
+            task("product", "search", tid, conditions=(condition("category", "lip"),))
+            for tid in ("T1", "T2")
+        ),
+    )
+    model = SemanticModel(duplicate, duplicate)
+    catalog = AsyncMock()
+    service, events, _ = connected(model, runtime=SpecialistRuntime(catalog=catalog))
+
+    with pytest.raises(ApiError, match="Consultation plan could not be validated"):
+        await service.answer(request(), OWNER)
+
+    assert events[-1].rejection_code == "product_set_requires_distinct_roles"
+    assert not catalog.mock_calls
+    assert len(model.calls) == 2
+
+
 @pytest.mark.parametrize("fault", [None, "syntax", "authority", "mixed", "shape"])
 async def test_json_semantics_are_typed_and_metered_before_any_read(fault):
     output = SemanticProposal(mode="direct", answer="General explanation")

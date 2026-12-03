@@ -34,6 +34,7 @@ from app.schemas.style_recipe import StyleContext
 from app.schemas.supervisor import SearchPlan
 from app.services.beauty_consultation_service import option_search_query
 from app.services.chat_session_service import load_session_scope, store_session_reply
+from app.services.consultation_answer_service import render_product_set
 from app.services.consultation_execution_contract import prepare_executions
 from app.services.consultation_memory import CONSULTATION_MEMORY_LIMIT, ignores_memory
 from app.services.consultation_parent_graph import (
@@ -93,6 +94,20 @@ Do not ask again merely because the answer is a short label: the server resolves
 An unrelated general question does not answer or withdraw the pending task. Use a general
 explain task for that request, or direct without changes; keep the pending question untouched.
 Never combine mode=direct with task or question changes. Preserve needs no executable read.
+When the user asks to pick a small set of actual products for distinct uses, such as a beginner
+makeup kit, use product_set_size for the requested count (two to five) and one independent new
+product/search task per role. Choose complementary roles appropriate to the requested purpose
+when they are delegated to you. For roles the user has not named, use only the supported
+Catalog category, with a separate category per inferred role. Do not emit product_type,
+product_requirement or query for an inferred role. A product name term must be an exact
+substring of the user's quote and cannot be an inferred name, translation or label.
+Do not use the request sentence, the number of products, or words for the user's experience
+level as a Catalog query. Product sets select one product per role and do not select shades.
+Do not use this field for a list of similar products, a
+comparison, or a request for general advice about product categories without actual picks.
+On product_set_requires_distinct_roles feedback, keep the size, tasks and filters unchanged.
+For the indicated duplicated inferred role, change only its category value to another
+appropriate, unused Catalog category. Never change an explicit product role to another kind.
 To continue an existing product fact task with a named or different shade, including a
 completed task, use one update change with selectionChange from the supplied TaskDelta schema.
 Its mode is name for an exact shade label quoted from the message, or other to exclude the
@@ -372,7 +387,42 @@ def _without_quotes(value):
     return value
 
 
+def _check_product_set_roles(proposal, decision):
+    if proposal.product_set_size is None:
+        return
+    seen = {}
+    for task in decision.new_tasks:
+        role = {
+            c.field: c.value
+            for c in task.effective_conditions
+            if c.field in {"category", "product_type", "product_requirement"}
+        }
+        if "category" not in role:
+            raise ContractViolation("product_set_category_required", task.task_id)
+        identity = fingerprint(role)
+        quote = next(c.source_quote for c in task.effective_conditions if c.field == "category")
+        if identity in seen:
+            code = (
+                "product_set_requires_distinct_roles"
+                if len(role) == 1 and quote == seen[identity]
+                else "product_set_duplicate_explicit_role"
+            )
+            raise ContractViolation(code, task.task_id)
+        seen[identity] = quote
+
+
 def _check_added_repair_scope(original, corrected, code, target):
+    if code == "product_set_requires_distinct_roles":
+        before, after = original.model_dump(mode="json"), corrected.model_dump(mode="json")
+        for proposal in (before, after):
+            for task in proposal["new_tasks"]:
+                if task["task_id"] == target:
+                    for item in task["conditions"]:
+                        if item["field"] == "category":
+                            item["value"] = None
+        if before != after:
+            raise ContractViolation("semantic_repair_scope_changed")
+        return
     if code not in {"ungrounded_quote", "recommendation_input_missing"}:
         return
     before, after = original.model_dump(mode="json"), corrected.model_dump(mode="json")
@@ -606,7 +656,7 @@ class UnifiedConsultationService:
         ):
             return proposal
         try:
-            compile_request(proposal, packet.envelope)
+            _check_product_set_roles(proposal, compile_request(proposal, packet.envelope))
         except ContractViolation as exc:
             if (
                 self._interpret is not interpret_semantics
@@ -629,6 +679,7 @@ class UnifiedConsultationService:
                     "conflicting_field_changes",
                     "ungrounded_quote",
                     "recommendation_input_missing",
+                    "product_set_requires_distinct_roles",
                 }
                 or any(c.operation not in {"update", "preserve"} for c in proposal.changes)
             ):
@@ -648,7 +699,7 @@ class UnifiedConsultationService:
             await active()
             if not isinstance(corrected, SemanticProposal):
                 raise ContractViolation("unified_semantic_proposal_required") from exc
-            compile_request(corrected, packet.envelope)
+            _check_product_set_roles(corrected, compile_request(corrected, packet.envelope))
             if (
                 corrected.mode != "tasks"
                 or any(
@@ -1227,7 +1278,9 @@ class UnifiedConsultationService:
                     response.consultation.selected_task_id = None
                     response.consultation.display_selection_required = False
             await active()
-            if any(task.capability != "general" for task in tasks):
+            if proposal.product_set_size is not None:
+                response = render_product_set(response, tasks, results, request.locale)
+            elif any(task.capability != "general" for task in tasks):
                 try:
                     response = await self._compose(
                         packet, response, tuple(results.values()), active, read_data=read_data
