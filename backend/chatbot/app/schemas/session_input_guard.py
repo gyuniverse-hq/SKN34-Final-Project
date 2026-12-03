@@ -33,6 +33,12 @@ class SessionGuardRef(GuardModel):
 class SessionGuardReplacement(GuardModel):
     guard_context: SessionGuardRef
     request_id: UUID
+    replacement_request_id: UUID | None = None
+
+
+class SessionGuardReplacementInput(GuardModel):
+    previous_request_id: UUID
+    previous_text: str = Field(strict=True, min_length=1, max_length=1000, repr=False)
 
 
 class SessionGuardArRef(GuardModel):
@@ -187,6 +193,9 @@ class SessionGuardRequest(GuardModel):
     )
     dispatched_providers: list[Literal["decisions", "moderation"]] = Field(default_factory=list)
     receipt: dict | None = None
+    cancelled_input_fingerprint: Fingerprint | None = Field(
+        default=None, repr=False, exclude_if=lambda value: value is None
+    )
     pending_support_on_hold: StrictBool | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
@@ -211,6 +220,10 @@ class SessionGuardRequest(GuardModel):
             or set(self.dispatch.answered) != {"decisions", "moderation", "qualification"}
         ):
             raise ValueError("Execution failure requires completed Guard inspection")
+        if self.cancelled_input_fingerprint is not None and self.execution_failure != (
+            "consultation_cancelled"
+        ):
+            raise ValueError("Only cancelled normal execution can retain a replacement digest")
         if self.phase != "TERMINAL" and self.pending_support_on_hold is not None:
             raise ValueError("Only terminal responses can carry their display variant")
         if self.dispatch is not None and (

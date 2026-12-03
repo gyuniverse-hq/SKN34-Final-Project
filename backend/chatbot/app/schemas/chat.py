@@ -51,7 +51,12 @@ from app.schemas.owned_look_context import (
     OwnedLookOutcome,
 )
 from app.schemas.product_style_consultation import ProductStyleContext
-from app.schemas.session_input_guard import InputGuardMarker, SessionGuardArRef, SessionGuardRef
+from app.schemas.session_input_guard import (
+    InputGuardMarker,
+    SessionGuardArRef,
+    SessionGuardRef,
+    SessionGuardReplacementInput,
+)
 from app.schemas.skincare_recommendation import SkincareToolInput
 from app.schemas.style_recipe import (
     StyleCandidate,
@@ -318,6 +323,10 @@ class ChatRequest(ApiModel):
     _guard_ar_adjustment: "ArAdjustmentSnapshot | None" = PrivateAttr(default=None)
     guard_context: SessionGuardRef | None = Field(default=None, exclude_if=lambda v: v is None)
     guard_safety_only: StrictBool = Field(default=False, exclude_if=lambda value: not value)
+    guard_replacement: SessionGuardReplacementInput | None = Field(
+        default=None, repr=False, exclude_if=lambda value: value is None
+    )
+    _verified_replacement_text: str | None = PrivateAttr(default=None)
     _native_product_read: NativeProductRead | None = PrivateAttr(default=None)
     _comparison_question: ParentQuestion | None = PrivateAttr(default=None)
     _comparison_followup: bool = PrivateAttr(default=False)
@@ -437,6 +446,17 @@ class ChatRequest(ApiModel):
 
     @model_validator(mode="after")
     def validate_ar_request(self) -> Self:
+        if self.guard_replacement is not None and (
+            self.guard_context is None
+            or self.request_id is None
+            or self.request_id == self.guard_replacement.previous_request_id
+            or self.conversation_id is not None
+            or self.request_type == "ar_command"
+            or self.guard_safety_only
+            or self.ar_context is not None
+            or self.ar_source is not None
+        ):
+            raise ValueError("Replacement text requires a separate nonpersistent Guard request")
         if self.guard_safety_only and (
             self.guard_context is None
             or self.request_id is None

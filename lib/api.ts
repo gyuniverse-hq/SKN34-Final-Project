@@ -284,10 +284,12 @@ export function apiPostChat<T>(
 
 export function apiRequestGuardReplacement(
   requestId: string,
+  replacementRequestId: string,
   guardContext: InputGuardContext,
   expectedUserId: string | null,
 ): Promise<{ status: 'pending' | 'settled' }> {
-  return postChatForOwner('/api/chat/guard-replacement', { requestId, guardContext }, { expectedUserId });
+  return postChatForOwner('/api/chat/guard-replacement',
+    { requestId, replacementRequestId, guardContext }, { expectedUserId });
 }
 
 export async function apiCreateGuardContext(

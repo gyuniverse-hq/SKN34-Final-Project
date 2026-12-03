@@ -507,7 +507,9 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
   const recoveryPending = isRequestRecoveryPending(requestRecovery);
   const isSending = chatPending || statePending;
   const isPending = isSending || recoveryPending || memory.busy;
-  const replacement = useRef<{ requestId: string; generation: number; text: string } | null>(null);
+  const replacement = useRef<{
+    requestId: string; nextId: string; generation: number; text: string; previousText?: string;
+  } | null>(null);
   const canReplace = guardEnabled && chatPending && !conversation.serverId && !!conversation.guardContext &&
     !conversation.guardUnavailable && !statePending && !recoveryPending && !memory.busy;
   const inputPending = isPending && !canReplace;
@@ -706,7 +708,10 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
     if (messages.length && nearBottom.current) scrollRef.current?.scrollToEnd({ animated: true });
   }, [messages.length, structuredGroups.length]);
 
-  const send = async (textToSend = input, retryId?: string, retryCategory?: Category, automatic = false) => {
+  const send = async (
+    textToSend = input, retryId?: string, retryCategory?: Category, automatic = false,
+    successor?: { requestId: string; source?: ChatRequestSnapshot['args']['guardReplacement'] },
+  ) => {
     const text = textToSend.trim();
     if (!text || !owned() || stateBusy.current || memory.busy ||
         isRequestRecoveryPending(currentRoom()?.requestRecovery)) return;
@@ -715,11 +720,21 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
       if (!guardEnabled || retryId || automatic || room.serverId || !room.guardContext ||
           room.guardUnavailable || room.guardContext.expiresAt <= Date.now() / 1000) return;
       const queued = replacement.current;
-      replacement.current = { requestId: room.request, generation: room.generation, text };
-      if (queued?.requestId !== room.request || queued.generation !== room.generation) {
-        // Only the prior response settles the room. An unconfirmed cancellation leaves its draft.
-        void apiRequestGuardReplacement(room.request, room.guardContext, room.userId).catch(() => {});
+      if (queued?.requestId === room.request && queued.generation === room.generation) {
+        queued.text = text;
+        return;
       }
+      const prior = [...room.snapshots.values()].find((item) => item.args.requestId === room.request);
+      let nextId: string;
+      try { nextId = uuid.v4(); }
+      catch { store().setNotice(target, 'chat.session.idUnavailable'); return; }
+      replacement.current = {
+        requestId: room.request, nextId, generation: room.generation, text,
+        previousText: prior?.automatic ? undefined : prior?.args.message,
+      };
+      // Only the prior response settles the room. An unconfirmed cancellation leaves its draft.
+      void apiRequestGuardReplacement(room.request, nextId, room.guardContext, room.userId)
+        .catch(() => {});
       return;
     }
     if (room.guardUnavailable || (room.guardContext && room.guardContext.expiresAt <= Date.now() / 1000)) {
@@ -732,12 +747,12 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
       room = currentRoom()!;
       if (retryId) return;
     }
-    const failedMatch = retryId ?? messages.find((message) => message.role === 'user' &&
+    const failedMatch = successor ? undefined : retryId ?? messages.find((message) => message.role === 'user' &&
       message.failed && message.text === text && room.snapshots.has(message.id))?.id;
     const original = failedMatch ? room.snapshots.get(failedMatch) : undefined;
     if (retryId && !original) return;
     let requestId: string;
-    try { requestId = original?.args.requestId ?? uuid.v4(); }
+    try { requestId = original?.args.requestId ?? successor?.requestId ?? uuid.v4(); }
     catch { store().setNotice(target, 'chat.session.idUnavailable'); return; }
     const lookReference = /이\s*(?:룩|스타일)|\bthis (?:look|style)\b|このルック|这个妆容/i.test(text);
     const shopping = /추천|구매|가격|얼마|비교|성분|향료|recommend|price|compare|ingredient|fragrance|おすすめ|比較|価格|推荐|比较|价格|成分|香料/i.test(text);
@@ -820,6 +835,7 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
           ...(context.session ? { session: { ...context.session } } : {}),
           ...(context.shadeSelections ? { shadeSelections: { ...context.shadeSelections } } : {}) } } : {}),
         ...(!room.serverId && room.guardContext ? { guardContext: { ...room.guardContext } } : {}),
+        ...(successor?.source ? { guardReplacement: successor.source } : {}),
         ...(!styleSearch && screen ? { screenContext: { ...screen } } : {}),
       },
     };
@@ -828,6 +844,7 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
     if (!failedMatch) nearBottom.current = true;
     let recoveryMarker: string | undefined;
     let replacementReady = false;
+    let cancelledForReplacement = false;
     try {
       const wantsMemory = /기억해|\bremember\b|覚えて|记住/i.test(text) &&
         !/기억하지\s*마|기억하지\s*말|(?:do\s+not|don't|never)\s+remember|\b(?:i|we)\s+remember\b|覚えない|不要记住|别记住/i.test(text);
@@ -913,6 +930,7 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
       const api = error instanceof ApiError ? error : undefined;
       if (api?.code === 'consultation_cancelled' && replacement.current?.requestId === ticket.requestId) {
         replacementReady = store().discardReplacedRequest(ticket);
+        cancelledForReplacement = replacementReady;
         return;
       }
       if (recoveryMarker) {
@@ -962,7 +980,12 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
       const queued = replacement.current;
       if (queued?.requestId === ticket.requestId && queued.generation === ticket.generation) {
         replacement.current = null;
-        if (replacementReady && mounted.current && owned()) void send(queued.text);
+        if (replacementReady && mounted.current && owned()) {
+          const source = cancelledForReplacement && queued.previousText
+            ? { previousRequestId: queued.requestId, previousText: queued.previousText }
+            : undefined;
+          void send(queued.text, undefined, undefined, false, { requestId: queued.nextId, source });
+        }
       }
     }
   };

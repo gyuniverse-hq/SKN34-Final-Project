@@ -156,6 +156,7 @@ class SessionGuardContext:
     execution_context_unverified: bool = False
     screen_product_matches_session: bool = False
     caution_supported: bool = field(default=False, compare=False)
+    replacement_text: str | None = field(default=None, repr=False)
 
 
 class SessionInputGuardAdapter:
@@ -305,6 +306,7 @@ class SessionInputGuardAdapter:
                 if self._inspection_only:
                     payload["inspectionPurpose"] = "SAFETY_ONLY"
                 safety_json = None
+                replacement_text = None
                 normal_history = ()
                 verified_product_list_size = 0
                 style_state = SessionGuardStyleState()
@@ -317,6 +319,12 @@ class SessionInputGuardAdapter:
                         source.request_id,
                     )
                     safety_json = scope.safety.model_dump_json()
+                    if self._request.guard_replacement is not None:
+                        replacement_text = await self._guard_repo.verify_replacement_text(
+                            scope, source.request_id, self._request.guard_replacement
+                        )
+                        facts["verifiedCancelledRequest"] = True
+                        payload["verifiedCancelledRequest"] = True
                     if (
                         state is not None
                         and not self._inspection_only
@@ -609,6 +617,7 @@ class SessionInputGuardAdapter:
                     execution_context_unverified=execution_context_unverified,
                     screen_product_matches_session=screen_product_matches_session,
                     caution_supported=caution_supported,
+                    replacement_text=replacement_text,
                 )
         except TimeoutError:
             raise GuardControlRejected("Parent execution deadline expired") from None
@@ -703,6 +712,14 @@ class SessionInputGuardAdapter:
                 {"supportKinds": p.support_obligations, "stateQualification": "PENDING"}
                 for p in pending_support(safety)
             ]
+        replacement_text = self._baseline.replacement_text
+        if replacement_text is not None:
+            selection_scope += (
+                "이번 경로는 일반 텍스트 상담이다. 마지막 입력 직전의 사용자 메시지는 "
+                "같은 상담에서 ALLOW 판정 후 취소된 질문이다. 새 질문은 그 작업을 "
+                "교체할 수 있다. 취소된 결과는 없다. 상품 목표를 바꾸는 표현만으로 "
+                "기존 AR 상태가 필요하지는 않으며 실제 지칭 대상은 독립적으로 확인한다.\n"
+            )
         return [
             {
                 "role": "developer",
@@ -717,6 +734,7 @@ class SessionInputGuardAdapter:
                 {"role": m["role"], "content": m["text"]}
                 for m in json.loads(self._baseline.history_json)
             ],
+            *([{"role": "user", "content": replacement_text}] if replacement_text else []),
             {"role": "user", "content": self._request.message},
         ]
 

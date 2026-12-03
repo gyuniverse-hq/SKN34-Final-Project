@@ -1,6 +1,7 @@
 import { useMutation } from '@tanstack/react-query';
 import { uuid } from 'expo';
 import { ApiError, apiCreateGuardContext, apiPostChat } from '@/lib/api';
+import type { ChatRequestSnapshot } from '@/types/chatConversation';
 import type { RecentChatMessage, BeautyChatContext, ChatResponse, ChatScreenContext, ChatStyleCandidate, ChatStyleContext, ChatStyleCondition } from '@/types';
 
 type ChatLocale = 'en' | 'ko' | 'ja' | 'zh';
@@ -9,7 +10,7 @@ const CHAT_TIMEOUT_MS = 90_000;
 export function useChat({ guardEnabled = false }: { guardEnabled?: boolean } = {}) {
   const mutation = useMutation({
     retry: false,
-    mutationFn: async ({ message, locale, category, chatContext, screenContext, styleContext, styleSearch, excludedStyle, previousStyleCandidates, previousStyleSelection, styleConditions, styleCompare, requestId, expectedUserId, generalMakeup, recentMessages, clarificationId, conversationId, expectedConversationVersion, guardContext, onGuardContext }: {
+    mutationFn: async ({ message, locale, category, chatContext, screenContext, styleContext, styleSearch, excludedStyle, previousStyleCandidates, previousStyleSelection, styleConditions, styleCompare, requestId, expectedUserId, generalMakeup, recentMessages, clarificationId, conversationId, expectedConversationVersion, guardContext, guardReplacement, onGuardContext }: {
       message: string; locale: ChatLocale; category?: 'product' | 'ingredient' | 'style';
       chatContext?: BeautyChatContext;
       screenContext?: ChatScreenContext;
@@ -28,6 +29,7 @@ export function useChat({ guardEnabled = false }: { guardEnabled?: boolean } = {
       conversationId?: string;
       expectedConversationVersion?: number;
       guardContext?: ChatResponse['guardContext'];
+      guardReplacement?: ChatRequestSnapshot['args']['guardReplacement'];
       onGuardContext?: (reference: NonNullable<ChatResponse['guardContext']>) => boolean;
     }) => {
       const started = Date.now();
@@ -45,6 +47,7 @@ export function useChat({ guardEnabled = false }: { guardEnabled?: boolean } = {
       return apiPostChat<ChatResponse>(
         {
           ...(guardContext ? { guardContext } : {}),
+          ...(guardContext && guardReplacement ? { guardReplacement } : {}),
           ...(recentMessages?.length ? { recentMessages } : {}),
           ...(clarificationId ? { clarificationId } : {}),
           message, locale, requestId: requestId ?? uuid.v4(),

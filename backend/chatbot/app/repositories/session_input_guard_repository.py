@@ -710,12 +710,15 @@ class SessionInputGuardRepository:
         except (RedisError, OSError, ValueError) as exc:
             raise ApiError(503, "Guard storage unavailable", "guard_storage_unavailable") from exc
 
-    async def request_replacement(self, owner, reference, request_id):
+    async def request_replacement(self, owner, reference, request_id, replacement_request_id=None):
         """Register intent without changing a safety decision or the active session version."""
         self._available()
         sk = self.scope_key(owner, reference.session_id)
         rk = self.request_key(owner, request_id)
         key = self.replacement_key(owner, reference.session_id, request_id)
+        if replacement_request_id == request_id:
+            raise _conflict()
+        intent = str(replacement_request_id) if replacement_request_id is not None else "1"
         for _ in range(3):
             try:
                 async with self.client.pipeline(transaction=True) as pipe:
@@ -738,10 +741,13 @@ class SessionInputGuardRepository:
                         request_id,
                     ):
                         raise _conflict()
-                    if await pipe.get(key):
+                    pending = await pipe.get(key)
+                    if pending is not None:
+                        if pending != intent:
+                            raise _conflict()
                         return "pending"
                     pipe.multi()
-                    pipe.set(key, "1", exat=scope.expires_at)
+                    pipe.set(key, intent, exat=scope.expires_at)
                     if await pipe.execute() != [True]:
                         raise ApiError(503, "Guard write unconfirmed", "guard_storage_unavailable")
                     return "pending"
@@ -752,6 +758,36 @@ class SessionInputGuardRepository:
                     503, "Guard storage unavailable", "guard_storage_unavailable"
                 ) from exc
         raise _conflict()
+
+    async def verify_replacement_text(self, scope, request_id, replacement):
+        """Read only a digest-bound, owned ALLOW input for the intended successor request."""
+        owner, scope_id = scope.owner_id, scope.session_id
+        previous_id = replacement.previous_request_id
+        try:
+            target = await self.client.get(self.replacement_key(owner, scope_id, previous_id))
+            if target != str(request_id):
+                raise _conflict()
+            raw = await self.client.get(self.request_key(owner, previous_id))
+            if raw is None:
+                raise _conflict()
+            record = SessionGuardRequest.model_validate_json(raw)
+        except (RedisError, OSError, ValueError) as exc:
+            raise ApiError(503, "Guard storage unavailable", "guard_storage_unavailable") from exc
+        if (
+            record.binding.owner_id != owner
+            or record.binding.scope_id != scope_id
+            or record.binding.request_id != previous_id
+            or record.base_version != scope.version
+            or record.expires_at <= int(time.time())
+            or record.phase != "FAILED"
+            or record.execution_failure != "consultation_cancelled"
+            or not hmac.compare_digest(
+                record.cancelled_input_fingerprint or "",
+                sha256(replacement.previous_text.encode()).hexdigest(),
+            )
+        ):
+            raise _conflict()
+        return replacement.previous_text
 
     async def lookup_completed(self, owner, request_id, input_fingerprint, reference):
         """Before context restoration, replay only an authenticated exact-input stored result."""
@@ -1117,6 +1153,8 @@ class SessionInputGuardRepository:
             if record.phase != "DISPATCHED" or record.dispatch != execution.dispatch:
                 raise _conflict()
             record.phase, record.execution_failure = "FAILED", code
+            if code == "consultation_cancelled" and execution.decision == "ALLOW":
+                record.cancelled_input_fingerprint = execution.input_text_fingerprint
             scope.active_request_id = None
             # No successful turn or new history: retain the existing version and expiry.
 

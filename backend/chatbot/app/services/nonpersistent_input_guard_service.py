@@ -101,7 +101,9 @@ async def request_guard_replacement(chat, request, owner):
     owner_id = owner.removeprefix("user:") if owner.startswith("user:") else None
     async with legacy_owner_access(owner_id):
         repo = SessionInputGuardRepository(chat._sessions.client, chat._sessions.ttl_seconds)
-        return await repo.request_replacement(owner, request.guard_context, request.request_id)
+        return await repo.request_replacement(
+            owner, request.guard_context, request.request_id, request.replacement_request_id
+        )
 
 
 async def answer_guarded_session(chat, request, owner):
@@ -245,6 +247,7 @@ async def answer_guarded_session(chat, request, owner):
                     resolution, adapter.reservation, session_source=preflight
                 )
                 prepared = request.model_copy(deep=True)
+                prepared._verified_replacement_text = source.replacement_text
                 prepared.recent_messages = [
                     RecentChatMessage.model_validate(m) for m in json.loads(source.history_json)
                 ]

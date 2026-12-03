@@ -167,13 +167,17 @@ it('sends a Guard replacement while the prior answer is pending and discards the
   await act(async () => input().props.onChangeText('아니, 치크로 바꿔줘'));
   await act(async () => send());
   const [first] = mockMutateAsync.mock.calls;
-  expect(replaceRequest).toHaveBeenCalledWith(first[0].requestId, ref, null);
+  expect(replaceRequest).toHaveBeenCalledWith(first[0].requestId, expect.any(String), ref, null);
   expect(mockMutateAsync).toHaveBeenCalledTimes(1);
   await act(async () => cancel(new ApiError('cancelled', 503, 'consultation_cancelled')));
   expect(mockMutateAsync).toHaveBeenCalledTimes(2);
   const second = mockMutateAsync.mock.calls[1][0];
-  expect(second).toMatchObject({ message: '아니, 치크로 바꿔줘', guardContext: ref });
+  expect(second).toMatchObject({
+    message: '아니, 치크로 바꿔줘', guardContext: ref,
+    guardReplacement: { previousRequestId: first[0].requestId, previousText: '립 제품 추천해줘' },
+  });
   expect(second.requestId).not.toBe(first[0].requestId);
+  expect(second.requestId).toBe(replaceRequest.mock.calls[0][1]);
   const output = JSON.stringify(view.toJSON());
   expect(output).toContain('치크 추천 결과');
   expect(output).not.toContain('립 제품 추천해줘');

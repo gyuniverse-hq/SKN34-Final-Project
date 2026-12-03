@@ -254,7 +254,7 @@ async def test_guard_precedes_unified_and_replays(safety_only, commit_at, monkey
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("stage", ["execution", "inspection", "normal-commit"])
+@pytest.mark.parametrize("stage", ["execution", "inspection", "early-allow", "normal-commit"])
 async def test_replacement_keeps_safety_results_and_fences_normal_commits(stage, monkeypatch):
     owner = "guest:replacement"
     terminal = stage == "inspection"
@@ -281,16 +281,22 @@ async def test_replacement_keeps_safety_results_and_fences_normal_commits(stage,
     events = []
     scripted = scripted_provider(events)
     terminal_provider = scripted_provider(events, service_scope="out_of_scope")
+    observed_inputs = []
+    planner_inputs = []
 
     async def provider(request):
         first = not release.is_set()
         payload = json.loads(request.content)
-        if terminal and first and len(payload.get("questions", [])) == 8:
+        main = len(payload.get("questions", [])) == 8
+        if main and not first:
+            observed_inputs.append([item["content"] for item in payload["input"]])
+        if first and main and stage in {"inspection", "early-allow"}:
             started.set()
             await release.wait()
         return await (terminal_provider if terminal and first else scripted)(request)
 
     async def downstream(req, principal, **kwargs):
+        planner_inputs.append(req)
         if stage == "execution" and not started.is_set():
             started.set()
             await release.wait()
@@ -332,8 +338,10 @@ async def test_replacement_keeps_safety_results_and_fences_normal_commits(stage,
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as http:
             work = asyncio.create_task(chat.answer(request, owner))
+            replacement_id = uuid4()
             body = {
                 "requestId": str(request.request_id),
+                "replacementRequestId": str(replacement_id),
                 "guardContext": scope.model_dump(mode="json", by_alias=True),
             }
             try:
@@ -362,18 +370,55 @@ async def test_replacement_keeps_safety_results_and_fences_normal_commits(stage,
             assert await redis.get(sessions.request_key(owner, request.request_id)) is None
             settled = await http.post("/api/chat/guard-replacement", json=body)
             assert settled.status_code == 200 and settled.json() == {"status": "settled"}
-            result = await chat.answer(
-                request.model_copy(
-                    update={
-                        "message": "아니, 치크로 바꿔줘",
-                        "request_id": uuid4(),
-                        "guard_context": reference,
-                    }
-                ),
-                owner,
-            )
-            assert result.input_guard.decision == "ALLOW"
-            assert result.guard_context.version == reference.version + 1
+            if stage == "early-allow":
+                assert planner_inputs == []
+            replacement_text = {
+                "previousRequestId": str(request.request_id),
+                "previousText": request.message,
+            }
+            followup = {
+                "message": "아니, 치크로 바꿔줘",
+                "locale": "ko",
+                "requestId": str(replacement_id),
+                "guardContext": reference.model_dump(mode="json", by_alias=True),
+            }
+            if not terminal:
+                for bad_source in (
+                    {"requestId": str(uuid4()), "guardReplacement": replacement_text},
+                    {"guardReplacement": {**replacement_text, "previousText": "tampered"}},
+                ):
+                    rejected = await http.post("/api/chat", json={**followup, **bad_source})
+                    assert rejected.status_code == 409
+                    assert events == before
+                followup["guardReplacement"] = replacement_text
+            result = await http.post("/api/chat", json=followup)
+            assert result.status_code == 200, result.text
+            assert result.json()["inputGuard"]["decision"] == "ALLOW"
+            assert result.json()["guardContext"]["version"] == reference.version + 1
+            assert len(observed_inputs) == 1
+            if terminal:
+                assert request.message not in observed_inputs[0]
+                assert planner_inputs[-1]._verified_replacement_text is None
+            else:
+                assert observed_inputs[0][-2:] == [request.message, followup["message"]]
+                assert planner_inputs[-1]._verified_replacement_text == request.message
+                assert request.message not in " ".join(
+                    item.text for item in planner_inputs[-1].recent_messages
+                )
+                assert all(request.message not in str(value) for value in redis.rows.values())
+                before_replay = list(events)
+                replay = await http.post("/api/chat", json=followup)
+                assert replay.json() == result.json()
+                assert events == before_replay
+                wrong_replay = {
+                    **followup,
+                    "guardReplacement": {
+                        **replacement_text,
+                        "previousText": "tampered",
+                    },
+                }
+                assert (await http.post("/api/chat", json=wrong_replay)).status_code == 409
+                assert events == before_replay
 
 
 @pytest.mark.anyio
