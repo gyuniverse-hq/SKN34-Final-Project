@@ -67,7 +67,12 @@ def guard_response(
                 and pending_support(parse_guard_safety_state(json.loads(safety_json)))
             )
         )
-        answer = text["unavailable_held" if held else "unavailable_retry"]
+        if held:
+            answer = text["unavailable_held"]
+        elif getattr(receipt, "missing_product_reference_hint", False):
+            answer = text["clarify_product"]
+        else:
+            answer = text["unavailable_retry"]
     else:
         raise GuardControlRejected("Normal execution cannot use a terminal response")
     return ChatResponse(

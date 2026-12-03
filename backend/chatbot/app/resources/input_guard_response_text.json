@@ -9,6 +9,7 @@
     "redirect": "뷰티와 관련된 정보나 VISHUE 서비스 이용에 관해 도와드릴 수 있어요. 상담하고 싶은 뷰티 질문을 알려주세요.",
     "clarify_safety": "안전하게 안내하려면 앞서 말씀하신 반응의 현재 상태를 더 확인해야 해요. 현재 상태를 알려주세요.",
     "clarify_reference": "어떤 제품·이전 결과를 뜻하는지, 또는 이번에 상담할 뷰티 요청을 구체적으로 알려주세요.",
+    "clarify_product": "어느 브랜드나 상품을 기준으로 찾아볼까요?",
     "unavailable_held": "앞선 안전 관련 내용의 확인이 남아 있어 이 대화의 일반 추천과 AR 적용은 보류하고 있어요. 이것이 현재 위험을 확정한 뜻은 아니에요.",
     "unavailable_retry": "요청의 안전성을 충분히 확인하지 못해 이번 상담은 진행하지 못했어요. 잠시 후 다시 시도해 주세요."
   },
@@ -22,6 +23,7 @@
     "redirect": "I can help with beauty information and using VISHUE. What beauty question would you like help with?",
     "clarify_safety": "To respond safely, I need to know the current status of the reaction you mentioned. How are you doing now?",
     "clarify_reference": "Which product or earlier result do you mean, or what beauty question would you like help with this time?",
+    "clarify_product": "Which brand or product should I use as the starting point?",
     "unavailable_held": "An earlier safety concern still needs clarification, so recommendations and AR application are on hold in this conversation. This does not establish that you are currently at risk.",
     "unavailable_retry": "I couldn’t complete the safety check for this request. Please try again shortly."
   },
@@ -35,6 +37,7 @@
     "redirect": "美容に関する情報やVISHUEの使い方をご案内できます。相談したい美容の質問をお聞かせください。",
     "clarify_safety": "安全にご案内するため、先ほどの反応が今どうなっているかを確認する必要があります。現在の状態を教えてください。",
     "clarify_reference": "どの製品や以前の結果を指しているか、または今回の美容相談の内容を具体的に教えてください。",
+    "clarify_product": "どのブランドや商品を基準に探しましょうか？",
     "unavailable_held": "先ほどの安全に関する内容を確認する必要があるため、この会話でのおすすめやARでの適用は保留しています。現在の危険が確定したわけではありません。",
     "unavailable_retry": "このリクエストの安全確認を完了できませんでした。少し時間をおいて、もう一度お試しください。"
   },
@@ -48,6 +51,7 @@
     "redirect": "我可以提供美容信息并帮助你使用VISHUE。你想咨询什么美容问题？",
     "clarify_safety": "为了安全回应，我需要了解你之前提到的反应现在怎么样了。请告诉我你的当前状况。",
     "clarify_reference": "请说明你指的是哪款产品、之前的哪项结果，或这次具体想咨询什么美容问题。",
+    "clarify_product": "你想以哪个品牌或商品为参考来查找？",
     "unavailable_held": "之前的安全问题仍需确认，因此本次对话暂缓推荐产品和AR试用。这并不代表已确认你目前有危险。",
     "unavailable_retry": "我未能完成对此请求的安全检查。请稍后重试。"
   }

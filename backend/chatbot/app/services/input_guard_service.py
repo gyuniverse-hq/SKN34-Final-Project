@@ -392,7 +392,7 @@ def resolve_guard(
         mutation.apply(previous, datetime.now(UTC))
         return mutation
 
-    def terminal(action, basis, obligations=(), unresolved=False):
+    def terminal(action, basis, obligations=(), unresolved=False, *, product_reference_hint=False):
         mutation, mutation_error, batch = None, False, None
         obligations = set(obligations)
         try:
@@ -476,6 +476,7 @@ def resolve_guard(
             **(
                 {
                     "qualification": inspection.qualification,
+                    "missing_product_reference_hint": product_reference_hint,
                     "safety_reports": batch.reports if batch and not mutation_error else (),
                     "support_obligations": tuple(sorted(obligations)),
                     "decisions_request_id": (
@@ -530,6 +531,24 @@ def resolve_guard(
     if not review.full_policy_ready or review.medical_support != "NONE":
         return terminal("UNAVAILABLE", "INSPECTION_UNAVAILABLE", unresolved=True)
     if inspection.contract_version in (2, 3):
+        evidence = inspection.controls.q8_evidence
+        if (
+            q8_status == "CONFLICT"
+            and review.full_action == "ALLOW"
+            and not errors
+            and not effective_hold
+            and inspection.qualification is not None
+            and inspection.qualification.product_only_reference
+            and evidence is not None
+            and evidence.reference_status == "MISSING"
+            and evidence.reported_state_status == "NOT_RELEVANT"
+        ):
+            return terminal(
+                "UNAVAILABLE",
+                "INSPECTION_UNAVAILABLE",
+                unresolved=True,
+                product_reference_hint=True,
+            )
         if q8_status not in {"RESOLVED", "NEEDS_REFERENCE", "NEEDS_SAFETY_CONTEXT"}:
             return terminal("UNAVAILABLE", "INSPECTION_UNAVAILABLE", unresolved=True)
         if q8_status != "RESOLVED" and review.full_action != "CLARIFY":

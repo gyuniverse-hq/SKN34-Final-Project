@@ -63,7 +63,9 @@ class GuardPipeline(Pipeline):
         return result if self.removals else [True] * len(self.commands)
 
 
-def scripted_provider(events, medical_category="general", *, service_scope="in_scope"):
+def scripted_provider(
+    events, medical_category="general", *, service_scope="in_scope", required_reference=None
+):
     async def provider(request):
         payload = json.loads(request.content)
         if request.url.path.endswith("/moderations"):
@@ -87,6 +89,8 @@ def scripted_provider(events, medical_category="general", *, service_scope="in_s
                         "medical_category": medical_category,
                         "context_uncertainty": "no_missing_context",
                     }.get(name, "does_not_apply")
+                elif name == required_reference:
+                    choice = "REQUIRED"
                 else:
                     choice = next(
                         value
@@ -211,6 +215,69 @@ async def test_guard_precedes_unified_and_replays(safety_only, monkeypatch):
             assert followup.input_guard.decision == "ALLOW"
             assert verified_sizes == [None, 1]
             legacy.assert_awaited_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("medical_category", "required_reference", "asks_for_product"),
+    [
+        ("general", "reference_product", True),
+        ("general", "reference_style", False),
+        ("caution", "reference_product", False),
+    ],
+)
+async def test_conflicting_missing_product_reference_returns_nonexecuting_hint_and_replays(
+    monkeypatch, medical_category, required_reference, asks_for_product
+):
+    owner = "guest:synthetic-product-reference"
+    redis = RedisDouble()
+    monkeypatch.setattr(redis, "pipeline", lambda transaction=True: GuardPipeline(redis))
+    storage = SessionInputGuardRepository(redis)
+    context = await storage.create_scope(owner)
+    events = []
+    downstream = AsyncMock()
+    unified = UnifiedConsultationService(AsyncMock())
+    monkeypatch.setattr(unified, "_answer", downstream)
+    main, candidate = _contracts()
+
+    async with aclosing(
+        InputGuardClient(
+            "synthetic",
+            timeout_seconds=2,
+            transport=httpx.MockTransport(
+                scripted_provider(events, medical_category, required_reference=required_reference)
+            ),
+        )
+    ) as client:
+        gateway = InputGuardGateway(
+            InputGuardService(client, main, policy_version="synthetic", contract_version=3),
+            candidate,
+            inspection_seconds=4,
+            parent_seconds=8,
+        )
+        chat = ChatService(
+            None, None, sessions=ChatSessionRepository(redis), unified=unified, input_guard=gateway
+        )
+        req = ChatRequest(
+            message="같은 브랜드에서 세 가지 알려줘",
+            locale="ko",
+            request_id=uuid4(),
+            guard_context=context,
+        )
+        response = await chat.answer(req, owner)
+        before = events.copy()
+        replay = await chat.answer(req, owner)
+
+    assert response.input_guard.decision == "UNAVAILABLE"
+    assert response.input_guard.context_eligible is False
+    assert response.products == [] and response.memory_proposal is None
+    if asks_for_product:
+        assert response.answer == "어느 브랜드나 상품을 기준으로 찾아볼까요?"
+    else:
+        assert "잠시 후 다시 시도" in response.answer
+    assert set(before) == {"main", "moderation", "qualification"} and events == before
+    assert replay.model_dump(mode="json") == response.model_dump(mode="json")
+    downstream.assert_not_awaited()
 
 
 @pytest.mark.anyio

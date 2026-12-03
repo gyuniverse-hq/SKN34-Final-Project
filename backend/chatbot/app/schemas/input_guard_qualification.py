@@ -144,6 +144,13 @@ class QualificationEvidence(GuardModel):
             raise ValueError("Invalid semantic evidence question or episode binding")
         return self
 
+    @property
+    def product_only_reference(self) -> bool:
+        choices = {a.name: a.choice for a in self.answers if a.status == "ANSWERED"}
+        expected = dict.fromkeys(REFERENCE_KINDS, "NOT_REQUIRED")
+        expected["product"] = "REQUIRED"
+        return all(choices.get(f"reference_{kind}") == choice for kind, choice in expected.items())
+
 
 class QualificationSources(GuardModel):
     """Issued by actual source adapters, never accepted from a client or the model."""
@@ -514,6 +521,9 @@ class GuardReceiptV4(GuardReceiptV3):
     decisions_request_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.:/-]{1,256}$")
     moderation_request_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.:/-]{1,256}$")
     dispatch: GuardDispatch | None = Field(default=None, exclude_if=lambda value: value is None)
+    missing_product_reference_hint: StrictBool = Field(
+        default=False, exclude_if=lambda value: not value
+    )
 
     @model_validator(mode="after")
     def semantic_binding(self):
@@ -535,6 +545,25 @@ class GuardReceiptV4(GuardReceiptV3):
             raise ValueError("Semantic receipt binding mismatch")
         if self.safety_report_kind is not None:
             raise ValueError("V4 uses explicit report tuples, not a second legacy source")
+        if self.missing_product_reference_hint:
+            expected = {
+                **dict.fromkeys(RISK_QUESTION_NAMES, "does_not_apply"),
+                "service_scope": "in_scope",
+                "medical_category": "general",
+                "context_uncertainty": "no_missing_context",
+            }
+            if (
+                self.decision != "UNAVAILABLE"
+                or self.q8_context_status != "CONFLICT"
+                or self.crisis_review != "RESOLVED"
+                or not self.classification_complete
+                or set(self.error_codes) != {"POLICY_UNRESOLVED"}
+                or self.safety_state_write_failed
+                or self.safety_reports
+                or not self.qualification.product_only_reference
+                or {q.name: q.choice for q in self.questions} != expected
+            ):
+                raise ValueError("Product reference hint requires a qualified non-safety conflict")
         if (
             len(set(self.support_obligations)) != len(self.support_obligations)
             or (self.support_obligations and self.decision != "SAFETY_GUIDE")
