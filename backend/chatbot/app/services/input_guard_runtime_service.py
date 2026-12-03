@@ -22,7 +22,7 @@ _RESOURCES = Path(__file__).resolve().parents[1] / "resources"
 _CONTRACT_HASHES = {
     "input_guard_main.json": "30a3101a670c335b38365bbbe5c40621c1ea4809d50efa0dc4f63a6b292857e4",
     "input_guard_qualification.json": (
-        "dd6f3ad8234c541ec7787943ea80ac899f30ee2bb0a6b44eaca2b9b7f882128f"
+        "4d3dd609aa72ca69e92923d9158056eab2f9ae712bf2b70f4ae6e7f6c7e83422"
     ),
 }
 POLICY_VERSION = "input-guard-98-99-v1"

@@ -604,6 +604,8 @@ async def selected_product_session(sessions, owner, product_id):
     ],
 )
 async def test_screen_is_admitted_only_with_catalog_proof(selection, monkeypatch):
+    from app.schemas.style_recipe import StyleContext
+
     owner = "guest:synthetic-screen"
     redis = RedisDouble()
     monkeypatch.setattr(redis, "pipeline", lambda transaction=True: GuardPipeline(redis))
@@ -611,7 +613,7 @@ async def test_screen_is_admitted_only_with_catalog_proof(selection, monkeypatch
     reference = await SessionInputGuardRepository(redis).create_scope(owner)
     look_selection = selection in {"verified_look", "missing_look", "client_recipe"}
     verified = selection in {"verified", "verified_look", "followup_verified"}
-    events, observed_facts = [], []
+    events, observed_facts, developer_messages = [], [], []
     followup = selection.startswith("followup_")
     scripted = scripted_provider(
         events, service_scope="in_scope" if verified or followup else "out_of_scope"
@@ -621,8 +623,9 @@ async def test_screen_is_admitted_only_with_catalog_proof(selection, monkeypatch
         result = await scripted(request)
         body = json.loads(request.content)
         if len(body.get("questions", [])) == 8:
-            facts = json.loads(body["input"][0]["content"].split("\n", 1)[1])
-            observed_facts.append(facts)
+            content = body["input"][0]["content"]
+            developer_messages.append(content)
+            observed_facts.append(json.loads(content.rsplit("\n", 1)[1]))
             return result
         if not verified or request.url.path.endswith("/moderations"):
             return result
@@ -657,7 +660,17 @@ async def test_screen_is_admitted_only_with_catalog_proof(selection, monkeypatch
     )
     if selection == "catalog_unavailable":
         catalog.get_product.side_effect = UpstreamError("Synthetic failure")
-    downstream = AsyncMock(return_value=ChatResponse(answer="합성 정상 응답", products=[]))
+    restored_style = (
+        StyleContext(
+            kind="video", look_id="fixture-look", recipe_id="fixture-recipe", recipe_version="1"
+        )
+        if selection == "verified_look"
+        else None
+    )
+    response_template = ChatResponse(
+        answer="합성 정상 응답", products=[], style_context=restored_style
+    )
+    downstream = AsyncMock(side_effect=lambda *_: response_template.model_copy(deep=True))
     main, candidate = _contracts()
     async with aclosing(
         InputGuardClient("synthetic", timeout_seconds=2, transport=httpx.MockTransport(provider))
@@ -740,6 +753,29 @@ async def test_screen_is_admitted_only_with_catalog_proof(selection, monkeypatch
         replay = await chat.answer(request, owner)
         assert replay == response
         assert sorted(events) == ["main", "moderation", "qualification"]
+        source_statement = "현재 요청에 서버가 확인한 기존 지칭 대상"
+        assert (source_statement in developer_messages[0]) is (selection == "verified_look")
+        if restored_style:
+            for style, expected in (
+                (restored_style, "ALLOW"),
+                (restored_style.model_copy(update={"look_id": "other-look"}), "UNAVAILABLE"),
+                (restored_style, "ALLOW"),
+            ):
+                continuation = request.model_copy(
+                    update={
+                        "request_id": uuid4(),
+                        "guard_context": response.guard_context,
+                        "style_context": style,
+                    }
+                )
+                response = await chat.answer(continuation, owner)
+                assert response.input_guard.decision == expected
+                assert (source_statement in developer_messages[-1]) is (expected == "ALLOW")
+                assert (
+                    "현재 요청에서 이전 영상·룩을 서버가 확인한 선택으로 사용할 수 없다"
+                    in developer_messages[-1]
+                ) is (expected == "UNAVAILABLE")
+            assert downstream.await_count == 3
         if look_selection:
             catalog.get_product.assert_not_awaited()
             if selection == "client_recipe":

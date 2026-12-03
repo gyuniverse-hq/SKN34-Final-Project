@@ -1074,11 +1074,23 @@ async def test_enabled_factory_keeps_ar_on_its_protected_entry(monkeypatch):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "operation,focus,needle",
+    "operation,focus,needle,trusted",
     [
-        ("guide", {"operation": "guide"}, "아이섀도"),
-        ("registered_products", {"operation": "registered_products"}, "Listed only"),
-        ("registered_products", {"operation": "registered_products", "zone": "lip"}, "Listed only"),
+        ("guide", {"operation": "guide"}, "아이섀도", False),
+        ("registered_products", {"operation": "registered_products"}, "Listed only", False),
+        ("registered_products", {"operation": "registered_products"}, "Listed only", True),
+        (
+            "registered_products",
+            {"operation": "registered_products", "zone": "lip"},
+            "Listed only",
+            False,
+        ),
+        (
+            "registered_products",
+            {"operation": "registered_products", "zone": "lip"},
+            "Listed only",
+            True,
+        ),
         (
             "advice",
             {
@@ -1088,11 +1100,13 @@ async def test_enabled_factory_keeps_ar_on_its_protected_entry(monkeypatch):
                 "allow_general": True,
             },
             "바깥쪽",
+            False,
         ),
         (
             "advice",
             {"operation": "advice", "zone": "blush", "advice_kind": "tool", "allow_general": True},
             "브러시",
+            False,
         ),
     ],
 )
@@ -1101,8 +1115,9 @@ async def test_style_request_uses_actual_factory_and_delivers_the_requested_spec
     operation,
     focus,
     needle,
+    trusted,
 ):
-    from tests.test_style_recipe import StyleCatalog
+    from tests.test_style_recipe import StyleCatalog, video
 
     model = Model(
         SemanticProposal(
@@ -1119,7 +1134,10 @@ async def test_style_request_uses_actual_factory_and_delivers_the_requested_spec
             ),
         )
     )
-    app = application(monkeypatch, model, StyleCatalog())
+    look = video()
+    if trusted:
+        look.id = "-sEFzOlm5xg"
+    app = application(monkeypatch, model, StyleCatalog(look))
     monkeypatch.setattr(ChatService, "_answer", AsyncMock(side_effect=AssertionError("legacy")))
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -1131,14 +1149,14 @@ async def test_style_request_uses_actual_factory_and_delivers_the_requested_spec
                 "message": "fixture",
                 "locale": "ko",
                 "requestType": "style_consultation",
-                "styleContext": {"kind": "video", "lookId": "ST-A", "currentStep": 1},
+                "styleContext": {"kind": "video", "lookId": look.id, "currentStep": 1},
             },
         )
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["styleRecipe"]["lookId"] == "ST-A"
+    assert body["styleRecipe"]["lookId"] == look.id
     assert body["styleContext"]["currentStep"] == 1
-    if operation == "registered_products":
+    if operation == "registered_products" and trusted:
         assert len(model.calls) == 2
         material = json.loads(model.calls[1][1]["content"])
         data = material["reads"][0]["data"]
@@ -1151,6 +1169,16 @@ async def test_style_request_uses_actual_factory_and_delivers_the_requested_spec
             assert all(p["zone"] == focus["zone"] for p in data["style_recipe"]["products"])
         else:
             assert len(data["style_recipe"]["products"]) == 3
+    elif operation == "registered_products":
+        assert len(model.calls) == 1
+        assert body["styleRecipe"]["productUsageTrusted"] is False
+        assert "실제 사용 여부는 확인되지" in body["answer"]
+        assert needle in body["answer"]
+        products = body["styleRecipe"]["products"]
+        if focus.get("zone"):
+            assert len(products) == 1 and products[0]["zone"] == focus["zone"]
+        else:
+            assert len(products) == 3
     else:
         assert len(model.calls) == 1
         assert needle in body["answer"]

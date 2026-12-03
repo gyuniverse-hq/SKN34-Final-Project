@@ -653,12 +653,21 @@ async def compose_final_response(packet, response, results, check_active, *, rea
         recipe = specialist.payload.style_recipe if specialist.payload is not None else None
         if (
             specialist.capability == "style"
-            and specialist.operation in {"advice", "guide", "step"}
             and recipe is not None
-            and recipe.basis == "video_metadata"
-            and not recipe.video_analyzed
+            and (
+                (
+                    specialist.operation in {"advice", "guide", "step"}
+                    and recipe.basis == "video_metadata"
+                    and not recipe.video_analyzed
+                )
+                or (
+                    specialist.operation == "registered_products"
+                    and recipe.kind == "video"
+                    and not recipe.product_usage_trusted
+                )
+            )
         ):
-            # Preserve the specialist's distinction between general advice and video evidence.
+            # Preserve the specialist's distinction between registered data and video evidence.
             await check_active()
             return response
 
