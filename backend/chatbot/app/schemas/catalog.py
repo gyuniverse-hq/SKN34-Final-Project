@@ -57,6 +57,7 @@ class CatalogProduct(_CatalogModel):
     texture: str | None
     price_krw: int = Field(alias="priceKRW", strict=True)
     price_evidence: str | None = None
+    volume: str | None = Field(default=None, exclude_if=lambda value: value is None)
     description: str
     key_ingredients: list[str]
     tags: list[str]

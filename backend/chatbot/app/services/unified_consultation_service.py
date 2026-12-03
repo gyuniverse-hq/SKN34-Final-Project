@@ -12,7 +12,7 @@ from pydantic import TypeAdapter, ValidationError
 from app.core.config import get_settings
 from app.core.errors import ApiError
 from app.core.request_budget import BudgetExceeded, BudgetSnapshot, RequestBudget
-from app.schemas.chat import ChatRequest, ChatResponse, NativeProductRead
+from app.schemas.chat import BeautyFilters, ChatRequest, ChatResponse, NativeProductRead
 from app.schemas.consultation_execution import (
     ExecutionAuthority,
     MemorySelection,
@@ -22,6 +22,7 @@ from app.schemas.consultation_request import (
     Condition,
     ConditionField,
     RequestEnvelope,
+    SelectedReference,
     SemanticProposal,
     TaskDelta,
     normalize_condition_value,
@@ -73,6 +74,7 @@ from app.services.unified_response_service import (
     FinalResponseUnavailable,
     compose_final_response,
     partial_read_fallback,
+    render_registered_shade_family,
 )
 
 # This prompt is used only by the explicitly injected UNIFIED arm; legacy prompts are unchanged.
@@ -117,6 +119,14 @@ changes. The server keeps the original task and conditions, resolves actual Cata
 and requests clarification if multiple alternatives remain. Do not invent shade/option IDs
 or answer a different-shade fact without a fresh specialist read.
 Direct answers cannot claim product/option facts, private memory, AR execution or saved state.
+For price plus volume or other details of one product, use one product/detail task, not
+separate price and detail tasks. An explicit name without a selected reference can be resolved
+by the server: give product_requirement.name_term with the exact full brand-and-product name
+and quote that exact span. Do not supply a model-invented reference. For facts or shade lists
+about a verified selected product, use its selected reference and product/detail.
+If the user asks for a particular shade family of one product, set detail_shade_family
+to that family on a single new product/detail task. This includes questions about both
+the total number of shades and which shades are in the requested family.
 Otherwise choose tasks: distinguish capability from operation, references from result ordinals,
 and task withdrawal from requirement changes. Preserve all unchanged required conditions.
 For an existing canonical task, use versioned changes and retain every unchanged condition.
@@ -345,6 +355,7 @@ class UnifiedRequest:
     )
     style_context: StyleContext | None = field(default=None, repr=False)
     resolve_selection: Callable | None = field(default=None, repr=False)
+    resolve_named_product: Callable | None = field(default=None, repr=False)
     owned_context: OwnedLookContext | None = field(default=None, repr=False)
     semantic_repair: dict | None = field(default=None, repr=False)
 
@@ -385,6 +396,48 @@ def _without_quotes(value):
     if isinstance(value, list):
         return [_without_quotes(item) for item in value]
     return value
+
+
+def _named_product_target(proposal, packet):
+    request = packet.envelope.request
+    if (
+        packet.resolve_named_product is None
+        or packet.envelope.state.selected is not None
+        or request._server_consultation_state is not None
+        or proposal.changes
+        or proposal.question_changes
+        or proposal.product_set_size is not None
+        or not 1 <= len(proposal.new_tasks) <= 2
+    ):
+        return None
+    names = set()
+    for task in proposal.new_tasks:
+        if (
+            task.capability != "product"
+            or task.operation not in {"detail", "price"}
+            or (task.capability, task.operation) not in packet.authority.allowed_reads
+            or task.references
+            or task.depends_on
+            or task.memory_needs
+            or task.unresolved_requirements
+            or any(quote not in request.message for quote in task.source_quotes)
+            or any(
+                c.action != "set"
+                or c.field not in {"product_requirement", "category", "price_basis"}
+                or c.quote not in request.message
+                for c in task.conditions
+            )
+        ):
+            return None
+        matches = [c for c in task.conditions if c.field == "product_requirement"]
+        if len(matches) != 1:
+            return None
+        c = matches[0]
+        value = ProductRequirement.model_validate(c.value)
+        if value.name_term != c.quote:
+            return None
+        names.add(c.quote)
+    return next(iter(names)) if len(names) == 1 else None
 
 
 def _check_product_set_roles(proposal, decision):
@@ -644,11 +697,13 @@ class UnifiedConsultationService:
                 UnifiedEvent(phase, task_id, outcome, code, packet.budget.snapshot(), result)
             )
 
-    async def _checked_interpretation(self, packet, active):
+    async def _checked_interpretation(self, packet, active, *, allow_name_lookup=False):
         proposal = await self._interpret(packet, active)
         await active()
         if not isinstance(proposal, SemanticProposal):
             raise ContractViolation("unified_semantic_proposal_required")
+        if allow_name_lookup and _named_product_target(proposal, packet):
+            return proposal
         # Selection resolution has its own guarded reads; never replay that path here.
         if any(c.selection_change is not None for c in proposal.changes) or any(
             q.operation == "answer" and q.input_key == "selection"
@@ -909,7 +964,35 @@ class UnifiedConsultationService:
                 return project_read_response(request, response)
 
             await active()
-            proposal = await self._checked_interpretation(packet, active)
+            proposal = await self._checked_interpretation(
+                packet, active, allow_name_lookup=pending is None
+            )
+            named_target = _named_product_target(proposal, packet) if pending is None else None
+            named_selection = None
+            if named_target is not None:
+                named_selection = await packet.resolve_named_product(named_target)
+                await active()
+                if named_selection is None:
+                    text = {
+                        "ko": "상품을 하나로 확인하지 못했어요. 브랜드와 상품명을 알려주세요.",
+                        "en": "I couldn't identify one product. What is its exact brand and name?",
+                        "ja": "商品を特定できませんでした。ブランド名と商品名を教えてください。",
+                        "zh": "我无法确定具体是哪一款。请告诉我准确的品牌和商品名称。",
+                    }[request.locale]
+                    return ChatResponse(answer=text, products=[], result_type="clarification")
+                state = execution_envelope.state.model_copy(
+                    update={"selected": named_selection, "selection_revision": 1}
+                )
+                execution_envelope = RequestEnvelope(request, state)
+                reference = SelectedReference(target="product", revision=1)
+                proposal = proposal.model_copy(
+                    update={
+                        "new_tasks": tuple(
+                            t.model_copy(update={"references": (reference,)})
+                            for t in proposal.new_tasks
+                        )
+                    }
+                )
             if any(c.selection_change is not None for c in proposal.changes):
                 if packet.resolve_selection is None:
                     raise ContractViolation("unsupported_selection_change")
@@ -1280,6 +1363,13 @@ class UnifiedConsultationService:
             await active()
             if proposal.product_set_size is not None:
                 response = render_product_set(response, tasks, results, request.locale)
+            elif proposal.detail_shade_family is not None:
+                response = render_registered_shade_family(
+                    response,
+                    proposal.detail_shade_family,
+                    read_data.get(tasks[0].task_id, {}),
+                    request.locale,
+                )
             elif any(task.capability != "general" for task in tasks):
                 try:
                     response = await self._compose(
@@ -1291,6 +1381,25 @@ class UnifiedConsultationService:
                     response = partial_read_fallback(response)
                     self._event(packet, "final_answer", outcome="fallback", code=str(exc))
             await active()
+            if named_selection is not None and any(
+                p.id == named_selection.product_id for p in response.products
+            ):
+                selected_context = next(
+                    (
+                        ctx
+                        for r in results.values()
+                        if (ctx := r.result.payload.chat_context) is not None
+                        and named_selection.product_id in ctx.candidate_ids
+                    ),
+                    None,
+                )
+                if selected_context is not None:
+                    response.chat_context = selected_context.model_copy(
+                        update={
+                            "selected_product_id": named_selection.product_id,
+                            "filters": BeautyFilters(),
+                        }
+                    )
             if (
                 response.chat_context is None
                 and request._server_consultation_state is None

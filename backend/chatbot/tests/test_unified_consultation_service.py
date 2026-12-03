@@ -443,6 +443,85 @@ async def test_product_set_with_duplicate_role_is_rejected_before_catalog_reads(
     assert len(model.calls) == 2
 
 
+@pytest.mark.parametrize("resolved", [True, False])
+async def test_named_product_detail_uses_only_server_resolved_catalog_identity(resolved):
+    from app.schemas.supervisor import ScreenContext
+
+    name = "브랜드 치크밤"
+    request_data = request().model_copy(update={"message": f"{name} 가격과 용량을 알려줘"})
+    model = SemanticModel(
+        proposed(
+            task(
+                "product",
+                "detail",
+                "T1",
+                conditions=(
+                    ConditionDelta(
+                        field="product_requirement",
+                        action="set",
+                        value={"name_term": name},
+                        quote=name,
+                    ),
+                ),
+            ).model_copy(update={"source_quotes": (name,)})
+        )
+    )
+    catalog = AsyncMock()
+    catalog.get_product.return_value = product("confirmed", 12000)
+    catalog.get_product.return_value.volume = "3.5 g"
+    resolver = AsyncMock(return_value=ScreenContext(product_id="confirmed") if resolved else None)
+    service, events, _ = connected(
+        model,
+        runtime=SpecialistRuntime(catalog=catalog),
+        reads=READS | {("product", "detail")},
+        mutate_packet=lambda packet: replace(packet, resolve_named_product=resolver),
+    )
+
+    response = await service.answer(request_data, OWNER)
+
+    resolver.assert_awaited_once_with(name)
+    if resolved:
+        assert [item.id for item in response.products] == ["confirmed"]
+        assert response.chat_context.selected_product_id == "confirmed"
+        assert response.chat_context.shade_selections == {}
+        assert [e.outcome for e in events if e.phase == "read"] == ["fulfilled"]
+    else:
+        assert response.result_type == "clarification" and response.products == []
+        catalog.get_product.assert_not_awaited()
+
+
+async def test_selected_product_shade_count_uses_registered_family_only():
+    catalog = AsyncMock()
+    current = product("selected", 12000)
+    shade = current.shades[0]
+    current.shades = [
+        shade.model_copy(update={"name": "이름만 코랄"}),
+        shade.model_copy(update={"id": "verified", "name": "검증 색상", "color_family": "coral"}),
+    ]
+    catalog.get_product.return_value = current
+    model = SemanticModel(
+        SemanticProposal(
+            mode="tasks",
+            detail_shade_family="coral",
+            new_tasks=(task("product", "detail", "T1", references=(ref(),)),),
+        )
+    )
+    service, _, _ = connected(
+        model,
+        state=CanonicalRequestState(**selected_product("selected")),
+        runtime=SpecialistRuntime(catalog=catalog),
+        reads=READS | {("product", "detail")},
+    )
+
+    result = await service.answer(request(), OWNER)
+
+    assert "등록된 색상은 2개" in result.answer
+    assert "계열 정보가 없는 색상은 1개" in result.answer
+    assert "검증 색상" in result.answer and "이름만 코랄" not in result.answer
+    assert "판매 옵션 전체 수는 확인되지 않았어요" in result.answer
+    assert len(model.calls) == 1
+
+
 @pytest.mark.parametrize("fault", [None, "syntax", "authority", "mixed", "shape"])
 async def test_json_semantics_are_typed_and_metered_before_any_read(fault):
     output = SemanticProposal(mode="direct", answer="General explanation")

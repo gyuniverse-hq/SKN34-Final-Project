@@ -11,6 +11,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
+from app.schemas.catalog import ColorFamily
 from app.schemas.chat import ChatRequest
 from app.schemas.consultation_parent import (
     ConsultationChange,
@@ -421,12 +422,22 @@ class SemanticProposal(RequestModel):
     plan_id: UUID | None = None
     version: Revision | None = None
     product_set_size: int | None = Field(default=None, strict=True, ge=2, le=5)
+    detail_shade_family: ColorFamily | None = None
     new_tasks: tuple[TaskProposal, ...] = Field(default=(), max_length=5)
     changes: tuple[TaskDelta, ...] = Field(default=(), max_length=5)
     question_changes: tuple[QuestionChange, ...] = ()
 
     @model_validator(mode="after")
     def exclusive_mode(self) -> Self:
+        if self.detail_shade_family is not None and (
+            self.mode != "tasks"
+            or self.product_set_size is not None
+            or self.changes
+            or self.question_changes
+            or len(self.new_tasks) != 1
+            or (self.new_tasks[0].capability, self.new_tasks[0].operation) != ("product", "detail")
+        ):
+            raise ValueError("A shade-family answer needs one product detail read")
         if self.product_set_size is not None and (
             self.mode != "tasks"
             or self.changes

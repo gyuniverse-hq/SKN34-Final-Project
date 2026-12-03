@@ -49,8 +49,13 @@ source link or expose internal API paths. Avoid implementation details and inter
 For ingredient evidence requests, use the matching ingredient result's publicSource as a
 Markdown link alongside the single factual statement. A repeated assertion is not a source.
 If publicSource is absent, do not invent a URL or use another product/option's source.
-For recommendations, use only the supplied eligible products. For registered-product queries,
-include every relevant entry in style_recipe.products, including labels without catalog links.
+For recommendations, use only the supplied eligible products.
+For product detail, report volume and app reference price only when present in the Catalog
+record and requested. Count distinct registered shade IDs and say what the count covers.
+Treat registered shades and retailer sale options as different lists. For a requested color
+family, use its registered color_family field and disclose unclassified shades when relevant.
+For registered look products, include every relevant entry in style_recipe.products, including
+labels without catalog links.
 Card eligibility and an absent catalog mapping do not invalidate a registered product label.
 Do not replace the registered entry list with just the linked catalog_products subset.
 recommendation_candidates satisfy the checked executable conditions. List their actual names
@@ -579,6 +584,63 @@ def _reference_cards(results, read_data):
             allowed[product.id] = product
     ordered = {pid: allowed[pid] for pid in payload.chat_context.candidate_ids if pid in allowed}
     return read, ordered
+
+
+def render_registered_shade_family(response, family, captured, locale):
+    products = [
+        CatalogProduct.model_validate(row)
+        for row in captured.get("catalog_products", [])
+        if any(p.id == row["id"] for p in response.products)
+    ]
+    if len(products) != 1:
+        return response
+    shades = {s.id: s for s in products[0].shades}
+    matches = list(dict.fromkeys(s.name for s in shades.values() if s.color_family == family))
+    unknown = sum(s.color_family is None for s in shades.values())
+    if locale == "ko":
+        family = {
+            "red": "레드",
+            "coral": "코랄",
+            "pink": "핑크",
+            "berry": "베리",
+            "nude": "누드",
+            "brown": "브라운",
+        }[family]
+    count_text, match_text, none_text, unknown_text = {
+        "ko": (
+            "카탈로그에 등록된 색상은 {count}개예요. 판매 옵션 전체 수는 확인되지 않았어요.",
+            "{family} 계열로 등록된 색상은 {names}예요.",
+            "{family} 계열로 확인된 색상은 없어요.",
+            "계열 정보가 없는 색상은 {unknown}개예요.",
+        ),
+        "en": (
+            "The catalog lists {count} shades. The total number of sale options is unverified.",
+            "Registered {family} shades: {names}.",
+            "No shade is verified as {family}.",
+            "{unknown} shades have no registered color family.",
+        ),
+        "ja": (
+            "登録色は{count}色です。販売オプションの総数は確認できていません。",
+            "{family}系として登録されている色は{names}です。",
+            "{family}系と確認できる色はありません。",
+            "色系統が未登録の色は{unknown}色あります。",
+        ),
+        "zh": (
+            "目录登记了{count}个色号。尚未核实销售选项总数。",
+            "登记为{family}色系的色号有{names}。",
+            "没有确认属于{family}色系的色号。",
+            "其中{unknown}个色号未登记色系。",
+        ),
+    }[locale]
+    paragraphs = [
+        count_text.format(count=len(shades)),
+        match_text.format(family=family, names=", ".join(matches))
+        if matches
+        else none_text.format(family=family),
+    ]
+    if unknown:
+        paragraphs.append(unknown_text.format(unknown=unknown))
+    return response.model_copy(update={"answer": " ".join(paragraphs)})
 
 
 async def compose_final_response(packet, response, results, check_active, *, read_data=None):

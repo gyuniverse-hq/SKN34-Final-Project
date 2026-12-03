@@ -12,7 +12,7 @@ from app.schemas.consultation_execution import ExecutionAuthority, ExecutionScop
 from app.schemas.consultation_request import CanonicalRequestState, RequestEnvelope, SelectionChange
 from app.schemas.style_recipe import StyleContext
 from app.schemas.supervisor import ScreenContext
-from app.services.beauty_consultation_service import _match_comparison_shade
+from app.services.beauty_consultation_service import _match_comparison_shade, _shade_label
 from app.services.consultation_execution_contract import bound_product_references
 from app.services.consultation_read_boundary import bind_request_scope
 from app.services.consultation_request_contract import ContractViolation
@@ -214,12 +214,17 @@ class UnifiedRequestPreparation:
             if request._g7_execution is not None:
                 await request._g7_execution.check_active()
 
-        async def catalog_read(method, *args):
+        async def catalog_read(method, *args, **kwargs):
             if runtime.catalog is None:
                 raise ApiError(503, "Catalog is unavailable", "catalog_unavailable")
             try:
                 return await metered_request_call(
-                    budget, active, "prepare_selection", getattr(runtime.catalog, method), args, {}
+                    budget,
+                    active,
+                    "prepare_selection",
+                    getattr(runtime.catalog, method),
+                    args,
+                    kwargs,
                 )
             except UpstreamError as exc:
                 raise ApiError(503, "Catalog is unavailable", "catalog_unavailable") from exc
@@ -230,6 +235,23 @@ class UnifiedRequestPreparation:
                 return
             await validate_catalog_product_selection(catalog_read, product_id, option_id, shade_id)
             validated.add(identity)
+
+        async def resolve_named_product(name):
+            rows = await catalog_read("search_products", q=name)
+            target = " ".join(_shade_label(name).split())
+            matches = set()
+            for row in rows:
+                brand = _shade_label(row.brand)
+                if not brand or brand not in target:
+                    continue
+                labels = (row.name, row.name_ko, f"{row.brand} {row.name_ko}")
+                if any(target in " ".join(_shade_label(label).split()) for label in labels):
+                    matches.add(row.id)
+            if len(matches) != 1:
+                return None
+            product_id = next(iter(matches))
+            await validate_product(product_id, None, None)
+            return ScreenContext(product_id=product_id)
 
         async def validate_read(read, shared_budget):
             if shared_budget is not budget:
@@ -419,6 +441,7 @@ class UnifiedRequestPreparation:
         return replace(
             packet,
             resolve_selection=resolve_selection,
+            resolve_named_product=resolve_named_product,
             style_context=style_context,
             owned_context=request._owned_look_context.model_copy(deep=True)
             if server is not None and request._owned_look_context is not None
