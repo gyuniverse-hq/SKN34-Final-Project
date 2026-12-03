@@ -26,6 +26,7 @@ api:
     enabled: false
   env:
     LOG_LEVEL: INFO
+    INGREDIENT_MAPPING_PATH: "/app/runtime/ingredient-mapping.json"
     CATALOG_CACHE_SECONDS: "300"
     ADMIN_ENABLED: "true"
     ADMIN_MLFLOW_INTERNAL_URL: "http://vishue-mlflow.vishue:5000"
