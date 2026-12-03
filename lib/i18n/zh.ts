@@ -289,6 +289,7 @@ export const zh: Dictionary = {
 
   'chat.session.identityUnavailable': "无法验证当前用户身份，请确认登录后开始新搜索。",
   'chat.session.forbidden': "无法确认会话访问权限，请开始新搜索。",
+  'chat.session.conditionsConflict': '未能更改上次的推荐条件。请具体说明您想确认的条件。',
   'chat.session.conflict': "候选列表或请求状态已过期，请勿重复此请求，开始新搜索。",
   'chat.session.expired': "候选列表已到期，请开始新搜索。",
   'chat.session.storageError': "会话存储暂不可用，请稍后重试原请求，或开始独立的新搜索。",

@@ -175,7 +175,7 @@ type ChatStore = {
   finishRequestRecovery: (expected: Readonly<ChatConversationState>, status: RequestRecoveryStatus | 'dismissed') => boolean;
   completeRequest: (ticket: ChatRequestTicket, response: ChatResponse, question: string) => boolean;
   confirmCancellation: (expected: Readonly<ChatConversationState>, version: number) => boolean;
-  failRequest: (ticket: ChatRequestTicket, key: TranslationKey, fatal: boolean, ownerError: boolean, clarificationConflict?: boolean, guardFailure?: boolean) => void;
+  failRequest: (ticket: ChatRequestTicket, key: TranslationKey, fatal: boolean, ownerError: boolean, clarificationConflict?: boolean, guardFailure?: boolean, transitionRequired?: boolean) => void;
 };
 
 function resetRoom(room: ChatConversationState, record: ConversationRecord, key: TranslationKey, keepSelection = false) {
@@ -777,7 +777,8 @@ export const useChatConversationStore = create<ChatStore>((set, get) => {
       });
       return applied;
     },
-    failRequest: (ticket, errorKey, fatal, ownerError, clarificationConflict = false, guardFailure = false) => { change(ticket, (room, record) => {
+    failRequest: (ticket, errorKey, fatal, ownerError, clarificationConflict = false, guardFailure = false,
+      transitionRequired = false) => { change(ticket, (room, record) => {
       if (!matches(room, ticket)) return false;
       const { messageId } = ticket;
       const snapshot = room.snapshots.get(messageId)!;
@@ -800,7 +801,8 @@ export const useChatConversationStore = create<ChatStore>((set, get) => {
         } else resetRoom(room, record, errorKey);
       }
       record.messages = record.messages.map((message) => message.id === messageId
-        ? { ...message, failed: true, errorKey, retryable: !fatal && !clarificationConflict } : message);
+        ? { ...message, failed: true, errorKey, retryable: !fatal && !clarificationConflict && !transitionRequired } : message);
+      if (transitionRequired) room.snapshots.delete(messageId);
       if (clarificationConflict) {
         room.dismissedClarificationId = room.pendingClarification?.id ?? room.dismissedClarificationId;
         room.pendingClarification = undefined;

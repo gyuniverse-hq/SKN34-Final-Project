@@ -945,14 +945,18 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
       const clarificationConflict = api?.code === 'chat_clarification_conflict';
       const guardFailure = !!api?.code?.startsWith('guard_');
       const guardPending = api?.code === 'guard_request_in_progress';
-      const fatal = (guardFailure && !guardPending) || (api && !guardPending && !clarificationConflict && ([403, 409, 410].includes(api.status) ||
-        ['chat_owner_changed', 'chat_owner_unavailable'].includes(api.code ?? '')));
+      const transitionRequired = guardEnabled && !room.serverId && !!currentRoom()?.guardContext &&
+        api?.status === 409 && api.code === 'consultation_state_transition_required';
+      const fatal = (guardFailure && !guardPending) || (api && !guardPending && !clarificationConflict &&
+        !transitionRequired && ([403, 409, 410].includes(api.status) ||
+          ['chat_owner_changed', 'chat_owner_unavailable'].includes(api.code ?? '')));
       const errorKey: TranslationKey = guardFailure && !guardPending ? 'chat.guard.restart'
         : api?.code === 'memory_unavailable' ? 'chat.memory.unavailable'
         : api?.code === 'chat_owner_changed'
         ? 'chat.session.identityChanged'
         : api?.code === 'chat_owner_unavailable' ? 'chat.session.identityUnavailable'
         : api?.status === 403 ? 'chat.session.forbidden'
+          : transitionRequired ? 'chat.session.conditionsConflict'
           : api?.status === 409 ? 'chat.session.conflict'
             : api?.status === 410 ? 'chat.session.expired'
               : api?.status === 503 && api.code?.startsWith('chat_session_') ? 'chat.session.storageError'
@@ -965,7 +969,8 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
       const active = currentRoom();
       const recover = api?.code === 'conversation_conflict' && owned() && mounted.current &&
         active?.request === ticket.requestId && active.generation === ticket.generation && active.attempt === ticket.attempt;
-      store().failRequest(ticket, errorKey, !!fatal, !!api?.code?.startsWith('chat_owner_'), clarificationConflict, guardFailure);
+      store().failRequest(ticket, errorKey, !!fatal, !!api?.code?.startsWith('chat_owner_'),
+        clarificationConflict, guardFailure, transitionRequired);
       if (recover) {
         stateBusy.current = true;
         setStatePending(true);

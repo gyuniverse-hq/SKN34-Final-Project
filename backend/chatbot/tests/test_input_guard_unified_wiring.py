@@ -764,6 +764,7 @@ async def test_screen_is_admitted_only_with_catalog_proof(selection, monkeypatch
         (422, "chat_catalog_changed", True),
         (503, "catalog_unavailable", True),
         (409, "conversation_needs_revalidation", True),
+        (409, "consultation_state_transition_required", True),
         (503, "guard_storage_unavailable", False),
     ],
 )

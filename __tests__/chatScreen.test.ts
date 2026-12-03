@@ -1088,6 +1088,31 @@ describe('server session recovery', () => {
     await act(async () => view.unmount());
   });
 
+  it('keeps a guarded recommendation after an unprocessed condition change', async () => {
+    mockUseChat.mockReturnValue({ mutateAsync: mockMutateAsync, isPending: false, guardEnabled: true });
+    const guard = { sessionId: 'guard-scope', sessionToken: 's'.repeat(40), version: 1, expiresAt: 9999999999 };
+    mockMutateAsync.mockResolvedValueOnce({
+      answer: '이전 후보', products: [], chatContext: context, guardContext: guard,
+      inputGuard: { decision: 'ALLOW', contextEligible: true },
+    }).mockRejectedValueOnce(new ApiError('Conditions require revalidation', 409, 'consultation_state_transition_required'))
+      .mockResolvedValueOnce({
+        answer: '조건을 다시 확인했어요', products: [], guardContext: { ...guard, version: 2 },
+        inputGuard: { decision: 'ALLOW', contextEligible: true },
+      });
+    const view = await renderScreen();
+    await send(view, '파운데이션 추천해줘');
+    await send(view, '그중 보습에 좋은 것만 골라줘');
+    expect(texts(view)).toContain('chat.session.conditionsConflict');
+    expect(texts(view)).not.toContain('chat.ui.retry');
+    await send(view, '그중 가격이 낮은 걸 골라줘');
+    const next = mockMutateAsync.mock.calls[2][0];
+    expect(next.chatContext.session).toEqual(context.session);
+    expect(next.chatContext.candidateIds).toEqual(context.candidateIds);
+    expect(next.guardContext).toEqual(guard);
+    expect(next.requestId).not.toBe(mockMutateAsync.mock.calls[1][0].requestId);
+    await act(async () => view.unmount());
+  });
+
   it('retains the session through a general makeup explanation and the next product reference', async () => {
     mockMutateAsync.mockResolvedValueOnce({ answer: 'List', products: [], chatContext: context })
       .mockResolvedValueOnce({ answer: 'General explanation', products: [], chatContext: context, sessionStatus: 'unchanged' })
