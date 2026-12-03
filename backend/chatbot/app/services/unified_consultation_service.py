@@ -1475,13 +1475,10 @@ class UnifiedConsultationService:
                         {},
                     )
                     # Reuse the executed search-term conversion at the legacy v1 boundary only.
-                    context.filters.query = (
-                        option_search_query(
-                            request.message,
-                            context.filters,
-                            ProductRequirement.model_validate(requirement),
-                        )
-                        or None
+                    context.filters.query = option_search_query(
+                        request.message,
+                        context.filters,
+                        ProductRequirement.model_validate(requirement),
                     )
                     # Only this response's actual card order is a public v1 continuation hint.
                     context.candidate_ids = displayed

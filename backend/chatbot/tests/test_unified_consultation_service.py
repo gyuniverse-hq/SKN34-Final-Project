@@ -2116,6 +2116,26 @@ async def test_combined_general_and_product_keep_success_and_one_shared_budget(
     assert result.consultation.status == ("partial" if failed_part else "completed")
 
 
+async def test_combined_search_context_with_empty_query_round_trips():
+    model = SemanticModel(
+        proposed(
+            task("general", "explain", "G"),
+            task("product", "search", "P", conditions=(condition("category", "skincare"),)),
+        ),
+        "General explanation",
+    )
+    catalog = AsyncMock()
+    catalog.search_options.return_value = option_result()
+    service, _, _ = connected(model, runtime=SpecialistRuntime(catalog=catalog))
+
+    response = await service.answer(request(), OWNER)
+
+    assert response.products and response.chat_context is not None
+    restored = BeautyContext.model_validate_json(response.chat_context.model_dump_json())
+    assert restored.filters.query == ""
+    assert restored.candidate_ids == [product.id for product in response.products]
+
+
 @pytest.mark.parametrize("invalid", ["dependent_general", "dependent_product", "two_general"])
 async def test_mixed_general_cannot_be_a_dependency_or_duplicate_execution(invalid):
     general = task(
