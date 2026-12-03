@@ -25,6 +25,7 @@ from app.schemas.consultation_request import (
     SelectedReference,
     SemanticProposal,
     TaskDelta,
+    UnresolvedRequirement,
     normalize_condition_value,
 )
 from app.schemas.consultation_task import ConsultationTaskRequest, ProductRequirement, TaskBinding
@@ -263,6 +264,9 @@ or keep only a moisturizing flag while dropping the user's stated profile. Prese
 earlier wear/property requirement unless the user explicitly changes or withdraws it.
 When product recommendations are requested for an explicit skin concern, use recommend_profile
 with that concern in skin_goals, alongside the product kind, budget and ingredient conditions.
+recommend_profile only searches skincare. When a non-skincare category such as base makeup is
+specified, use product/search with its category and kind. Keep personal skin suitability and
+the requested benefit as separate unresolved requirements for checking product evidence.
 The explanation task does not consume the concern: include its supporting quote in the
 recommendation task too. Plain search is for catalog conditions without a personal skin goal.
 An ambiguous symptom does not establish a goal or skin type. Keep those unknown; this does
@@ -396,6 +400,51 @@ def _without_quotes(value):
     if isinstance(value, list):
         return [_without_quotes(item) for item in value]
     return value
+
+
+def _search_non_skincare_profile(proposal):
+    tasks = []
+    changed = False
+    for task in proposal.new_tasks:
+        values = {c.field: c.value for c in task.conditions if c.action == "set"}
+        category = values.get("category")
+        if (
+            task.capability != "product"
+            or task.operation != "recommend_profile"
+            or category is None
+            or category == "skincare"
+            or task.memory_needs
+        ):
+            tasks.append(task)
+            continue
+        profile = {"skin_type", "skin_goals"}
+        requirements = list(task.unresolved_requirements)
+        for condition in task.conditions:
+            if condition.field in profile:
+                value = normalize_condition_value(condition.field, condition.value)
+                label = (
+                    f"Personal suitability for the stated skin type ({value})"
+                    if condition.field == "skin_type"
+                    else f"Product support for the stated skin goals ({', '.join(value)})"
+                )
+                requirements.append(
+                    UnresolvedRequirement(
+                        requirement_id=f"profile-{condition.field}",
+                        quote=condition.quote,
+                        text=label,
+                    )
+                )
+        tasks.append(
+            task.model_copy(
+                update={
+                    "operation": "search",
+                    "conditions": tuple(c for c in task.conditions if c.field not in profile),
+                    "unresolved_requirements": tuple(requirements),
+                }
+            )
+        )
+        changed = True
+    return proposal.model_copy(update={"new_tasks": tuple(tasks)}) if changed else proposal
 
 
 def _named_product_target(proposal, packet):
@@ -702,6 +751,7 @@ class UnifiedConsultationService:
         await active()
         if not isinstance(proposal, SemanticProposal):
             raise ContractViolation("unified_semantic_proposal_required")
+        proposal = _search_non_skincare_profile(proposal)
         if allow_name_lookup and _named_product_target(proposal, packet):
             return proposal
         # Selection resolution has its own guarded reads; never replay that path here.
@@ -754,6 +804,7 @@ class UnifiedConsultationService:
             await active()
             if not isinstance(corrected, SemanticProposal):
                 raise ContractViolation("unified_semantic_proposal_required") from exc
+            corrected = _search_non_skincare_profile(corrected)
             _check_product_set_roles(corrected, compile_request(corrected, packet.envelope))
             if (
                 corrected.mode != "tasks"

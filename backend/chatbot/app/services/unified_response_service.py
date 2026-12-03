@@ -35,6 +35,8 @@ general_guidance is ordinary explanatory knowledge, not product evidence, a diag
 observed video procedure. Use specialist data for actual product facts. When a part fails,
 retain the successful part and describe only the relevant unanswered need briefly.
 Specialist execution success does not prove that the user's whole request was answered.
+When a product read is unsupported, fails, or was not performed, explain that its lookup
+was unavailable. Report an empty search only when a Catalog read actually checked that scope.
 Ingredient conditions contain one current presence fact: present, absent, unknown or error.
 This fact already applies the server's coveragePolicy, including the approved complete-list
 policy. The original source decisions remain in execution records, not this writing view.

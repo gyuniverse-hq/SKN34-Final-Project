@@ -522,6 +522,41 @@ async def test_selected_product_shade_count_uses_registered_family_only():
     assert len(model.calls) == 1
 
 
+async def test_base_product_profile_uses_catalog_search_without_discarding_its_goals():
+    catalog = AsyncMock()
+    catalog.search_options.return_value = option_result(())
+    model = SemanticModel(
+        proposed(
+            task(
+                "product",
+                "recommend_profile",
+                "T1",
+                conditions=(
+                    condition("category", "base"),
+                    condition("product_type", "cushion"),
+                    condition("skin_type", "oily"),
+                    condition("skin_goals", ["blemish"]),
+                ),
+            )
+        )
+    )
+    service, events, _ = connected(model, runtime=SpecialistRuntime(catalog=catalog))
+
+    result = await service.answer(request(), OWNER)
+
+    catalog.search_options.assert_awaited_once()
+    search_request = catalog.search_options.call_args.args[0]
+    assert (search_request.category, search_request.product_type) == ("base", "cushion")
+    assert result.products == []
+    read = next(e.result.result for e in events if e.phase == "read")
+    assert read.operation == "search"
+    conditions = read.inputs["task"]["unresolved_requirements"]
+    assert {c["text"] for c in conditions} == {
+        "Personal suitability for the stated skin type (oily)",
+        "Product support for the stated skin goals (blemish)",
+    }
+
+
 @pytest.mark.parametrize("fault", [None, "syntax", "authority", "mixed", "shape"])
 async def test_json_semantics_are_typed_and_metered_before_any_read(fault):
     output = SemanticProposal(mode="direct", answer="General explanation")
