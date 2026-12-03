@@ -27,9 +27,11 @@ from app.schemas.compound_consultation import (
     VerifiedOption,
 )
 from app.schemas.consultation_answer import KnowledgeCoverage, KnowledgeResearch
+from app.schemas.consultation_task import ProductRequirement
 from app.schemas.knowledge import KnowledgeReply
 from app.schemas.skincare_recommendation import SkincareToolInput, SkinGoal
-from app.services.knowledge_service import consult_knowledge
+from app.services.knowledge_service import _PARTIAL, consult_knowledge
+from app.services.product_search_contract import assess_options
 from app.services.skincare_recommendation_tool import SkincareRecommendationTool
 
 # Existing Catalog API maximum distinct product IDs per option search.
@@ -52,14 +54,14 @@ def care_question(goals: list[SkinGoal]) -> str:
     return f"피부 고민({labels})에 맞는 관리 방법은 무엇인가요?"
 
 
-async def research(question: str, task_id: str = "K1") -> KnowledgeResearch:
+async def research(question: str, task_id: str = "K1", *, consult=None) -> KnowledgeResearch:
     if not get_settings().g5_enabled:
         return KnowledgeResearch(
             reply=KnowledgeReply(
                 status="error", limitations="지금은 관리 방법을 안내할 자료를 확인하기 어려워요."
             )
         )
-    consultation = await consult_knowledge(question, delegation_scope="explanation")
+    consultation = await (consult or consult_knowledge)(question, delegation_scope="explanation")
     reply = consultation.reply.model_copy(deep=True)
     # Keep the mapping stable across claims, evidence records and text citation markers.
     refs = {e.id: f"{task_id}.{e.id}" for e in reply.evidence}
@@ -269,6 +271,7 @@ async def verify(
     deadline: float | None = None,
     search_conditions=(),
     deferred_ingredients=(),
+    product_requirement: ProductRequirement | None = None,
 ) -> tuple[list[VerifiedOption], list[BatchCoverage], list[str]]:
     verified = {}
     batches = []
@@ -382,6 +385,8 @@ async def verify(
                     candidate=candidate, outcome="failed", reason=failure
                 )
             continue
+        if product_requirement is not None:
+            result, _ = assess_options(result, product_requirement)
         by_option = {(i.product_id, i.shade_id, i.option_id): i for i in result.items}
         for candidate in batch:
             item = by_option.get((candidate.product_id, None, candidate.option_id))
@@ -448,7 +453,7 @@ def _price_description(item: OptionCandidate) -> str:
 
 def compose(display: CompoundDisplay, knowledge: KnowledgeReply | None, coverage=None) -> str:
     lines = []
-    if knowledge:
+    if knowledge and display.goal.wants_knowledge:
         references = {e.id: f"[{i}]" for i, e in enumerate(knowledge.evidence, 1)}
         for claim in knowledge.claims:
             citations = " ".join(references[ref] for ref in dict.fromkeys(claim.citations))
@@ -462,6 +467,8 @@ def compose(display: CompoundDisplay, knowledge: KnowledgeReply | None, coverage
                 limitation = limitation.replace(f"[{ref}]", number)
             if limitation not in "\n".join(c.claim for c in knowledge.claims):
                 lines.append(limitation)
+        if knowledge.status == "partial" and not any(_PARTIAL in line for line in lines):
+            lines.append(_PARTIAL)
     if display.goal.wants_products and display.options:
         counts = Counter(option.outcome for option in display.options)
         if not counts["eligible"]:

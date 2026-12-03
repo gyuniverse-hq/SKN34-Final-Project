@@ -672,20 +672,21 @@ async def test_selected_g4_shade_is_named_in_its_ingredient_answer(
 
     async def get_ingredients(pid, sid, *, ingredient_name, operator):
         assert (pid, sid, ingredient_name, operator) == (product.id, shade.id, "판테놀", "includes")
-        return CatalogIngredients.model_validate(
-            evidence(
-                pid=pid,
-                shade=sid,
-                name=ingredient_name,
-                operator=operator,
-                optionId="excluded-option",
-                synthetic=False,
-                verdict=verdict,
-                reason=reason,
-                ingredientCoverage=coverage,
-                normalizationStatus="verified" if coverage == "full" else "unverified",
-            )
+        raw = evidence(
+            pid=pid,
+            shade=sid,
+            name=ingredient_name,
+            operator=operator,
+            optionId="excluded-option",
+            synthetic=False,
+            verdict=verdict,
+            reason=reason,
+            ingredientCoverage=coverage,
+            normalizationStatus="verified" if coverage == "full" else "unverified",
         )
+        for condition in raw["conditions"]:
+            condition["synthetic"] = False
+        return CatalogIngredients.model_validate(raw)
 
     monkeypatch.setattr(service._catalog, "get_ingredients", get_ingredients)
     initial = await service.answer(request(), "user:a")

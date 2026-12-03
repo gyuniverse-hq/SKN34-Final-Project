@@ -626,3 +626,50 @@ async def test_price_missing_upstream_field_is_502_without_fabrication(monkeypat
         )
     assert error.value.status == 502
     assert error.value.code == "upstream_error"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "normal",
+        "wrong_shade",
+        "explicit_color",
+        "removed",
+        "previous",
+    ],
+)
+async def test_option_color_ranking_preserves_verified_options_and_scope(variant):
+    from app.schemas.supervisor import SearchPlan
+    from tests.test_unified_consultation_service import color_memory, color_tools
+
+    catalog = color_tools(wrong_shade=variant == "wrong_shade")
+    before = catalog.search_options.return_value.model_dump_json()
+    req = ChatRequest(message="내 취향에 맞는 립 제품 추천해줘", locale="ko")
+    req._consultation_memories = () if variant == "removed" else (color_memory(),)
+    if variant == "explicit_color":
+        req.message = "오늘은 핑크 립을 추천해줘"
+    filters = BeautyFilters(category="lip", maxPriceKRW=20000)
+    if variant == "previous":
+        import time
+
+        req.chat_context = BeautyContext(
+            issued_at=int(time.time()),
+            filters=filters,
+            candidateIds=["p1", "p2"],
+        )
+    response = await beauty._option_search(
+        req,
+        SearchPlan(intent="search", scope="previous" if variant == "previous" else "catalog"),
+        catalog,
+        filters,
+    )
+    assert catalog.search_options.call_args.args[0].max_price_krw == 20000
+    if variant == "normal":
+        assert response.products[0].id == "p2"
+        assert response.applied_memories[0].matches[0].shade_id == "s2"
+    else:
+        assert [p.id for p in response.products] == ["p1", "p2"]
+        assert not response.applied_memories
+    assert [p.id for p in response.products] == response.chat_context.candidate_ids
+    assert catalog.search_options.return_value.model_dump_json() == before

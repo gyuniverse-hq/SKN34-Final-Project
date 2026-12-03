@@ -12,6 +12,7 @@ from app.core.config import get_settings
 from app.core.errors import UpstreamError
 from app.core.ratelimit import MemoryRateLimiter, get_rate_limiter
 from app.repositories.chat_session_repository import ChatSessionRepository
+from app.schemas.consultation_answer import KnowledgeCoverage
 from app.schemas.knowledge import (
     Candidate,
     KnowledgeReply,
@@ -378,22 +379,29 @@ def test_conditional_advice_needs_existing_bound_and_never_completes_required_it
         ),
         required=["기본 도포법", "야외에서 덧바르는 방법"],
     )
-    result = resolve(draft, audit, citable)
-    assert result.status == "partial" and "야외에서 덧바르는 방법" in result.limitations
+    coverage = KnowledgeCoverage()
+    result = resolve(draft, audit, citable, coverage=coverage)
+    assert result.status == "partial" and result.limitations == knowledge_service._PARTIAL
+    assert any(
+        r.description == "야외에서 덧바르는 방법" and not r.fulfilled for r in coverage.requirements
+    )
     assert [c.claim for c in result.claims] == ([primary, secondary] if keep else [primary])
     assert result.evidence == (citable if keep else evidence)
     assert (secondary in Consultation(result, {}).answer) == keep
+    fallback_coverage = KnowledgeCoverage()
     fallback = resolve(
         draft | {"claims": draft["claims"][1:]},
         audit | {"reviews": [audit["reviews"][1] | {"index": 1}]},
         citable,
+        coverage=fallback_coverage,
     )
     assert fallback.status == ("partial" if keep else "insufficient_evidence")
     assert [c.claim for c in fallback.claims] == ([secondary] if keep else [])
     assert [e.id for e in fallback.evidence] == ([extra] if keep else [])
     if keep:
-        assert "기본 도포법" in fallback.limitations
-        assert "야외에서 덧바르는 방법" in fallback.limitations
+        assert fallback.limitations == knowledge_service._PARTIAL
+        assert "기본 도포법" not in fallback.limitations
+        assert all(not r.fulfilled for r in fallback_coverage.requirements)
         assert secondary + f" [{extra}]" in Consultation(fallback, {}).answer
 
 
@@ -499,9 +507,8 @@ def test_http_conditional_general_advice_keeps_citations_without_filling_missing
     assert advice + " [E1.1]" in body["answer"]
     assert "색상별 효과" not in body["knowledge"]["limitations"]
     if missing_core:
-        assert "실행 순서" in body["knowledge"]["limitations"]
+        assert body["knowledge"]["limitations"] == knowledge_service._PARTIAL
         if conditional_only:
-            assert "사용 부위" in body["knowledge"]["limitations"]
             assert "[E1]" not in body["answer"]
     else:
         assert body["knowledge"]["limitations"] == ""
@@ -742,10 +749,13 @@ def test_partial_coverage_uses_only_retained_claims(claim, required, match, miss
         check(2, requirements=["R2" if len(required) == 2 else "R1"], citations=["E99"]),
         required=required,
     )
-    result = resolve(draft, audit, evidence)
+    coverage = KnowledgeCoverage()
+    result = resolve(draft, audit, evidence, coverage=coverage)
     assert result.status == "partial" and result.evidence == evidence
     assert Consultation(result, {}).answer.startswith(f"{claim} [E1]")
-    assert missing in result.limitations and "E99" not in Consultation(result, {}).answer
+    assert any(missing in r.description and not r.fulfilled for r in coverage.requirements)
+    assert result.limitations == knowledge_service._PARTIAL
+    assert "E99" not in Consultation(result, {}).answer
 
 
 @pytest.mark.parametrize(
@@ -778,6 +788,55 @@ class Retrieval:
 
     async def context(self, loc):
         return originals(loc)
+
+
+@pytest.mark.parametrize("missing", ["flag", "key", "token"])
+def test_configured_knowledge_is_closed_without_enabled_credentials(monkeypatch, missing):
+    from app.core.config import Settings
+
+    cfg = Settings(
+        _env_file=None,
+        g5_enabled=missing != "flag",
+        g5_openai_api_key=None if missing == "key" else "fixture-key",
+        g5_internal_token=None if missing == "token" else "fixture-token",
+    )
+    monkeypatch.setattr(
+        knowledge_service,
+        "_knowledge_http",
+        lambda *a, **k: pytest.fail("No connection before configuration"),
+    )
+    assert knowledge_service.configured_knowledge(cfg) is None
+
+
+def test_configured_knowledge_closes_clients_and_does_not_hide_a_model_retry(monkeypatch):
+    from app.core.config import Settings
+
+    cfg = Settings(
+        _env_file=None,
+        g5_enabled=True,
+        g5_openai_api_key="fixture-key",
+        g5_internal_token="fixture-token",
+    )
+    clients, requests = [], []
+
+    def fail(request):
+        requests.append(request)
+        return httpx.Response(503)
+
+    def connect(settings, *, remote):
+        assert settings is cfg and remote
+        client = httpx.AsyncClient(
+            base_url="https://provider.test/", transport=httpx.MockTransport(fail)
+        )
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(knowledge_service, "_knowledge_http", connect)
+    configured = knowledge_service.configured_knowledge(cfg)
+    assert not clients
+    with pytest.raises(UpstreamError, match="Knowledge request failed"):
+        asyncio.run(configured.model.run("select", "fixture", {}, {}, 20))
+    assert len(requests) == 1 and clients[0].is_closed
 
 
 class Model:
@@ -843,7 +902,8 @@ def test_one_claim_can_fully_answer_some_requirements_without_fulfilling_the_res
         ("R2", True),
         ("R3", False),
     ]
-    assert "아직 답하지 않은 관리 방법" in reply.limitations
+    assert coverage.requirements[-1].description == "아직 답하지 않은 관리 방법"
+    assert reply.limitations == knowledge_service._PARTIAL
     audit["reviews"][0]["match"] = "PARTIAL_MATCH"
     reply = resolve(draft, audit, evidence, coverage=coverage)
     assert reply.status == "partial"
@@ -2285,7 +2345,7 @@ def test_delegated_limits_follow_verified_requirements_and_keep_sourced_bounds(s
     assert (
         "볼 사용에 한정" in partial.limitations
         if source_bound
-        else "바르는 순서" in partial.limitations
+        else partial.limitations == knowledge_service._PARTIAL
     )
 
 

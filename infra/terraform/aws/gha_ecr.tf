@@ -5,9 +5,13 @@
 #   terraform import aws_iam_role_policy.gha_ecr_push vishue-gha-ecr-push:EcrPush
 
 resource "aws_iam_openid_connect_provider" "github" {
-  url             = "https://token.actions.githubusercontent.com"
-  client_id_list  = ["sts.amazonaws.com"]
-  thumbprint_list = ["ffffffffffffffffffffffffffffffffffffffff"]
+  url            = "https://token.actions.githubusercontent.com"
+  client_id_list = ["sts.amazonaws.com"]
+  # GitHub Actions CA thumbprints (current + previous).
+  thumbprint_list = [
+    "6938fd4d98bab03faadb97b34396831e3780aea1",
+    "1c58a3a8518e8759bf075b76b750d4c2fae2c2bc",
+  ]
 
   tags = {
     Project = var.name
@@ -37,6 +41,7 @@ resource "aws_iam_role" "gha_ecr_push" {
         StringEquals = {
           "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
         }
+        # Unique OIDC claims include org/repo numeric IDs; still limit to approved refs only.
         StringLike = {
           "token.actions.githubusercontent.com:sub" = [
             "repo:${var.github_repository}:ref:refs/heads/main",

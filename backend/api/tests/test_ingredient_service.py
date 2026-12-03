@@ -71,7 +71,7 @@ def test_presence_and_unresolved_absence(evidence, name, operator, expected):
 
 
 @pytest.mark.parametrize("operator", ["includes", "excludes"])
-def test_partial_list_does_not_prove_absence(evidence, operator):
+def test_partial_list_without_canonical_identity_does_not_prove_absence(evidence, operator):
     evidence.ingredient_coverage = "partial"
     assert evaluate(evidence, "Fragrance", operator).verdict == "UNKNOWN"
     assert evaluate(evidence).verdict == "MATCH"  # reviewed positive presence is still evidence

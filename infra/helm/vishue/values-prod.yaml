@@ -26,6 +26,7 @@ api:
     enabled: false
   env:
     LOG_LEVEL: INFO
+    INGREDIENT_MAPPING_PATH: "/app/runtime/ingredient-mapping.json"
     CATALOG_CACHE_SECONDS: "300"
     ADMIN_ENABLED: "true"
     ADMIN_MLFLOW_INTERNAL_URL: "http://vishue-mlflow.vishue:5000"
@@ -55,10 +56,14 @@ supabase:
 chatbot:
   env:
     G1_SUPERVISOR_ENABLED: "true"
+    UNIFIED_CONSULTATION_ENABLED: "true"
+    UNIFIED_STATE_CONTRACT_ENABLED: "false"
+    G8_ENABLED: "true"
     # Neo4j/AuraDB retired (ADR-0012). Knowledge uses RDS pgvector (#261).
     NEO4J_URI: ""
     LLM_MODEL: "gpt-6-luna"
     LLM_BASE_URL: "https://api.openai.com/v1"
+    STT_MODEL: "gpt-transcribe"
 
 # No Neo4j copy job in production; knowledge is on RDS pgvector.
 syncGraph:

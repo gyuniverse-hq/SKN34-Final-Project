@@ -15,6 +15,7 @@ from app.schemas.catalog import (
     CatalogIngredients,
     CatalogLook,
     CatalogProduct,
+    CatalogProductFactResponse,
     CatalogProductOption,
     CatalogStyleLook,
     OptionSearchRequest,
@@ -46,9 +47,65 @@ class IngredientLookupError(UpstreamError):
 class CatalogClient:
     """Reads the catalog from the api service, which owns PostgreSQL."""
 
+    supports_celebrity_looks = True
+    supports_product_facts = True
+
     def __init__(self, base_url: str, timeout: float = 15) -> None:
         self._base = base_url.rstrip("/")
         self._timeout = timeout
+
+    async def search_product_facts(self, request: dict) -> CatalogProductFactResponse:
+        settings = get_settings()
+        if not settings.g5_enabled or not settings.g5_internal_token:
+            raise UpstreamError("Internal product facts are unavailable")
+        try:
+            async with httpx.AsyncClient(timeout=self._timeout, follow_redirects=False) as client:
+                response = await client.post(
+                    self._base + "/internal/knowledge/product-facts/search",
+                    headers={"X-G5-Token": settings.g5_internal_token},
+                    json=request,
+                )
+            response.raise_for_status()
+            result = CatalogProductFactResponse.model_validate(response.json())
+            if request.get("skincare") is not None:
+                from app.schemas.skincare_recommendation import SkincareRecommendation
+
+                recommendation = SkincareRecommendation.model_validate(result.recommendation)
+                matches = [
+                    *recommendation.overall_top10,
+                    *(m for group in recommendation.by_concern.values() for m in group),
+                    *(recommendation.balance_matches or []),
+                ]
+                terms = request.get("query", "").casefold().split()
+                if any(
+                    m.product.category != request["category"]
+                    or request.get("productIds") is not None
+                    and m.product.id not in request["productIds"]
+                    or not all(
+                        word in (m.product.name + " " + m.product.name_ko).casefold()
+                        for word in terms
+                    )
+                    for m in matches
+                ):
+                    raise ValueError("Recommendation outside literal product scope")
+            elif result.recommendation is not None:
+                raise ValueError("Unexpected skincare recommendation")
+            ids = [row.product.id for row in result.products]
+            if len(ids) != len(set(ids)) or len(ids) > request.get("limit", 6):
+                raise ValueError("Invalid product fact count")
+            for row in result.products:
+                product = row.product
+                if (
+                    product.category != request["category"]
+                    or request.get("productIds") is not None
+                    and product.id not in request["productIds"]
+                    or request.get("maxPriceKRW") is not None
+                    and not 0 < product.price_krw <= request["maxPriceKRW"]
+                ):
+                    raise ValueError("Product facts outside requested scope")
+            return result
+        except (httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
+            raise UpstreamError("Product facts request failed") from exc
 
     async def ping(self) -> bool | None:
         if not self._base:
@@ -62,7 +119,9 @@ class CatalogClient:
         except (httpx.HTTPError, httpx.InvalidURL, ValueError, TimeoutError):
             return False
 
-    async def _get(self, path: str, key: str, *, search: bool = False) -> list[dict]:
+    async def _get(
+        self, path: str, key: str, *, search: bool = False, optional: bool = False
+    ) -> list[dict]:
         try:
             async with httpx.AsyncClient(
                 timeout=max(40, self._timeout) if search else self._timeout
@@ -70,6 +129,8 @@ class CatalogClient:
                 res = await client.get(self._base + path)
             if search:
                 _log_catalog_http("/api/products", res.status_code)
+            if optional and res.status_code == 404:
+                return []
             res.raise_for_status()
             return res.json()[key]
         except (httpx.HTTPError, KeyError, ValueError) as exc:
@@ -121,6 +182,41 @@ class CatalogClient:
         except (ValueError, TypeError) as exc:
             raise UpstreamError("Invalid style catalog response") from exc
 
+    async def _celebrity_style_looks(self) -> list[CatalogStyleLook]:
+        try:
+            result = []
+            for row in await self._get("/api/celebrity-videos", "videos", optional=True):
+                video_id = row["id"]
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", video_id):
+                    raise ValueError("Invalid registered video ID")
+                title = unicodedata.normalize("NFC", row["title"]).strip()
+                if not title:
+                    continue  # An untitled registration cannot supply a searchable title.
+                result.append(
+                    CatalogStyleLook.model_validate(
+                        {
+                            "id": video_id,
+                            "title": title,
+                            "group": row["celebrityId"],
+                            "tag": "",
+                            "videoUrl": "https://www.youtube.com/watch?v=" + video_id,
+                            "products": row["products"],
+                        }
+                    )
+                )
+            return result
+        except (KeyError, ValueError, TypeError) as exc:
+            raise UpstreamError("Invalid celebrity catalog response") from exc
+
+    async def fetch_consultation_style_looks(self) -> list[CatalogStyleLook]:
+        looks = [*await self.fetch_style_looks(), *await self._celebrity_style_looks()]
+        unique = {}
+        for look in looks:
+            if look.id in unique and unique[look.id] != look:
+                raise UpstreamError("Conflicting registered video identity")
+            unique[look.id] = look
+        return list(unique.values())
+
     async def get_style_look(self, kind: str, look_id: str):
         pattern = r"[A-Za-z0-9_-]{1,64}" if kind == "video" else r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
         if not re.fullmatch(pattern, look_id):
@@ -134,6 +230,12 @@ class CatalogClient:
             matches = [look for look in looks if look.id == look_id]
             if len(matches) > 1:
                 raise ValueError("Duplicate look ID")
+            if not matches and kind == "video":
+                matches = [
+                    look for look in await self._celebrity_style_looks() if look.id == look_id
+                ]
+                if len(matches) > 1:
+                    raise ValueError("Duplicate celebrity look ID")
             return matches[0] if matches else None
         except (ValueError, TypeError) as exc:
             raise UpstreamError("Invalid style catalog response") from exc
@@ -349,11 +451,22 @@ class CatalogClient:
                             raise ValueError("Ingredient predicate mismatch")
                     if check.condition == "price" and check.verdict in {"MATCH", "NOT_MATCH"}:
                         price = item.price
+                        registered_option = (
+                            price is not None
+                            and request.price_basis == "catalog_reference"
+                            and price.observed_basis == "collected_snapshot"
+                            and check.reason == "registered_option_reference"
+                            and bool(price.source_ref and price.source_version)
+                            and (check.source_ref, check.source_version)
+                            == (price.source_ref, price.source_version)
+                        )
                         if (
                             not price
                             or request.price_basis == "current_offer"
                             or price.requested_basis != request.price_basis
+                            or price.observed_basis == "catalog_reference"
                             or price.observed_basis != request.price_basis
+                            and not registered_option
                         ):
                             raise ValueError("Price basis mismatch")
                         if price.observed_basis == "collected_snapshot" and (

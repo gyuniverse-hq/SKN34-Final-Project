@@ -10,6 +10,7 @@ from app.core.errors import UpstreamError
 from app.models.conversation import ChatMemory
 from app.schemas.catalog import CatalogProduct
 from app.schemas.chat import ChatRequest
+from app.schemas.consultation_request import RecommendationInput
 from app.schemas.memory import (
     AppliedColorMemory,
     AppliedMemory,
@@ -273,6 +274,8 @@ def verified_inventory_matches(
 
 def skincare_recommendation_request(
     request: ChatRequest,
+    *,
+    recommendation: RecommendationInput | None = None,
 ) -> tuple[ConsultationMemory | None, SkincareToolInput] | None:
     text = normalize(request.message)
     if (
@@ -282,6 +285,28 @@ def skincare_recommendation_request(
         or _RECOMMENDATION_OPTOUT.search(text)
     ):
         return None
+    if recommendation is not None:
+        # The caller supplies a validated task, never a new interpretation of its wording.
+        if recommendation.pending_memory is not None or ignores_memory(text):
+            return None
+        if recommendation.skin_type_source != "approved_memory":
+            return None
+        matches = [
+            entry
+            for entry in request._consultation_memories
+            if entry.structured
+            and entry.structured.key == "skin.type"
+            and not entry.structured.context
+        ]
+        if len(matches) != 1 or matches[0].structured.value["type"] != recommendation.skin_type:
+            return None
+        if recommendation.skin_type not in {"dry", "oily"}:
+            return None
+        return matches[0], SkincareToolInput(
+            intent_mode="goal_based" if recommendation.goals else "profile_only",
+            goals=list(recommendation.goals),
+            skin_type=recommendation.skin_type,
+        )
     goals = [goal for goal, pattern in _SKINCARE_GOALS.items() if pattern.search(text)]
     if not goals:
         return None

@@ -79,7 +79,7 @@ Realtime 2회와 GPT-Live-1 3회에서 첫 음성이 패치 변경보다 먼저 
 네 모델을 비교할 당시 로컬 챗봇의 전사는 `gpt-live-transcribe`였다. 이번 답변 지연 개선을 적용하면서 로컬 전사 설정을 `STT_MODEL=gpt-transcribe`로 돌렸다. 앱의 실험 모드는 다음 실행 설정으로 선택한다.
 
 1. 기존 로컬 Docker 게이트웨이와 같은 Wi-Fi에서 앱을 연다. 개발용 통합 음성 모드는 한국어 AR 대화 화면에서 마이크 버튼으로 시작한다. 한 세션에서 한 요청을 시험하며, 같은 강도로 립을 복원한 뒤 다음 회차를 시작한다.
-2. 파일 전사 또는 Live 전사는 앱의 `EXPO_PUBLIC_AR_VOICE_MODEL`을 비우고 서버의 `STT_MODEL`을 각각 `gpt-transcribe`, `gpt-live-transcribe`로 지정한다. 서버 설정 변경 후 저장소 루트에서 `docker compose -f infra/compose/compose.yaml --env-file .env up -d --no-deps --build chatbot`을 실행한다.
+2. 파일 전사 또는 Live 전사를 기기 TTS와 비교할 때는 비구독 계정이나 게스트로 접속한다. 앱의 `EXPO_PUBLIC_AR_VOICE_MODEL`을 비우고 서버의 `STT_MODEL`을 각각 `gpt-transcribe`, `gpt-live-transcribe`로 지정한다. 서버 설정 변경 후 저장소 루트에서 `docker compose -f infra/compose/compose.yaml --env-file .env up -d --no-deps --build chatbot`을 실행한다.
 3. Realtime 단독 또는 GPT-Live-1은 Expo 개발 환경의 `EXPO_PUBLIC_AR_VOICE_MODEL`을 각각 `gpt-realtime-2.1-mini`, `gpt-live-1`로 지정하고 Metro를 재시작한 다음 Expo Go에서 다시 로드한다. 이 경로에서는 서버가 현재 화면의 툴 목록과 오디오 전용 SDP로 세션을 만든다. 폰은 마이크 트랙만 추가한다. API 키는 서버에 둔다.
 4. 얼굴 보기 상태에서 같은 명령을 말하고 `[ar-voice-timing]` 로그의 `screenMs`와 `speechMs`를 기록한다. 파일 경로는 마지막 발성 미터 샘플에서 렌더 확인·기기 TTS 시작까지, 통합 경로는 마이크 신호에서 렌더 확인 결과가 WebView로 돌아온 시각·원격 음성 시작까지 잰다. 추적 실패, 다른 액션 선택, 값이 이미 최솟값인 경우는 화면 변경 성공에서 제외하고 실패 사유를 기록한다.
 

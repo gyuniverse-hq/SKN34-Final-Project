@@ -1,5 +1,6 @@
 """Subset of the api service's catalog contract that the graph needs. Unknown fields are ignored."""
 
+from datetime import datetime
 from typing import Annotated, Literal, Self
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, NaiveDatetime, model_validator
@@ -11,6 +12,17 @@ from app.schemas.style_recipe import ReviewedRecipe
 
 class _CatalogModel(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="ignore")
+
+
+class CatalogReviewFact(_CatalogModel):
+    evidence_id: str = Field(min_length=1)
+    product_id: str = Field(min_length=1)
+    title: str
+    text: str = Field(min_length=1)
+    source_type: Literal["collected_review_summary"]
+    source: str = Field(pattern=r"^https://")
+    source_version: str = Field(pattern=r"^[0-9a-f]{64}$")
+    collected_at: datetime
 
 
 ColorFamily = Literal["red", "coral", "pink", "berry", "nude", "brown"]
@@ -49,6 +61,23 @@ class CatalogProduct(_CatalogModel):
     key_ingredients: list[str]
     tags: list[str]
     shades: list[CatalogShade]
+
+
+class CatalogProductFacts(_CatalogModel):
+    product: CatalogProduct
+    facts: list[CatalogReviewFact] = Field(max_length=6)
+
+    @model_validator(mode="after")
+    def same_product(self):
+        if any(f.product_id != self.product.id for f in self.facts):
+            raise ValueError("Review fact belongs to another product")
+        return self
+
+
+class CatalogProductFactResponse(_CatalogModel):
+    products: list[CatalogProductFacts] = Field(max_length=6)
+    exhaustive: Literal[False]
+    recommendation: dict | None = None
 
 
 class CatalogLookItem(_CatalogModel):

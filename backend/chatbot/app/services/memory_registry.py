@@ -249,7 +249,18 @@ def with_verified_option(draft, product, option, locale):
         return draft
     label = normalize(draft.value["productName"])
     deictic = label in {
-        normalize(v) for v in ("이 옵션", "이 상품 옵션", "선택한 옵션", "this option")
+        normalize(v)
+        for v in (
+            "이 옵션",
+            "이 상품 옵션",
+            "선택한 옵션",
+            "this option",
+            "이 제품",
+            "이 상품",
+            "선택한 제품",
+            "선택한 상품",
+            "this product",
+        )
     }
     exact = label == normalize(f"{product.name} {option.name}")
     if not (deictic or exact):

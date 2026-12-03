@@ -446,10 +446,11 @@ test('G4 explains identity counts, texture source and recorded price without inv
         sourceRef: 'fixture://price', sourceVersion: 'p1', limitations: ['timezone_unknown'] },
     }],
   } });
+  await act(async () => buttonWithText(renderer.root, '가격 정보').props.onPress());
   const rows = textRows(renderer).join(' ');
   expect(rows).toContain('chat.option.identities');
-  expect(rows).toContain('chat.option.registeredPrice ₩15,000');
-  expect(rows).toContain('chat.option.snapshot: ₩7,600');
+  expect(rows).not.toContain('₩15,000');
+  expect(rows).toContain('7,600원');
   expect(rows).toContain('chat.option.textureReview');
   expect(rows).toContain('2026-10-27T17:23:57 · chat.option.timezoneUnknown');
   expect(rows).not.toContain('2026-10-27T17:23:57Z');
@@ -468,6 +469,7 @@ test('G4 shows a confirmed option finish and its timezone-qualified snapshot', a
         sourceRef: 'fixture://price', sourceVersion: 'p1' },
     }],
   } });
+  await act(async () => buttonWithText(renderer.root, '가격 정보').props.onPress());
   const rows = textRows(renderer).join(' ');
   expect(rows).toContain('Rose · chat.option.eligible');
   expect(rows).toContain('chat.option.textureOfficial');
@@ -477,7 +479,31 @@ test('G4 shows a confirmed option finish and its timezone-qualified snapshot', a
   await act(async () => renderer.unmount());
 });
 
-test('G4 displays the registered price once and explains an unverified fragrance-free claim', async () => {
+test.each([24000, 36800])('G4 displays the sale option price %i instead of the product floor', async (amountKRW) => {
+  const product = { ...lip, priceKRW: 8000 };
+  const { renderer } = await renderProducts({ products: [product], optionSearch: {
+    schemaVersion: 1, status: 'SUCCESS', products: [product], excludedCount: 0, omittedCount: 0,
+    checkedScope: { candidateProducts: 1, candidateOptions: 1, checkedOptions: 1, unidentifiedOptions: 0, exhaustive: true, stoppedReason: 'COMPLETE', errors: 0 },
+    items: [{ productId: lip.id, shadeId: 'shade-1', optionId: 'sale-option', sourceVersion: 'v1', synthetic: false,
+      group: amountKRW <= 30000 ? 'ELIGIBLE' : 'EXCLUDED',
+      checks: [{ condition: 'price', verdict: amountKRW <= 30000 ? 'MATCH' : 'NOT_MATCH', reason: 'registered_option_reference' }],
+      price: { requestedBasis: 'catalog_reference', observedBasis: 'collected_snapshot', amountKRW,
+        observedAtRaw: '2026-10-27T18:38:19', checkedAt: '2026-12-02T00:00:00Z',
+        sourceRef: 'fixture://sale-option', sourceVersion: 'p1' },
+    }],
+  } });
+  expect(textRows(renderer).join(' ')).not.toContain('8,000');
+  if (amountKRW <= 30000) {
+    expect(textRows(renderer).join(' ')).toContain(`${amountKRW.toLocaleString('ko')}원`);
+    await act(async () => buttonWithText(renderer.root, '가격 정보').props.onPress());
+    expect(textRows(renderer).join(' ')).toContain('2026-10-27T18:38:19');
+  } else {
+    expect(textRows(renderer).join(' ')).not.toContain('36,800');
+  }
+  await act(async () => renderer.unmount());
+});
+
+test('G4 does not display a product floor as the option price and explains an unverified fragrance-free claim', async () => {
   const registeredLip = { ...lip, priceKRW: 5900 };
   const { renderer } = await renderProducts({ products: [registeredLip], optionSearch: {
     schemaVersion: 1, status: 'PARTIAL', products: [registeredLip], excludedCount: 0, omittedCount: 0,
@@ -492,14 +518,13 @@ test('G4 displays the registered price once and explains an unverified fragrance
     }],
   } });
   const rows = textRows(renderer).join(' ');
-  expect(rows).toContain('chat.option.registeredPrice ₩5,900');
-  expect(rows.split('₩5,900')).toHaveLength(2);
+  expect(rows).not.toContain('5,900');
   expect(rows).toContain('chat.option.fragranceUnknown');
   expect(rows).not.toContain('chat.option.snapshot');
   await act(async () => renderer.unmount());
 });
 
-test('G4 keeps the registered price and labels a fragrance-excluded shade during a current-price search', async () => {
+test('G4 does not reinterpret a snapshot as a current price and preserves shade selection', async () => {
   const product = { ...lip, priceKRW: 5900, shades: [
     ...lip.shades,
     { id: 'shade-2', name: 'Pink', hex: '#dd3399' },
@@ -527,8 +552,8 @@ test('G4 keeps the registered price and labels a fragrance-excluded shade during
     },
   });
   const rows = textRows(renderer);
-  expect(rows).toContain('chat.option.registeredPrice ₩5,900');
-  expect(rows.join(' ')).not.toContain('₩7,600');
+  expect(rows.join(' ')).not.toContain('5,900');
+  expect(rows.join(' ')).not.toContain('7,600');
   expect(rows.filter((row) => row === 'chat.option.fragranceUnknown')).toHaveLength(1);
   expect(rows).toContain('Plum');
   expect(rows).toContain('chat.conditionNotMet');

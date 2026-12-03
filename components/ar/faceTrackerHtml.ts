@@ -391,6 +391,9 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     // the eye-and-brow box width / height), so the shader does not run over the whole face.
     eyeScissor: true,
     eyeScissorPad: [0.12, 0.45],
+    // 12-02 (PERF-AR-01): lip zones alone, the same box around the outer lip line (share of the lip box width / height).
+    lipScissor: true,
+    lipScissorPad: [0.25, 0.6],
     powderTint: 0.4,            // blush / contour: share that tints the skin (translucent) instead of covering it
     faceSheen: 0.5,             // finish sheen on blush / shadow / highlighter: peak × skin luminance, by smoothness
     // Eyeliner and mascara: drawn in screen space each frame from the lid landmarks (thin lines
@@ -490,7 +493,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     // the same mask: those frames wait foundSegStillMs. A moving face or a changing scene (a hand coming in) keeps the pace.
     foundSegStillMs: 1500,
     browSegEveryMs: 400,          // 11-17: mask refresh when only the brow (fringe guard) needs it
-    eyeSegEveryMs: 400,           // 11-17 v6: occlusion mask refresh with eye zones only (was 120 ms at >= 20 fps)
+    eyeSegEveryMs: 400,           // 11-17 v6: occlusion mask refresh with eye zones only (was 120 ms at >= 20 fps); 12-02: any colour makeup without foundation / contour
     lightStillMs: 1500,           // scene / light estimate re-read gap while the face and the scene are still (else lightEveryMs)
     sceneStillDiff: 2.5,          // mean |luma change| (0..255) between two scene samples below which the scene counts as still
     faceStillSpeed: 0.05,         // face centre speed (share of the frame per second) below which the face counts as still
@@ -589,6 +592,17 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     lightEveryMs: 500,
     segmentEveryMs: 2000,       // background segmentation (light color) is heavier: run less often
     segmentMinFps: 20,          // and skip it while the frame rate is low
+    // 12-02 (PERF-AR-01): which delegate the selfie segmenter tries first (the other is the fallback). Galaxy Z Flip6, one
+    // call: GPU 117-160 ms, CPU 580 ms.
+    segDelegate: 'GPU',
+    faceDelegate: 'GPU',          // 12-02 (PERF-AR-01): same for the face landmarker (Flip6 detect: GPU 32-38 ms, CPU 62-64 ms)
+    faceWorker: true,             // 12-02 (PERF-AR-01): face landmarker in a worker (see FACE_WORKER_SRC); off = main thread
+    faceWorkerInitMs: 20000,      // give up on the worker (main-thread detection) if its model is not ready by then
+    segWorker: true,              // 12-02 (PERF-AR-01): the selfie segmenter in a second worker while the face worker runs
+    // Flip6: on the GPU that worker took 380-620 ms a call and slowed the face worker 27 → 40 ms (one GPU); on the CPU it
+    // leaves the GPU to the face and the page never waits for it.
+    segWorkerDelegate: 'CPU',
+    segWorkerEveryMs: 1500,       // occlusion-only mask pace on the CPU worker (from one call's start to the next)
     // Video-look skin finish (skinEven / skinWide / clean, 8 camera taps each) is quality-first (user, 11-17): it stays on
     // in full and only backs off when the page is close to unusable (AR_SPEC look-mode budget: below 10 fps drop extras).
     // fps === 0 (first second) keeps full quality.
@@ -1019,6 +1033,9 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
   let guide = null;
   let landmarker = null;
   let landmarkerDelegate = '-';
+  // 12-02 (PERF-AR-01): with the face worker, the camera frame the worker found the face in (an ImageBitmap), drawn instead of
+  // the live video so image and landmarks stay the same frame. null = draw the live video (main-thread detection).
+  let frameSrc = null;
   let segmenter = null;
   let lastVideoTime = -1;
   let lastFaceAt = 0;
@@ -1083,8 +1100,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
       if (!guide) overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
     }
   }
-  window.__kb = { receive: handleMessage };
-  window.addEventListener('message', (e) => handleMessage(e.data));
+  window.__kb = { receive: handleMessage };  window.addEventListener('message', (e) => handleMessage(e.data));
   document.addEventListener('message', (e) => handleMessage(e.data));
 
   // ── Color helpers (sRGB EOTF, AR_SPEC 6-5) ───────────────────────────
@@ -2288,7 +2304,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     if (srcW < 8 || srcH < 8) return;
     const cw = Math.min(256, Math.round(srcW)), ch = Math.max(1, Math.round((cw * srcH) / srcW));
     if (edgeCrop.width !== cw || edgeCrop.height !== ch) { edgeCrop.width = cw; edgeCrop.height = ch; }
-    edgeCropCtx.drawImage(video, x0 * W, y0 * H, srcW, srcH, 0, 0, cw, ch);
+    edgeCropCtx.drawImage(frameSrc || video, x0 * W, y0 * H, srcW, srcH, 0, 0, cw, ch);
     const d = edgeCropCtx.getImageData(0, 0, cw, ch).data;
     // Redness and, for reflections, brightness and saturation of a 3×3 neighbourhood (linear RGB).
     const sampleAt = (nx, ny) => {
@@ -2359,7 +2375,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     if (srcW < 8 || srcH < 8) return;
     const cw = Math.min(192, Math.round(srcW)), ch = Math.max(1, Math.round((cw * srcH) / srcW));
     if (edgeCrop.width !== cw || edgeCrop.height !== ch) { edgeCrop.width = cw; edgeCrop.height = ch; }
-    edgeCropCtx.drawImage(video, x0 * W, y0 * H, srcW, srcH, 0, 0, cw, ch);
+    edgeCropCtx.drawImage(frameSrc || video, x0 * W, y0 * H, srcW, srcH, 0, 0, cw, ch);
     const d = edgeCropCtx.getImageData(0, 0, cw, ch).data;
     const sampleAt = (nx, ny) => {
       const cx = clamp(Math.floor(((nx - x0) / (x1 - x0)) * cw), 0, cw - 1), cy = clamp(Math.floor(((ny - y0) / (y1 - y0)) * ch), 0, ch - 1);
@@ -2712,7 +2728,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     if (sw < 8 || sh < 4) return null;
     const cw = Math.min(L.cropPx, Math.ceil(sw)), ch = Math.max(4, Math.ceil((cw * sh) / sw));
     if (lidCanvas.width !== cw || lidCanvas.height !== ch) { lidCanvas.width = cw; lidCanvas.height = ch; }
-    lidCtx.drawImage(video, x0, y0, sw, sh, 0, 0, cw, ch);
+    lidCtx.drawImage(frameSrc || video, x0, y0, sw, sh, 0, 0, cw, ch);
     const data = lidCtx.getImageData(0, 0, cw, ch).data;
     if (lidLum.length < cw * ch) lidLum = new Float32Array(cw * ch);
     for (let i = 0, n = cw * ch; i < n; i++) lidLum[i] = 0.2126 * data[i * 4] + 0.7152 * data[i * 4 + 1] + 0.0722 * data[i * 4 + 2];
@@ -3410,7 +3426,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     const cheek = meshNrm[50 * 3 + 2] >= meshNrm[280 * 3 + 2] ? 50 : 280;
     const N = 24;
     const x0 = clamp(Math.round(sx[cheek] * W) - N / 2, 0, W - N), y0 = clamp(Math.round(sy[cheek] * H) - N / 2, 0, H - N);
-    grainCtx.drawImage(video, x0, y0, N, N, 0, 0, N, N);
+    grainCtx.drawImage(frameSrc || video, x0, y0, N, N, 0, 0, N, N);
     const d = grainCtx.getImageData(0, 0, N, N).data;
     const L = new Float32Array(N * N);
     for (let i = 0; i < N * N; i++) L[i] = lumOf(toLin(d[i * 4] / 255), toLin(d[i * 4 + 1] / 255), toLin(d[i * 4 + 2] / 255));
@@ -3749,7 +3765,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
   let guardErrors = 0, guardLast = '', renderErrors = 0, renderErrLast = '';
   // HUD 'eye' line (11-06 /ar-debug: look mascara and lashes not seen on the phone): which eye paint reached this page and
   // whether the eye canvas was drawn this frame. 'build' tells a stale Expo Go bundle apart from a renderer fault.
-  const EYE_HUD_BUILD = '1125-lip-3ce-murmuring';
+  const EYE_HUD_BUILD = '1202-perf-seg-cool';
   const eyeDbg = { liner: '-', mascara: '-', lashes: 0, on: false, cw: 0, ch: 0 };
   // Blink (11-08): MediaPipe blendshape eyeBlinkRight/Left (0 open .. 1 closed) per EYE_LINES entry (0 = subject's right
   // eye, landmarks 33/133; 1 = left). NaN until the model returns blendshapes; drawing then falls back to the lid gap.
@@ -4162,8 +4178,13 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     // 11-17 v6 (user: 13~17 fps with the eyeshadow alone; headless: the occlusion segmenter was most of the frame): with
     // eye zones only, the hand / hair occlusion mask refreshes at most every eyeSegEveryMs (a hand over the eye shows a
     // little later), never faster than the low-fps rule below.
-    const eyeOnly = !makeup.lip && !makeup.lipCare && !makeup.blush && !makeup.highlighter && !makeup.contour && !makeup.foundation;
-    if (eyeOnly && foundSkinReady) {
+    // 12-02 (PERF-AR-01, phone 22-24 fps with one lip): any colour makeup without foundation / contour needs the mask for
+    // the occlusion gates only, so lips and cheeks use the same pace (glideOcc scales its step to the longer gap).
+    const occOnly = !makeup.contour && !makeup.foundation;
+    if (occOnly && foundSkinReady) {
+      // 12-02 (PERF-AR-01): the CPU segmenter worker takes 0.5-0.7 s a call on a Flip6; back to back it kept one core busy
+      // and the phone heated into throttling within half a minute (27 → 22 fps). The occlusion mask waits segWorkerEveryMs there.
+      if (segWorker.ready && TUNING.segWorkerDelegate === 'CPU') return TUNING.segWorkerEveryMs;
       const still = faceSpeed < TUNING.faceStillSpeed && sceneChange < TUNING.sceneStillDiff;
       return Math.max(TUNING.eyeSegEveryMs, fps >= TUNING.segmentMinFps ? 0 : still ? TUNING.foundSegStillMs : TUNING.foundSegEveryLowFpsMs);
     }
@@ -4257,12 +4278,20 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     }
     return hit / Math.max(1, pts.length);
   }
+  // occGlide is the step per foundSegEveryMs; a mask that came after a longer gap takes the step those masks would have
+  // taken together, so a hand over the mouth clears the paint as fast at the 400 ms pace as at 120 ms.
+  let occGlideK = TUNING.occGlide, occMaskAt = -1;
   function glideOcc(key, vis) {
     const g = smooth01(TUNING.occCover[0], TUNING.occCover[1], vis);
-    occGate[key] += TUNING.occGlide * (g - occGate[key]);
+    occGate[key] += occGlideK * (g - occGate[key]);
   }
   function updateOccGates(mw, mh, cat) {
     if (!TUNING.makeupOcclusion) { occGate.lip = occGate.eye = occGate.cheek = 1; return; }
+    const t = performance.now();
+    // Up to 13 steps: a 1.5 s worker gap (segWorkerEveryMs) still moves the gate as far as 120 ms masks would have.
+    const steps = occMaskAt < 0 ? 1 : clamp((t - occMaskAt) / TUNING.foundSegEveryMs, 1, 13);
+    occMaskAt = t;
+    occGlideK = 1 - Math.pow(1 - TUNING.occGlide, steps);
     glideOcc('lip', occVisShare(OCC_LIP_PTS, cat, mw, mh, false));
     glideOcc('eye', occVisShare(OCC_EYE_PTS, cat, mw, mh, true));
     glideOcc('cheek', occVisShare(OCC_CHEEK_PTS, cat, mw, mh, false));
@@ -4298,16 +4327,36 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     }
     return { r, g, bl, n, er, eg, eb };
   }
+  // 12-02 (PERF-AR-01, phone: one call stood the frame still 130-160 ms): the six confidence masks (one per class) are read
+  // only for the soft face-skin edge (foundation, contour, brow fringe, highlighter forehead). Lips, cheeks and eyes need
+  // the category mask alone for their occlusion gates, so the segmenter stops making the confidence masks then.
+  let segConfOn = true;
+  let segDelegateUsed = '-', segLightN = 0, segLightPerSec = 0;   // HUD: segmenter delegate, light-colour calls per second
+  function segWantsConfidence() {
+    return !!(makeup.foundation || makeup.contour || makeup.brow || makeup.highlighter);
+  }
   function runSegmenter(now, forLight, forSkin) {
+    // A worker result that never came back must not stop the masks for good.
+    if (segWorker.ready && segmentBusy && performance.now() - segWorker.sentAt > 2000) { segmentBusy = false; segWorker.errors++; }
     if (!segmenter || segmentBusy || (!forLight && !forSkin)) return;
+    const wantConf = segWantsConfidence();
+    if (!segWorker.ready && wantConf !== segConfOn && typeof segmenter.setOptions === 'function') {
+      // The graph is rebuilt with the new outputs; this call waits for it and the next due call segments.
+      segConfOn = wantConf;
+      segmentBusy = true;
+      Promise.resolve()
+        .then(() => segmenter.setOptions({ outputConfidenceMasks: wantConf }))
+        .catch(() => { /* keep whatever outputs the segmenter has */ })
+        .then(() => { segmentBusy = false; });
+      return;
+    }
     const lightSnap = forLight ? statsCtx.getImageData(0, 0, stats.width, stats.height) : null;
     segmentBusy = true;
     segCount++;
-    if (forLight) lastSegmentAt = now;
+    if (forLight) { lastSegmentAt = now; segLightN++; }
     if (forSkin) lastFoundSegAt = now;
     const segT0 = performance.now();
-    try {
-      segmenter.segmentForVideo(video, now, (result) => {
+    const onResult = (result) => {
         segmentBusy = false;
         const mask = result.categoryMask;
         if (!mask) return;
@@ -4361,7 +4410,10 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
           if (ok && light.colorConf > 0.5) light.trusted = light.color.slice();
         }
         postLightHint();
-      });
+      };
+    if (segWorker.ready) { sendSegWorker(onResult); return; }
+    try {
+      segmenter.segmentForVideo(video, now, onResult);
       // The call (and its callback) runs on this thread: this is how long the frame stood still for it (HUD "seg").
       const segMs = performance.now() - segT0;
       foundSegMs = foundSegMs ? foundSegMs + 0.2 * (segMs - foundSegMs) : segMs;
@@ -4376,7 +4428,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     const t0 = performance.now();
     const sw = 128, sh = Math.max(1, Math.round((128 * H) / W));
     if (stats.width !== sw || stats.height !== sh) { stats.width = sw; stats.height = sh; }
-    statsCtx.drawImage(video, 0, 0, sw, sh);
+    statsCtx.drawImage(frameSrc || video, 0, 0, sw, sh);
     const data = statsCtx.getImageData(0, 0, sw, sh).data;
     const linAt = (nx, ny) => {
       const x = clamp(Math.round(nx * sw), 0, sw - 1), y = clamp(Math.round(ny * sh), 0, sh - 1);
@@ -4540,9 +4592,10 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     // Color: Gray World over background pixels (segmenter class 0), blown-out and dark pixels excluded.
     const lightDue = lightSegDue(now);
     const skinDue = wantSkinMask() && now - lastFoundSegAt > skinSegGap();
+    // HUD 'light ms' = the light estimate itself; the segmentation call it may start has its own 'seg' figure.
+    lightMs = performance.now() - t0;
     runSegmenter(now, lightDue, skinDue);
     postLightHint();
-    lightMs = performance.now() - t0;
   }
 
   // ── WebGL renderer ───────────────────────────────────────────────────
@@ -6219,7 +6272,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
       upload() {
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, videoTex);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frameSrc || video);
       },
       uploadFoundSkin(pixels, w, h) {
         if (lost) return;
@@ -6729,7 +6782,22 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
           gl.enable(gl.SCISSOR_TEST);
           gl.scissor(sx0, sy0, Math.max(0, sx1 - sx0), Math.max(0, sy1 - sy0));
         }
-        eyeDbg.scissor = eyeOnly && TUNING.eyeScissor ? 1 : 0;
+        // 12-02 (PERF-AR-01, phone 22-24 fps with one lip): lip zones alone get the same treatment, a scissor around the
+        // outer lip line with room for the edge feather and the mouth-corner fade.
+        const lipOnly = !!lip && !blush && !eye && !liner && !mascara && !browZ && !hl && !contourZ && !foundZ;
+        if (lipOnly && TUNING.lipScissor) {
+          let bx0 = 1, bx1 = 0, by0 = 1, by1 = 0;
+          for (const i of LIPS_OUTER) { bx0 = Math.min(bx0, sx[i]); bx1 = Math.max(bx1, sx[i]); by0 = Math.min(by0, sy[i]); by1 = Math.max(by1, sy[i]); }
+          // Overlip and peak overdraw are shares of the mouth width, so a thin smiling lip keeps a width-based floor too.
+          const padX = TUNING.lipScissorPad[0] * (bx1 - bx0);
+          const padY = Math.max(TUNING.lipScissorPad[1] * (by1 - by0), (TUNING.lipScissorPad[0] * (bx1 - bx0) * W) / Math.max(1, H));
+          let sx0 = Math.max(0, Math.floor(W * (1 - (bx1 + padX)))), sx1 = Math.min(W, Math.ceil(W * (1 - (bx0 - padX))));
+          const sy0 = Math.max(0, Math.floor(H * (1 - (by1 + padY)))), sy1 = Math.min(H, Math.ceil(H * (1 - (by0 - padY))));
+          if (compare) sx0 = Math.max(sx0, Math.floor(W / 2));
+          gl.enable(gl.SCISSOR_TEST);
+          gl.scissor(sx0, sy0, Math.max(0, sx1 - sx0), Math.max(0, sy1 - sy0));
+        }
+        eyeDbg.scissor = eyeOnly && TUNING.eyeScissor ? 1 : lipOnly && TUNING.lipScissor ? 2 : 0;
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
         gl.drawElements(gl.TRIANGLES, FACE_TRIANGLES.length, gl.UNSIGNED_SHORT, 0);
         // The mouth hole too: the outline paints the thin gap of closed lips and leaves an open mouth
@@ -7050,7 +7118,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     hud.textContent = [
       lowHud(),
       expHud(),
-      'fps ' + fps + '  detect ' + detectMs.toFixed(1) + 'ms ' + (shapesOn ? 'bs on' : 'bs off') + ' seg ' + foundSegMs.toFixed(0) + 'ms x' + segPerSec + (faceSpeed < TUNING.faceStillSpeed && sceneChange < TUNING.sceneStillDiff ? ' still' : '') + '  ' + (renderer ? renderer.name : '-') + '  face ' + landmarkerDelegate + '  zoom ' + viewZoom.toFixed(2) + 'x',
+      'fps ' + fps + '  detect ' + detectMs.toFixed(1) + 'ms ' + (shapesOn ? 'bs on' : 'bs off') + ' seg ' + foundSegMs.toFixed(0) + 'ms x' + segPerSec + ' (light ' + segLightPerSec + ', ' + segDelegateUsed + (segWorker.ready ? ' err ' + segWorker.errors + (segmentBusy ? ' busy' : '') : '') + ')' + (faceSpeed < TUNING.faceStillSpeed && sceneChange < TUNING.sceneStillDiff ? ' still' : '') + '  ' + (renderer ? renderer.name : '-') + '  face ' + landmarkerDelegate + '  zoom ' + viewZoom.toFixed(2) + 'x',
       'light rgb ' + light.color.map(f).join(' ') + '  conf ' + f(light.colorConf),
       'bg ' + f(light.bgFraction) + '  seg ' + (segmenter ? 'on' : 'off') + (TUNING.lightColorEdge ? '  edge w ' + f(light.colorEdgeW) : ''),
       'found ' + (makeup.foundation ? 'on ' + makeup.foundation.hex + ' ' + f(makeup.foundation.intensity || 0) : 'off') + '  mask ' + (foundSkinReady ? 'ready' : 'none') + '  skin cat ' + f(foundSkinStat.cat) + ' prob ' + f(foundSkinStat.prob) + '  lower floor ' + f(foundSkinReady ? TUNING.foundLowerFloor * foundOcc : 0) + '  seg call ' + foundSegMs.toFixed(0) + 'ms',
@@ -7083,6 +7151,186 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
       'tone black ' + envM.tone.black.toFixed(0) + ' mid ' + envM.tone.mid.toFixed(0) + ' white ' + envM.tone.white.toFixed(0) + ' hl ' + (100 * envM.tone.hl).toFixed(1) + '% shadow ' + (100 * envM.tone.shadow).toFixed(1) + '% key ' + envM.tone.key.toFixed(3) + ' dr ' + envM.tone.dr.toFixed(1) + ' gamma ' + envM.tone.gamma.toFixed(2),
       'env ' + (envPrimary() || 'ok') + '  on ' + (ENV_GROUPS.flat().filter((id) => envState.on[id]).join(',') || '-') + '  bg/face ' + f(envM.bgLum / Math.max(1e-4, envM.faceLum)) + ' frame ' + f(envM.frameLum) + ' lr ' + f(envM.lr) + ' rb ' + f(envM.rb) + ' gm ' + f(envM.gm) + ' yaw ' + envM.yaw.toFixed(0) + ' pitch ' + envM.pitch.toFixed(0) + ' eye ' + envM.eyePx.toFixed(0) + 'px ' + f(envM.eyeFrac) + ' grain ' + light.grain.toFixed(3) + ' grainN ' + (light.grain * Math.sqrt(Math.max(1e-4, light.skinMeanLum))).toFixed(4) + ' blur ' + f(light.blur) + ' spd ' + f(faceSpeed) + (envM.out ? ' out ' + envM.outIds.join('/') : '') + (performance.now() < envState.camHoldUntil ? ' camhold' : ''),
     ].join(NL);
+  }
+
+  // ── Face worker (12-02, PERF-AR-01) ──────────────────────────────────
+  // Galaxy Z Flip6, Expo Go: the face landmarker held the page 32-41 ms per frame on the main thread, so the page could not
+  // pass 24 fps even with no makeup on (18 fps). The landmarker runs in a worker (GPU on an OffscreenCanvas) instead:
+  // each new camera frame is copied twice (createImageBitmap, ~1.3 ms), one copy goes to the worker, and when its landmarks
+  // come back the other copy is drawn with them (same frame, no makeup lag behind the image). The next frame goes to the
+  // worker before this one is drawn, so detection and drawing overlap. Any failure falls back to main-thread detection.
+  // Only camera frames go to the worker (same page, no network); it downloads the same MediaPipe files as the page.
+  // One source for both workers: kind 'face' (FaceLandmarker) or 'seg' (selfie multiclass ImageSegmenter; the category mask
+  // and, when asked, the face-skin confidence come back as plain arrays).
+  const FACE_WORKER_SRC = [
+    'let lm = null, seg = null, conf = true;',
+    'self.onmessage = async (e) => {',
+    '  const d = e.data;',
+    '  if (d.init) {',
+    '    try {',
+    '      const vision = await import(d.bundle);',
+    '      const files = await vision.FilesetResolver.forVisionTasks(d.wasm);',
+    "      const base = { baseOptions: { modelAssetPath: d.model, delegate: d.delegate || 'GPU' }, runningMode: 'VIDEO' };",
+    "      if ((d.delegate || 'GPU') === 'GPU') base.canvas = new OffscreenCanvas(1, 1);",
+    "      if (d.kind === 'seg') {",
+    '        seg = await vision.ImageSegmenter.createFromOptions(files, Object.assign(base, { outputCategoryMask: true, outputConfidenceMasks: true }));',
+    '      } else {',
+    '        lm = await vision.FaceLandmarker.createFromOptions(files, Object.assign(base, {',
+    '          numFaces: 1, outputFaceBlendshapes: true, minFaceDetectionConfidence: 0.5, minTrackingConfidence: 0.5,',
+    '        }));',
+    '      }',
+    '      self.postMessage({ ready: true });',
+    '    } catch (err) { self.postMessage({ error: String((err && err.message) || err) }); }',
+    '    return;',
+    '  }',
+    '  const t0 = performance.now();',
+    '  if (seg) {',
+    '    const out = { id: d.id };',
+    '    const moved = [];',
+    '    try {',
+    '      if (d.conf !== conf) { await seg.setOptions({ outputConfidenceMasks: d.conf }); conf = d.conf; }',
+    '      seg.segmentForVideo(d.bitmap, d.ts, (r) => {',
+    '        const m = r.categoryMask;',
+    '        if (!m) return;',
+    '        out.w = m.width; out.h = m.height; out.cat = m.getAsUint8Array().slice(); moved.push(out.cat.buffer);',
+    '        const c = r.confidenceMasks && r.confidenceMasks[3];',
+    '        if (c) { out.cw = c.width; out.prob = c.getAsFloat32Array().slice(); moved.push(out.prob.buffer); }',
+    '      });',
+    '    } catch (err) { out.error = String((err && err.message) || err); }',
+    '    try { d.bitmap.close(); } catch (err) { /* already closed */ }',
+    '    out.ms = performance.now() - t0;',
+    '    self.postMessage(out, moved);',
+    '    return;',
+    '  }',
+    '  if (d.options) { try { await lm.setOptions(d.options); } catch (err) { /* keep the previous outputs */ } }',
+    '  const out = { id: d.id, faceLandmarks: [], faceBlendshapes: [] };',
+    '  try {',
+    '    const r = lm.detectForVideo(d.bitmap, d.ts);',
+    '    out.faceLandmarks = r.faceLandmarks || []; out.faceBlendshapes = r.faceBlendshapes || [];',
+    '  } catch (err) { out.error = String((err && err.message) || err); }',
+    '  try { d.bitmap.close(); } catch (err) { /* already closed */ }',
+    '  out.ms = performance.now() - t0;',
+    '  self.postMessage(out);',
+    '};',
+  ].join(NL);
+  const faceWorker = { w: null, ready: false, busy: false, sentAt: 0, fresh: false, capT: 0, id: 0, lastTs: 0, frames: new Map(), result: null, options: null, errors: 0 };
+  function faceWorkerSupported() {
+    return TUNING.faceWorker && typeof Worker === 'function' && typeof OffscreenCanvas === 'function' &&
+      typeof createImageBitmap === 'function' && typeof video.requestVideoFrameCallback === 'function';
+  }
+  // The landmarker interface processFrame uses, answered from the worker's latest result.
+  function faceWorkerLandmarker() {
+    return {
+      lastMs: 0,
+      setOptions(o) { faceWorker.options = Object.assign(faceWorker.options || {}, o); },
+      detectForVideo() { return faceWorker.result || { faceLandmarks: [] }; },
+      close() { stopFaceWorker(); },
+    };
+  }
+  function stopFaceWorker() {
+    try { if (faceWorker.w) faceWorker.w.terminate(); } catch (e) { /* already gone */ }
+    faceWorker.w = null; faceWorker.ready = false; faceWorker.busy = false;
+    faceWorker.frames.forEach((f) => { try { f.keep.close(); } catch (e) { /* already closed */ } });
+    faceWorker.frames.clear();
+  }
+  async function spawnVisionWorker(kind, model, bundleUrl, wasmUrl, delegate) {
+    let w;
+    // A classic worker: MediaPipe loads its wasm loader with importScripts, which a module worker does not have
+    // ("ModuleFactory not set"); the bundle itself comes in through import().
+    try { w = new Worker(URL.createObjectURL(new Blob([FACE_WORKER_SRC], { type: 'text/javascript' }))); }
+    catch (e) { return null; }
+    const ok = await new Promise((res) => {
+      const timer = setTimeout(() => res(false), TUNING.faceWorkerInitMs);
+      w.onmessage = (e) => { if (e.data && (e.data.ready || e.data.error)) { clearTimeout(timer); res(!!e.data.ready); } };
+      w.onerror = () => { clearTimeout(timer); res(false); };
+      w.postMessage({ init: true, kind, bundle: bundleUrl, wasm: wasmUrl, model, delegate: delegate || 'GPU' });
+    });
+    if (!ok) { try { w.terminate(); } catch (e) { /* already gone */ } return null; }
+    return w;
+  }
+  async function startFaceWorker(bundleUrl, wasmUrl) {
+    const w = await spawnVisionWorker('face', MODEL_URL, bundleUrl, wasmUrl);
+    if (!w) return null;
+    faceWorker.w = w;
+    w.onmessage = onFaceWorkerResult;
+    w.onerror = () => { faceWorker.busy = false; faceWorker.errors++; };
+    faceWorker.ready = true;
+    return faceWorkerLandmarker();
+  }
+  // Segmenter worker (12-02, PERF-AR-01): with the face in its worker, one segmentation call (110-140 ms on a Flip6) was the
+  // rest of what held the page (19-21 fps with a lip on). runSegmenter hands its result callback here instead; the callback
+  // gets the same shape (categoryMask / confidenceMasks[3] with width, height and the array getters) a bit later.
+  const segWorker = { w: null, ready: false, id: 0, lastTs: 0, sentAt: 0, pending: null, errors: 0 };
+  async function startSegWorker(bundleUrl, wasmUrl) {
+    const w = await spawnVisionWorker('seg', SEG_MODEL_URL, bundleUrl, wasmUrl, TUNING.segWorkerDelegate);
+    if (!w) return null;
+    segWorker.w = w;
+    w.onmessage = onSegWorkerResult;
+    w.onerror = () => { segmentBusy = false; segWorker.pending = null; segWorker.errors++; };
+    segWorker.ready = true;
+    // runSegmenter only checks that a segmenter exists; this one closes the worker.
+    return { close() { stopSegWorker(); } };
+  }
+  function stopSegWorker() {
+    try { if (segWorker.w) segWorker.w.terminate(); } catch (e) { /* already gone */ }
+    segWorker.w = null; segWorker.ready = false; segWorker.pending = null;
+  }
+  function sendSegWorker(onResult) {
+    const id = ++segWorker.id;
+    const ts = Math.max(Math.round(performance.now()), segWorker.lastTs + 1);
+    segWorker.lastTs = ts;
+    segWorker.sentAt = performance.now();
+    createImageBitmap(video).then((bitmap) => {
+      if (!segWorker.w) { bitmap.close(); segmentBusy = false; return; }
+      segWorker.pending = { id, onResult };
+      segWorker.w.postMessage({ id, bitmap, ts, conf: segWantsConfidence() }, [bitmap]);
+    }).catch(() => { segmentBusy = false; segWorker.errors++; });
+  }
+  function onSegWorkerResult(e) {
+    const d = e.data || {};
+    const p = segWorker.pending;
+    if (!p || p.id !== d.id) return;
+    segWorker.pending = null;
+    // Worker time (HUD "seg"): the page itself no longer stands still for it.
+    foundSegMs = foundSegMs ? foundSegMs + 0.2 * ((d.ms || 0) - foundSegMs) : d.ms || 0;
+    if (d.error || !d.cat) { segmentBusy = false; segWorker.errors++; return; }
+    const categoryMask = { width: d.w, height: d.h, getAsUint8Array: () => d.cat };
+    const confidenceMasks = d.prob ? [null, null, null, { width: d.cw, height: d.h, getAsFloat32Array: () => d.prob }] : undefined;
+    try { p.onResult({ categoryMask, confidenceMasks }); } catch (err) { segmentBusy = false; }
+  }
+  function kickFaceWorker() {
+    if (!faceWorker.ready || faceWorker.busy || !faceWorker.fresh || video.readyState < 2) return;
+    faceWorker.busy = true;
+    faceWorker.sentAt = performance.now();
+    faceWorker.fresh = false;
+    const id = ++faceWorker.id, cap = faceWorker.capT;
+    const ts = Math.max(Math.round(performance.now()), faceWorker.lastTs + 1);
+    faceWorker.lastTs = ts;
+    Promise.all([createImageBitmap(video), createImageBitmap(video)]).then(([send, keep]) => {
+      if (!faceWorker.w) { send.close(); keep.close(); return; }
+      faceWorker.frames.set(id, { keep, cap });
+      const msg = { id, bitmap: send, ts };
+      if (faceWorker.options) { msg.options = faceWorker.options; faceWorker.options = null; }
+      faceWorker.w.postMessage(msg, [send]);
+    }).catch(() => { faceWorker.busy = false; faceWorker.errors++; });
+  }
+  function onFaceWorkerResult(e) {
+    const d = e.data || {};
+    const f = faceWorker.frames.get(d.id);
+    faceWorker.frames.delete(d.id);
+    faceWorker.busy = false;
+    if (d.error) faceWorker.errors++;
+    kickFaceWorker();   // the next camera frame goes to the worker while this one is drawn
+    if (!f) return;
+    faceWorker.result = { faceLandmarks: d.faceLandmarks || [], faceBlendshapes: d.faceBlendshapes || [] };
+    if (landmarker) landmarker.lastMs = d.ms;
+    frameSrc = f.keep;
+    const t0 = performance.now();
+    try { processFrame(t0); } finally {
+      frameSrc = null;
+      try { f.keep.close(); } catch (err) { /* already closed */ }
+    }
+    perfFrame(t0, f.cap, 'cap');
   }
 
   // ── Main loop ────────────────────────────────────────────────────────
@@ -7123,7 +7371,9 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
         }
         const t0 = performance.now();
         const result = landmarker.detectForVideo(video, now);
-        detectMs += (performance.now() - t0 - detectMs) * 0.1;   // HUD: what the landmarker (with blendshapes) costs per frame
+        // HUD: what the landmarker (with blendshapes) costs per frame; the face worker reports its own time.
+        const dMs = typeof landmarker.lastMs === 'number' ? landmarker.lastMs : performance.now() - t0;
+        detectMs += (dMs - detectMs) * 0.1;
         const face = result.faceLandmarks && result.faceLandmarks[0];
         if (face) {
           readBlink(result, now / 1000);
@@ -7185,7 +7435,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     } else { foundSkinReady = false; occGate.lip = occGate.eye = occGate.cheek = 1; }
 
     fpsFrames++;
-    if (now - fpsAt >= 1000) { fps = fpsFrames; fpsFrames = 0; fpsAt = now; segPerSec = segCount; segCount = 0; }
+    if (now - fpsAt >= 1000) { fps = fpsFrames; fpsFrames = 0; fpsAt = now; segPerSec = segCount; segCount = 0; segLightPerSec = segLightN; segLightN = 0; }
 
     try {
       const frameRendered = renderer.render(W, H, pendingRender && pendingRenderZone, !!pendingRestore);
@@ -7264,6 +7514,15 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
   // Prefer requestVideoFrameCallback (fires once per camera frame, AR_SPEC 6-1); else poll with rAF.
   function onVideoFrame(t, meta) {
     video.requestVideoFrameCallback(onVideoFrame);
+    if (faceWorker.ready) {
+      // The worker's results drive processFrame; a camera frame only marks that a new image is there to send.
+      faceWorker.fresh = true;
+      faceWorker.capT = meta ? meta.captureTime || meta.presentationTime || 0 : 0;
+      // A result that never came back (worker hiccup) must not stop the camera: give up on it after a second.
+      if (faceWorker.busy && performance.now() - faceWorker.sentAt > 1000) { faceWorker.busy = false; faceWorker.errors++; }
+      kickFaceWorker();
+      return;
+    }
     const t0 = performance.now();
     processFrame(t0);
     perfFrame(t0, meta ? meta.captureTime || meta.presentationTime || 0 : 0, meta && meta.captureTime ? 'cap' : 'pres');
@@ -7408,19 +7667,35 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     startLoop();
 
     let vision, files;
+    const bundleUrl = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@' + VERSION + '/vision_bundle.mjs';
+    const wasmUrl = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@' + VERSION + '/wasm';
     try {
-      vision = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@' + VERSION + '/vision_bundle.mjs');
-      files = await vision.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@' + VERSION + '/wasm');
-      try { landmarker = await createLandmarker(vision, files, 'GPU'); landmarkerDelegate = 'gpu'; }
-      catch (e) { landmarker = await createLandmarker(vision, files, 'CPU'); landmarkerDelegate = 'cpu'; }
+      vision = await import(bundleUrl);
+      files = await vision.FilesetResolver.forVisionTasks(wasmUrl);
+      // 12-02 (PERF-AR-01): the face worker first; main-thread detection if it does not start.
+      if (faceWorkerSupported()) {
+        try { const wl = await startFaceWorker(bundleUrl, wasmUrl); if (wl) { landmarker = wl; landmarkerDelegate = 'gpu-worker'; } } catch (e) { stopFaceWorker(); }
+      }
+      if (!landmarker) {
+        const faceFirst = TUNING.faceDelegate === 'CPU' ? 'CPU' : 'GPU', faceSecond = faceFirst === 'CPU' ? 'GPU' : 'CPU';
+        try { landmarker = await createLandmarker(vision, files, faceFirst); landmarkerDelegate = faceFirst.toLowerCase(); }
+        catch (e) { landmarker = await createLandmarker(vision, files, faceSecond); landmarkerDelegate = faceSecond.toLowerCase(); }
+      }
     } catch (e) {
       setStatus('unavailable', 'model: ' + String(e && e.message));
       return;
     }
     // Segmenter feeds light color and the foundation face-skin mask; AR keeps running without it.
-    try { segmenter = await createSegmenter(vision, files, 'GPU'); }
-    catch (e) {
-      try { segmenter = await createSegmenter(vision, files, 'CPU'); } catch (e2) { segmenter = null; }
+    // 12-02 (PERF-AR-01): in its own worker when the face worker runs; on the page otherwise.
+    if (faceWorker.ready && TUNING.segWorker) {
+      try { segmenter = await startSegWorker(bundleUrl, wasmUrl); if (segmenter) segDelegateUsed = String(TUNING.segWorkerDelegate).toLowerCase() + '-worker'; } catch (e) { stopSegWorker(); segmenter = null; }
+    }
+    if (!segmenter) {
+      const segFirst = TUNING.segDelegate === 'CPU' ? 'CPU' : 'GPU', segSecond = segFirst === 'CPU' ? 'GPU' : 'CPU';
+      try { segmenter = await createSegmenter(vision, files, segFirst); segDelegateUsed = segFirst.toLowerCase(); }
+      catch (e) {
+        try { segmenter = await createSegmenter(vision, files, segSecond); segDelegateUsed = segSecond.toLowerCase(); } catch (e2) { segmenter = null; }
+      }
     }
   }
 

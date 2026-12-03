@@ -1,3 +1,5 @@
+import hashlib
+import json
 from dataclasses import dataclass
 from datetime import date
 
@@ -16,9 +18,16 @@ from app.models import (
     YtCatalogProductLinkRow,
 )
 from app.models.admin import ProductAdminStateRow
-from app.models.raw_oliveyoung import RawOyCategoryRow, RawOyProductRow, RawOyReviewSummaryRow
+from app.models.raw_oliveyoung import (
+    RawOyCategoryRow,
+    RawOyProductRow,
+    RawOyReviewAiFeatureRow,
+    RawOyReviewSummaryRow,
+)
 from app.models.skincare import SkincareServingRow
 from app.schemas.catalog import CatalogBundle, CelebLook, LookItem, Product, Shade, Store
+from app.schemas.product_consultation import ProductFacts, ProductReviewFact
+from app.schemas.skincare import SkincareSnapshot
 
 
 @dataclass(frozen=True)
@@ -124,6 +133,100 @@ class CatalogRepository:
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
+
+    async def consultation_skincare_snapshot(self):
+        row = await self._session.get(SkincareServingRow, 1)
+        return SkincareSnapshot.model_validate(row.payload) if row else None
+
+    async def consultation_facts(self, request):
+        raw, review = RawOyProductRow, RawOyReviewAiFeatureRow
+        latest = (
+            select(func.max(review.collected_at))
+            .where(review.goods_no == raw.goods_no)
+            .correlate(raw)
+            .scalar_subquery()
+        )
+        stmt = _visible_products(
+            select(ProductRow, raw.product_url, review)
+            .join(raw, ProductRow.id == func.concat("oy-", func.lower(raw.goods_no)))
+            .join(review, and_(review.goods_no == raw.goods_no, review.collected_at == latest))
+            .where(
+                ProductRow.category == request.category,
+                raw.delisted_at.is_(None),
+                review.description.is_not(None),
+                review.description != "",
+            )
+        )
+        if request.product_ids is not None:
+            stmt = stmt.where(ProductRow.id.in_(request.product_ids))
+        if request.max_price_krw is not None:
+            stmt = stmt.where(
+                ProductRow.price_krw > 0, ProductRow.price_krw <= request.max_price_krw
+            )
+        if request.product_type:
+            label = {"foundation": "파운데이션", "cushion": "쿠션"}[request.product_type]
+            stmt = stmt.join(
+                RawOyCategoryRow,
+                raw.category_no == RawOyCategoryRow.category_no,
+            ).where(
+                raw.std_category_code == label,
+                RawOyCategoryRow.category_name == label,
+            )
+        for word in request.query.lower().split():
+            stmt = stmt.where(
+                func.lower(ProductRow.brand + " " + ProductRow.name).contains(
+                    word,
+                    autoescape=True,
+                )
+            )
+        # At most 72 reviewed rows, then six products/six facts per product.
+        rows = (
+            await self._session.execute(
+                stmt.order_by(
+                    ProductRow.price_krw,
+                    ProductRow.id,
+                    review.seq,
+                )
+                .limit(72)
+                .execution_options(autoflush=False)
+            )
+        ).all()
+        products = {}
+        for product, url, fact in rows:
+            if not url or not url.startswith("https://"):
+                continue
+            if product.id not in products:
+                if len(products) >= request.limit:
+                    continue
+                products[product.id] = ProductFacts(product=_product(product), facts=[])
+            target = products[product.id]
+            if len(target.facts) >= 6:
+                continue
+            version = hashlib.sha256(
+                json.dumps(
+                    [
+                        product.id,
+                        fact.seq,
+                        fact.collected_at.isoformat(),
+                        fact.title,
+                        fact.description,
+                        url,
+                    ],
+                    ensure_ascii=False,
+                ).encode()
+            ).hexdigest()
+            target.facts.append(
+                ProductReviewFact(
+                    evidence_id="review:" + version,
+                    product_id=product.id,
+                    title=fact.title or "",
+                    text=fact.description,
+                    source=url,
+                    source_version=version,
+                    collected_at=fact.collected_at,
+                )
+            )
+        return list(products.values())
 
     async def search_products(
         self,

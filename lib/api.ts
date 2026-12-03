@@ -194,7 +194,13 @@ export function subscribeArIdentityChange(listener: () => void): () => void {
 export async function apiPostOwned<T>(
   path: string,
   body: unknown,
-  options: { expectedOwner?: ArRequestOwner; timeoutMs?: number; signal?: AbortSignal; transcriptionContext?: string } = {}
+  options: {
+    expectedOwner?: ArRequestOwner;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    transcriptionContext?: string;
+    readResponse?: (response: Response) => Promise<T>;
+  } = {}
 ): Promise<{ data: T; owner: ArRequestOwner }> {
   let changed = false;
   const unsubscribe = subscribeArIdentityChange(() => { changed = true; });
@@ -211,7 +217,7 @@ export async function apiPostOwned<T>(
     const res = await apiRequest(path, { method: 'POST', headers, body: audio ? body : JSON.stringify(body) }, {
       baseUrl: CHAT_API_BASE_URL, timeoutMs: options.timeoutMs, fixedToken: { value: token }, signal: options.signal,
     });
-    const data = (await res.json()) as T;
+    const data = options.readResponse ? await options.readResponse(res) : (await res.json()) as T;
     const latest = await arCredentials();
     if (changed || owner.kind !== latest.owner.kind || owner.id !== latest.owner.id) {
       throw new ApiError('AR request owner changed', 0, 'ar_owner_changed');

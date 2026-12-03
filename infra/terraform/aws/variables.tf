@@ -53,7 +53,9 @@ variable "redis_node_type" {
 }
 
 variable "github_repository" {
-  description = "owner/name of the GitHub repo allowed to assume the ECR push role via OIDC."
+  # Org enabled unique OIDC subject claims: repo:ORG@ORG_ID/NAME@REPO_ID:...
+  # CloudTrail: repo:gyuniverse-hq@322421387/SKN34-Final-Project@1426350896:ref:refs/heads/main
+  description = "GitHub OIDC sub repo fragment (with org/repo numeric IDs when unique claims are on)."
   type        = string
-  default     = "gyuniverse-hq/SKN34-Final-Project"
+  default     = "gyuniverse-hq@322421387/SKN34-Final-Project@1426350896"
 }

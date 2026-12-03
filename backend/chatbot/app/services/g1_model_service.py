@@ -12,6 +12,7 @@ from app.schemas.catalog import BaseProductType
 from app.schemas.chat import ChatRequest
 from app.schemas.supervisor import IngredientPlanCondition, SearchPlan, SupervisorModel
 from app.services.consultation_memory import prompt_memories
+from app.services.general_consultation_service import build_messages
 
 logger = logging.getLogger(__name__)
 PROMPT_VERSION = "g1-ko-v7"
@@ -105,24 +106,28 @@ def requests_general_explanation(message: str) -> bool:
     )
 
 
-async def explain_general_question(request: ChatRequest, llm) -> str:
+async def explain_general_question(request: ChatRequest, llm, *, with_products: bool = True) -> str:
     """Explain the general question without sending Catalog descriptions to the model."""
     try:
-        answer = await llm.complete(
-            [
-                {
-                    "role": "system",
-                    "content": (
-                        "사용자의 질문에서 뷰티 개념이나 사용법만 한국어로 설명하세요. "
-                        "브랜드, 상품명, 가격, 성분 검증이나 진단을 언급하지 마세요. "
-                        "구매나 AR 실행도 언급하지 마세요. "
-                        "상품 결과가 뒤따르므로 상품을 추천하지 않겠다는 말은 하지 마세요. "
-                        "모르는 사실을 단정하지 말고 제품별 차이가 있으면 알려주세요."
-                    ),
-                },
-                {"role": "user", "content": request.message},
-            ]
-        )
+        if not with_products or request.locale != "ko":
+            # Reuse the existing localized general prompt, without Catalog/RAG retrieval.
+            answer = await llm.complete(build_messages(request, []))
+        else:
+            answer = await llm.complete(
+                [
+                    {
+                        "role": "system",
+                        "content": (
+                            "사용자의 질문에서 뷰티 개념이나 사용법만 한국어로 설명하세요. "
+                            "브랜드, 상품명, 가격, 성분 검증이나 진단을 언급하지 마세요. "
+                            "구매나 AR 실행도 언급하지 마세요. "
+                            "상품 결과가 뒤따르므로 상품을 추천하지 않겠다는 말은 하지 마세요. "
+                            "모르는 사실을 단정하지 말고 제품별 차이가 있으면 알려주세요."
+                        ),
+                    },
+                    {"role": "user", "content": request.message},
+                ]
+            )
     except UpstreamError as exc:
         raise ApiError(502, "Chatbot is temporarily unavailable", "upstream_error") from exc
     if not isinstance(answer, str) or not answer.strip():

@@ -93,6 +93,8 @@ function CompoundPrice({ price }: { price: VerifiedPrice }) {
       <Text style={styles.notice}>{t(price.observedBasis === 'catalog_reference' ? 'chat.compound.catalogPrice' : 'chat.compound.collectedPrice')}</Text>
       {host ? <Text style={styles.notice}>{t('chat.compound.priceSite', { host })}</Text> : null}
       <Text style={styles.notice}>{verifiedDate ? t('chat.compound.priceDay', { day: verifiedDate }) : t('chat.compound.noPriceDay')}</Text>
+      {price.observedAtRaw ? <Text style={styles.notice}>{price.observedAtRaw} · {t('chat.option.timezoneUnknown')}</Text> :
+        price.observedAt ? <Text style={styles.notice}>{price.observedAt}</Text> : null}
     </View> : null}
   </View>;
 }
@@ -330,7 +332,7 @@ export function ChatProducts({ optionSearch, sourceProducts, products, loading, 
                     <Text style={styles.brand}>{product.brand}</Text>
                     <Text style={styles.name}>{product.name}</Text>
                     <Text style={styles.notice}>{productCategory ? t(`shop.cat.${productCategory}` as TranslationKey) : t('chat.conditionUnknown')}</Text>
-                    <Text style={styles.price}>{t(registeredPrice ? 'chat.option.registeredPrice' : 'chat.referencePrice')} {Number.isFinite(product.priceKRW) && product.priceKRW > 0 ? formatKRW(product.priceKRW) : t('chat.conditionUnknown')}</Text>
+                    {!optionSearch ? <Text style={styles.price}>{t(registeredPrice ? 'chat.option.registeredPrice' : 'chat.referencePrice')} {Number.isFinite(product.priceKRW) && product.priceKRW > 0 ? formatKRW(product.priceKRW) : t('chat.conditionUnknown')}</Text> : null}
                   </View>
                 </View>
                 <View style={styles.productBody}>
@@ -363,7 +365,7 @@ export function ChatProducts({ optionSearch, sourceProducts, products, loading, 
                             : t(({ price: 'chat.option.price', texture: 'chat.option.texture', fragrance_free: 'chat.option.fragrance', moisturizing: 'chat.option.moisturizing' } as Record<string, TranslationKey>)[check.condition] ?? 'chat.option.unsupported');
                           return <Text key={index} style={styles.notice}>{label}: {t(check.verdict === 'MATCH' ? 'chat.conditionMet' : check.verdict === 'NOT_MATCH' ? 'chat.conditionNotMet' : check.verdict === 'ERROR' ? 'chat.option.error' : 'chat.conditionUnknown')}{check.condition === 'ingredient' && check.verdict === 'UNKNOWN' ? ` · ${t(check.reason === 'absence_not_verifiable' ? 'chat.ingredient.partial' : check.reason === 'evidence_requires_review' ? 'chat.ingredient.review' : 'chat.ingredient.unknown')}` : ''}</Text>;
                         })}
-                        {priceBasis === 'collected_snapshot' && item.price?.observedBasis === 'collected_snapshot' ? <Text style={styles.notice}>{t('chat.option.snapshot')}: {formatKRW(item.price.amountKRW)} · {item.price.observedAt ?? (item.price.observedAtRaw ? `${item.price.observedAtRaw} · ${t('chat.option.timezoneUnknown')}` : t('chat.option.noObservation'))}</Text> : null}
+                        {item.price?.observedBasis === 'collected_snapshot' && item.price.requestedBasis !== 'current_offer' ? <CompoundPrice price={item.price} /> : null}
                       </View>
                     ))}
                     {selectedShade && !productOptions.some((item) => item.shadeId === selectedShade.id) ? <Text style={styles.notice}>{t('chat.option.selectionUnverified')}</Text> : null}

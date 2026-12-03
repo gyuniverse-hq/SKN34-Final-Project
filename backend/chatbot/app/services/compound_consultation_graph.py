@@ -29,6 +29,7 @@ from app.schemas.compound_consultation import (
     TaskResult,
     VerifiedOption,
 )
+from app.schemas.consultation_task import ProductRequirement
 from app.services import compound_consultation_service as specialists
 from app.services.beauty_consultation_service import _explicit_krw_budget, _requested_price_basis
 from app.services.consultation_task_adapter import adapt_specialist
@@ -72,6 +73,11 @@ unsupportedProductConditions에 지원하지 않는 제형·사용 조건을 명
 knowledge/clarify에서는 goal을 절대 생성하지 않는다. 미지원 상품 조건을 담으려고
 goal.goals에 임의의 dryness 등을 추가하면 안 된다. unsupportedProductConditions만 사용한다.
 recentMessages의 상황 확인에 답한 경우 원래 설명·상품 요청을 유지한다.
+existingProductFilters는 검증된 기존 상품 세션의 검색 조건이며 복합 상담 목표가 아니다.
+그 상품의 예산·성분·종류 등 검색 조건 변경이나 설명 출력 철회만 요청하면
+action=other, goal=null로 기존 상품 상담에 돌려보낸다. 과거 설명을 새로 실행하지 않는다.
+현재 요청이 새 관리 설명과 적합한 제품 추천을 함께 요구하면 기존 start 규칙을 적용한다.
+기존 상품 필터로 피부 고민·피부 타입·복합 상담 목표를 만들어 넣지 않는다.
 사용자가 확인한 목표로 start하고 question에 원래 상황과 확인된 정보를 함께 담는다.
 기존 목표가 있고 사용자가 목표, 설명만 요청, 제품 재요청, 예산,
 제외 성분 또는 조회 범위를 조정하면 refine.
@@ -113,7 +119,7 @@ def is_search_condition_change(message):
     )
 
 
-def may_plan(req, *, previous=False):
+def may_plan(req, *, previous=False, product_owner=False):
     return bool(
         getattr(get_settings(), "g8_enabled", False)
         and req.locale == "ko"
@@ -135,16 +141,19 @@ def may_plan(req, *, previous=False):
                 and (_ADVICE.search(req.message) or EXECUTION_REQUEST.search(req.message))
             )
             or _CONDITION_CHANGE.search(req.message)
-            or any(
-                turn.role == "user" and _SHOP.search(turn.text) and _ADVICE.search(turn.text)
-                for turn in req.recent_messages
+            or (
+                not product_owner
+                and any(
+                    turn.role == "user" and _SHOP.search(turn.text) and _ADVICE.search(turn.text)
+                    for turn in req.recent_messages
+                )
             )
         )
     )
 
 
-async def interpret(req, llm, previous: CompoundContext | None):
-    if not may_plan(req, previous=previous is not None):
+async def interpret(req, llm, previous: CompoundContext | None, *, product_context=None):
+    if not may_plan(req, previous=previous is not None, product_owner=product_context is not None):
         return None
     choose = getattr(llm, "complete_with_tools", None)
     if choose is None or not llm.configured:
@@ -159,6 +168,11 @@ async def interpret(req, llm, previous: CompoundContext | None):
                     "utterance": req.message,
                     "recentMessages": [turn.model_dump() for turn in req.recent_messages],
                     "previousGoal": previous.goal.model_dump(by_alias=True) if previous else None,
+                    "existingProductFilters": product_context.filters.model_dump(
+                        mode="json", by_alias=True
+                    )
+                    if product_context is not None
+                    else None,
                     "previousKnowledgeConditions": [
                         {"ingredientName": p.ingredient_name, "operator": p.operator}
                         for p in previous.knowledge_search.conditions
@@ -276,6 +290,9 @@ class RunContext:
     llm: object = None
     knowledge_state: KnowledgeSearchState | None = None
     task_results: dict = field(default_factory=dict)
+    product_requirement: ProductRequirement | None = None
+    researcher: object = None
+    read_retries: int | None = None
 
 
 def can_reuse_candidates(goal, previous, requested=True):
@@ -412,6 +429,8 @@ async def execute_ready(state: RunState, runtime: Runtime[RunContext]):
             )
             search_state.conditions = search_conditions
         inputs = {"goal": task.goal.model_dump(mode="json", by_alias=True)}
+        if ctx.product_requirement is not None:
+            inputs["productRequirement"] = ctx.product_requirement.model_dump(mode="json")
         if task.agent == "verify":
             inputs["knowledgeConditions"] = [
                 c.model_dump(mode="json", by_alias=True) for c in search_conditions
@@ -439,7 +458,8 @@ async def execute_ready(state: RunState, runtime: Runtime[RunContext]):
             async with asyncio.timeout(limit), semaphore:
                 if task.agent == "knowledge":
                     research = await specialists.research(
-                        ctx.question or specialists.care_question(ctx.goal.goals)
+                        ctx.question or specialists.care_question(ctx.goal.goals),
+                        **({"consult": ctx.researcher} if ctx.researcher is not None else {}),
                     )
                     result.knowledge = research.reply
                     result.knowledge_coverage = research.coverage
@@ -473,6 +493,7 @@ async def execute_ready(state: RunState, runtime: Runtime[RunContext]):
                         deadline=ctx.deadline,
                         search_conditions=search_conditions,
                         deferred_ingredients=search_state.deferred_ingredients,
+                        product_requirement=ctx.product_requirement,
                     )
                     search_state.deferred_ingredients = list(
                         dict.fromkeys(
@@ -534,7 +555,12 @@ def assess(state: RunState, runtime: Runtime[RunContext]):
     retry = bool(
         "P1" in results
         and results["P1"].status == "failed"
-        and state["attempts"] <= get_settings().g8_read_retries
+        and state["attempts"]
+        <= (
+            runtime.context.read_retries
+            if runtime.context.read_retries is not None
+            else get_settings().g8_read_retries
+        )
         and monotonic() < runtime.context.deadline
     )
     if retry:
@@ -573,7 +599,7 @@ def finish(state: RunState, runtime: Runtime[RunContext]):
         answer=specialists.compose(
             display, knowledge, research.knowledge_coverage if research else None
         ),
-        knowledge=knowledge,
+        knowledge=knowledge if ctx.goal.wants_knowledge else None,
         compound=display,
         products=[],
         chat_context=BeautyContext(issued_at=0, filters=BeautyFilters(), compound=context),
@@ -615,6 +641,9 @@ async def run_compound(
     llm=None,
     knowledge_action="keep",
     remove_knowledge_ingredients=(),
+    product_requirement: ProductRequirement | None = None,
+    researcher=None,
+    read_retries=None,
 ):
     settings = get_settings()
     state = (
@@ -658,6 +687,9 @@ async def run_compound(
         trace,
         llm,
         state,
+        product_requirement=product_requirement,
+        researcher=researcher,
+        read_retries=read_retries,
     )
     output = await _graph.ainvoke({}, context=ctx)
     return output["response"]

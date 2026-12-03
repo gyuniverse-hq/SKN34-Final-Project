@@ -142,7 +142,7 @@ REFINEMENT = {
 }
 
 
-async def search_style(req: ChatRequest, catalog, llm) -> ChatResponse:
+async def search_style(req: ChatRequest, catalog, llm, *, bound_comparison=None) -> ChatResponse:
     if catalog is None:
         raise ApiError(503, "Look catalog unavailable", "catalog_unavailable")
     try:
@@ -164,6 +164,26 @@ async def search_style(req: ChatRequest, catalog, llm) -> ChatResponse:
         raise ApiError(502, "Look catalog unavailable", "style_search_unavailable") from exc
 
     text = TEXT[req.locale]
+    if bound_comparison is not None:
+        available = {(item.kind, item.look_id): item for item in candidates}
+        selected = [available.get((ref.kind, ref.look_id)) for ref in bound_comparison]
+        if len(selected) < 2 or any(item is None for item in selected):
+            return ChatResponse(answer=text["missing"], products=[], result_type="clarification")
+        notice = {
+            "ko": "등록된 제목과 태그의 차이예요. 실제 메이크업 특징은 확인되지 않았어요.",
+            "en": "These are title and tag differences; actual makeup details are unverified.",
+            "ja": "登録タイトルとタグの違いです。実際のメイクの特徴は未確認です。",
+            "zh": "以下是登记标题和标签的差异，实际妆容特点尚未核实。",
+        }[req.locale]
+        return ChatResponse(
+            answer=notice
+            + "\n"
+            + "\n".join(
+                f"{i}. {item.title}: {' · '.join(item.tags)}" for i, item in enumerate(selected, 1)
+            ),
+            products=[],
+            style_status="ready",
+        )
     if req.previous_style_candidates:
         available = {(item.kind, item.look_id): item for item in candidates}
         numbered_previous = [

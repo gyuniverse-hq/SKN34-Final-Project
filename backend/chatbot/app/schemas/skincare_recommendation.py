@@ -21,7 +21,8 @@ class SkincareToolInput(BaseModel):
 
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="forbid")
 
-    goals: list[SkinGoal] = Field(min_length=1, max_length=7)
+    intent_mode: Literal["goal_based", "profile_only"] = "goal_based"
+    goals: list[SkinGoal] = Field(max_length=7)
     skin_type: SkinType | None = None
     irritation_signal: Literal["caution", "none", "unknown"] | None = None
 
@@ -29,6 +30,14 @@ class SkincareToolInput(BaseModel):
     def unique_goals(self) -> Self:
         if len(set(self.goals)) != len(self.goals):
             raise ValueError("Duplicate skincare goals")
+        if self.intent_mode == "goal_based" and not self.goals:
+            raise ValueError("Goal-based recommendation requires explicit goals")
+        if self.intent_mode == "profile_only" and (
+            self.goals
+            or self.skin_type not in {"dry", "oily"}
+            or self.irritation_signal is not None
+        ):
+            raise ValueError("Profile-only recommendation requires one supported skin type")
         return self
 
 

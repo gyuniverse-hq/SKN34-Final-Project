@@ -43,6 +43,7 @@ from app.schemas.owned_look_context import (
     OwnedLookOutcome,
 )
 from app.schemas.product_style_consultation import ProductStyleContext
+from app.schemas.skincare_recommendation import SkincareToolInput
 from app.schemas.style_recipe import (
     StyleCandidate,
     StyleCandidateRef,
@@ -259,6 +260,25 @@ class ProductEvidence(ArModel):
     fragrance_status: Literal["unknown"] = "unknown"
 
 
+class NativeProductRead(ArModel):
+    """Server-only continuation input, protected by the enclosing native session."""
+
+    version: Literal[1] = 1
+    operation: Literal["search", "recommend_profile"]
+    product_requirement: ProductRequirement | None = None
+    recommendation_input: SkincareToolInput | None = None
+    requires_memory: bool = Field(default=False, strict=True)
+    unsupported_requirements: tuple[Annotated[str, Field(max_length=1000)], ...] = Field(
+        default=(), max_length=8
+    )
+
+    @model_validator(mode="after")
+    def coherent_read(self) -> Self:
+        if (self.operation == "recommend_profile") != (self.recommendation_input is not None):
+            raise ValueError("Only a profile recommendation carries its exact recommendation input")
+        return self
+
+
 class RecentChatMessage(ArModel):
     id: ArIdentifier
     role: Literal["user", "assistant"]
@@ -283,6 +303,7 @@ class PendingClarification(ArModel):
 
 
 class ChatRequest(ApiModel):
+    _native_product_read: NativeProductRead | None = PrivateAttr(default=None)
     _comparison_question: ParentQuestion | None = PrivateAttr(default=None)
     _comparison_followup: bool = PrivateAttr(default=False)
     _product_requirement: ProductRequirement | None = PrivateAttr(default=None)
@@ -308,6 +329,7 @@ class ChatRequest(ApiModel):
     _owned_look_answer: tuple[str, str, str, str] | None = PrivateAttr(default=None)
     _question_answers: list[tuple[ParentQuestion, str]] = PrivateAttr(default_factory=list)
     _g7_execution: object | None = PrivateAttr(default=None)
+    _server_consultation_state: object | None = PrivateAttr(default=None)
     _consented_memories: list[str] = PrivateAttr(default_factory=list)
     _consultation_memories: tuple[ConsultationMemory, ...] | None = PrivateAttr(default=None)
     _memory_epoch: int | None = PrivateAttr(default=None)
@@ -570,6 +592,9 @@ class ChatIngredientResult(CatalogIngredients):
 
 
 class ChatResponse(ApiModel):
+    _native_product_read: NativeProductRead | None = PrivateAttr(default=None)
+    _specialist_read_result: tuple[ConsultationTaskResult, str] | None = PrivateAttr(default=None)
+    _next_consultation_state: object | None = PrivateAttr(default=None)
     consultation: ConsultationSummary | None = Field(default=None, exclude_if=lambda v: v is None)
     _comparison_choices: list[ComparisonChoice] = PrivateAttr(default_factory=list)
     _comparison_price_basis: (
@@ -670,6 +695,9 @@ class ChatSessionState(ArModel):
     result_set_id: UUID
     state_version: Annotated[int, Field(strict=True, ge=1, le=2**53 - 1)]
     context: BeautyContext
+    native_product_read: NativeProductRead | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     evidence_refs: list[dict[str, str | None]] = Field(default_factory=list, max_length=6)
     created_at: int
     result_created_at: int

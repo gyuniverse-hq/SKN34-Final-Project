@@ -26,6 +26,31 @@ from app.models.raw_oliveyoung import RawOyIngredientRow as Oy
 from app.schemas.ingredient import IngredientIdentity
 
 QUERY_RULE = "mfds-query-v1"
+# A versioned vocabulary, not a prefix/substring match against arbitrary ingredient names.
+CERAMIDE_FAMILY = (
+    "세라마이드엔피",
+    "세라마이드엔지",
+    "세라마이드오피",
+    "세라마이드에이지",
+    "세라마이드에이피",
+    "세라마이드엔에스",
+    "세라마이드이엔피",
+    "세라마이드이오피",
+    "세라마이드에이에스",
+    "세라마이드이오에스",
+)
+CERAMIDE_FAMILY_NAMES = {"세라마이드", "세라마이드 계열", "ceramide", "ceramides"}
+HYALURONIC_FAMILY = ("하이알루로닉애씨드", "소듐하이알루로네이트")
+QUERY_FAMILIES = {
+    **{
+        name: ("세라마이드 계열 (ceramide-family-v1)", CERAMIDE_FAMILY)
+        for name in CERAMIDE_FAMILY_NAMES
+    },
+    **{
+        name: ("히알루론산 계열 (hyaluronic-family-v1)", HYALURONIC_FAMILY)
+        for name in ("히알루론산", "히알루론산 계열")
+    },
+}
 
 
 def _official_synonyms(value: str | None) -> set[str]:
@@ -84,6 +109,8 @@ class OptionIngredientMatch:
     identity: IngredientIdentity | None = None
     status: str = "literal"
     suggestions: tuple[str, ...] = ()
+    family_members: tuple[IngredientIdentity, ...] = ()
+    family_name: str | None = None
 
 
 def _suggestions(rows):
@@ -202,6 +229,18 @@ class IngredientIdentityRepository:
 
     async def resolve_option_name(self, name: str) -> OptionIngredientMatch:
         target = _name(name).lower()
+        if target in QUERY_FAMILIES:
+            label, names = QUERY_FAMILIES[target]
+            members = [await self.resolve(member) for member in names]
+            if any(member is None for member in members):
+                return OptionIngredientMatch(status="unresolved")
+            if len({member.mfds_ingredient_id for member in members}) != len(members):
+                return OptionIngredientMatch(status="ambiguous")
+            return OptionIngredientMatch(
+                status="resolved",
+                family_members=tuple(members),
+                family_name=label,
+            )
         found = await self.resolve(name)
         if found:
             return OptionIngredientMatch(found, "resolved")

@@ -30,8 +30,9 @@ from app.schemas.knowledge import (
 )
 
 logger = logging.getLogger(__name__)
-PROMPT_VERSION = "terra-b-claim-scope-v6"
+PROMPT_VERSION = "terra-b-claim-scope-v7"
 CONTEXT_VERSION = "same-source-b-1050-citations-v2"
+EMBEDDING_MODEL = "text-embedding-3-large"
 CONTEXT_BUDGET = 1050
 SEARCH_QUESTION_LIMIT = 2000
 CONSULTATION_TIMEOUT_SECONDS = 55
@@ -100,6 +101,8 @@ phrases and one short reason per review, without restating the question or quote
 Resolve references using prior_user_context, then derive required items only from the current
 question. Do not inherit earlier requests as new requirements or require an exhaustive list
 of subcases unless asked. Split distinct requested items; keep related optional advice optional.
+At least one requirement must describe the actual fact or action requested and be required.
+Optional response formats or missing evidence do not make that requested content optional.
 Keep explicit targets, setting, product, area, study arm, metric and time, even if unanswered.
 Accept applicable alternatives for open advice. Set adequate_context for all required items
 based on all excerpts, independently of the draft. Do not assume which study an ambiguous
@@ -513,14 +516,10 @@ def resolve(draft, audit, evidence, *, coverage=None):
     if not limits:
         limit_ids = []
         if status == "partial":
-            missing = " · ".join(
-                _CITATION_MARKUP.sub("", r.description).strip()
-                for r in audit.requirements
-                if r.required and r.id not in fulfilled
-            )
+            # Requirement descriptions are internal verifier data, not user-facing copy.
             limits = (
-                f"{_PARTIAL} 확인이 필요한 항목은 {missing}입니다."
-                if missing
+                _PARTIAL
+                if required - fulfilled
                 else "제공된 근거만으로는 전체 질문에 답하기 어렵습니다."
             )
         elif status == "insufficient_evidence":
@@ -683,6 +682,15 @@ class KnowledgeService:
                     coverage = KnowledgeCoverage(scope=delegation_scope)
                     reply = resolve(draft.content, detection.content, citable, coverage=coverage)
                     trace["coverage"] = coverage.model_dump()
+                    missing = [r.requirement_id for r in coverage.requirements if not r.fulfilled]
+                    trace["answerBoundary"] = {
+                        "reason": "required_coverage_missing"
+                        if missing
+                        else "insufficient_context"
+                        if reply.status != "answered"
+                        else "complete",
+                        "missingRequirementIds": missing,
+                    }
                 except VerificationFailure as exc:
                     trace["verificationFailure"] = {
                         "code": str(exc),
@@ -719,6 +727,47 @@ class KnowledgeService:
             )
 
 
+def _knowledge_http(settings, *, remote):
+    return httpx.AsyncClient(
+        base_url="https://api.openai.com/v1/"
+        if remote
+        else (settings.catalog_api_url.rstrip("/") + "/internal/knowledge/"),
+        headers={"Authorization": f"Bearer {settings.g5_openai_api_key}"}
+        if remote
+        else {
+            "X-G5-Token": settings.g5_internal_token,
+        },
+        timeout=httpx.Timeout(45, connect=10) if remote else httpx.Timeout(35, connect=5),
+        follow_redirects=False,
+    )
+
+
+class _ScopedKnowledgeHttp:
+    """Keep the synchronous factory; each awaited HTTP call closes its own client."""
+
+    def __init__(self, settings, *, remote):
+        self.settings, self.remote = settings, remote
+
+    async def post(self, *args, **kwargs):
+        try:
+            async with _knowledge_http(self.settings, remote=self.remote) as client:
+                response = await client.post(*args, **kwargs)
+                response.raise_for_status()
+                return response
+        except httpx.HTTPError as exc:
+            # The common budget owns retries; do not enter the legacy model retry loop.
+            raise UpstreamError("Knowledge request failed") from exc
+
+
+def configured_knowledge(settings):
+    if not settings.g5_enabled or not settings.g5_openai_api_key or not settings.g5_internal_token:
+        return None
+    return KnowledgeService(
+        KnowledgeClient(_ScopedKnowledgeHttp(settings, remote=False)),
+        OpenAIResponses(_ScopedKnowledgeHttp(settings, remote=True)),
+    )
+
+
 async def consult_knowledge(
     question, strategy="large", *, prior_user_context="", delegation_scope="question"
 ):
@@ -728,18 +777,8 @@ async def consult_knowledge(
     if not settings.g5_openai_api_key or not settings.g5_internal_token:
         return Consultation(KnowledgeReply(status="error", limitations=_ERROR), {})
     async with (
-        httpx.AsyncClient(
-            base_url=settings.catalog_api_url.rstrip("/") + "/internal/knowledge/",
-            headers={"X-G5-Token": settings.g5_internal_token},
-            timeout=httpx.Timeout(35, connect=5),
-            follow_redirects=False,
-        ) as local,
-        httpx.AsyncClient(
-            base_url="https://api.openai.com/v1/",
-            headers={"Authorization": f"Bearer {settings.g5_openai_api_key}"},
-            timeout=httpx.Timeout(45, connect=10),
-            follow_redirects=False,
-        ) as remote,
+        _knowledge_http(settings, remote=False) as local,
+        _knowledge_http(settings, remote=True) as remote,
     ):
         return await KnowledgeService(KnowledgeClient(local), OpenAIResponses(remote)).consult(
             question,

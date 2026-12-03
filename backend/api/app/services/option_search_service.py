@@ -60,17 +60,8 @@ class OptionSearchService:
             check.reason = "current_price_unverified"
             return check, None
         now = datetime.now(UTC)
-        if request.price_basis == "catalog_reference":
-            if product.price_krw > 0:
-                evidence = OptionPrice(
-                    requested_basis=request.price_basis,
-                    observed_basis="catalog_reference",
-                    amountKRW=product.price_krw,
-                    checked_at=now,
-                    source_ref=f"/api/products/{product.id}",
-                    source_version=fingerprint([product.id, product.price_krw]),
-                )
-        else:
+        # A product-wide floor may belong to a different sale option, including an accessory.
+        if lookup.option_id:
             try:
                 row = await self.prices.option_price(lookup.option_id, product.id)
             except SQLAlchemyError:
@@ -115,7 +106,15 @@ class OptionSearchService:
             check.source_version = evidence.source_version
             check.source_ref = evidence.source_ref
             check.observed_at = evidence.observed_at
-            if evidence.observed_basis != request.price_basis:
+            option_reference = (
+                request.price_basis == "catalog_reference"
+                and evidence.observed_basis == "collected_snapshot"
+            )
+            if (
+                evidence.observed_basis != request.price_basis
+                and not option_reference
+                or evidence.observed_basis == "catalog_reference"
+            ):
                 check.reason = "option_price_unavailable"
             elif evidence.observed_basis == "collected_snapshot" and (
                 (not evidence.observed_at and not evidence.observed_at_raw)
@@ -126,14 +125,15 @@ class OptionSearchService:
                 check.verdict = (
                     "MATCH" if evidence.amount_krw <= request.max_price_krw else "NOT_MATCH"
                 )
-                check.reason = "requested_price_basis"
+                check.reason = (
+                    "registered_option_reference" if option_reference else "requested_price_basis"
+                )
         return check, evidence
 
     async def _ingredient_names(self, conditions):
         if conditions:
             get_ingredient_alias_approvals()
         matches = []
-        operators = {}
         for condition in conditions:
             name = condition.ingredient_name
             group = normalize_ingredient_name(name).replace(" ", "").removesuffix("성분군")
@@ -142,20 +142,39 @@ class OptionSearchService:
             else:
                 match = await self.ingredients.resolve_option_name(name)
             matches.append(match)
-            if match.identity:
-                operators.setdefault(match.identity.mfds_ingredient_id, set()).add(
-                    condition.operator
-                )
+        sets = [
+            {
+                i.mfds_ingredient_id
+                for i in (m.family_members or ((m.identity,) if m.identity else ()))
+            }
+            for m in matches
+        ]
+        excluded = set().union(
+            *(ids for c, ids in zip(conditions, sets, strict=True) if c.operator == "excludes")
+        )
+        conflicts = set().union(
+            *(
+                ids
+                for c, ids in zip(conditions, sets, strict=True)
+                if c.operator == "includes" and ids and ids <= excluded
+            )
+        )
         resolutions = []
-        for condition, match in zip(conditions, matches, strict=True):
+        for condition, match, ids in zip(conditions, matches, sets, strict=True):
             identity = match.identity
-            conflict = identity and len(operators[identity.mfds_ingredient_id]) > 1
+            conflict = bool(ids & conflicts)
             resolutions.append(
                 OptionIngredientResolution(
                     ingredient_name=condition.ingredient_name,
                     operator=condition.operator,
                     status="conflict" if conflict else match.status,
-                    canonical_name=identity.name_ko if identity else None,
+                    canonical_name=identity.name_ko
+                    if identity
+                    else (
+                        match.family_name or condition.ingredient_name
+                        if match.family_members
+                        else None
+                    ),
                     suggestions=list(match.suggestions),
                 )
             )
@@ -163,6 +182,26 @@ class OptionSearchService:
 
     @staticmethod
     def _ingredient_check(condition, lookup, identity, *, kind="ingredient"):
+        if isinstance(identity, OptionIngredientMatch):
+            if identity.family_members:
+                checks = [
+                    OptionSearchService._ingredient_check(
+                        condition.model_copy(update={"ingredient_name": member.name_ko}),
+                        lookup,
+                        member,
+                        kind=kind,
+                    )
+                    for member in identity.family_members
+                ]
+                decisive = "MATCH" if condition.operator == "includes" else "NOT_MATCH"
+                chosen = next((c for c in checks if c.verdict == decisive), None)
+                if chosen is None:
+                    chosen = next(
+                        (c for c in checks if c.verdict in {"ERROR", "UNKNOWN"}),
+                        checks[0],
+                    )
+                return chosen.model_copy(update={"ingredient_name": condition.ingredient_name})
+            identity = identity.identity
         check = OptionCheck(
             condition=kind,
             ingredient_name=condition.ingredient_name,
@@ -486,7 +525,7 @@ class OptionSearchService:
                                     operator=condition.operator,
                                 ),
                                 lookup,
-                                match.identity,
+                                match,
                             )
                         )
                     price_check, price = await self._price(request, product, lookup)
