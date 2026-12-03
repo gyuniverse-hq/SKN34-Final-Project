@@ -267,32 +267,48 @@ async def test_catalog_http_valid_result_has_no_raw_ingredient_text(monkeypatch)
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("missing_proof", [False, True])
-async def test_presence_proof_is_retained_and_missing_proof_rejected(monkeypatch, missing_proof):
+@pytest.mark.parametrize(
+    ("operator", "reason", "verdict"),
+    [
+        ("includes", "ingredient_present", "MATCH"),
+        ("includes", "ingredient_absent_registered_list", "NOT_MATCH"),
+        ("excludes", "ingredient_absent_registered_list", "MATCH"),
+    ],
+)
+@pytest.mark.parametrize("mutation", [None, "missing_proof", "reversed_verdict"])
+async def test_ingredient_proof_and_verdict_are_verified(
+    monkeypatch, operator, reason, verdict, mutation
+):
     req = OptionSearchRequest(
         category="lip",
         maxPriceKRW=10000,
-        ingredient_conditions=[{"ingredient_name": "Panthenol", "operator": "includes"}],
+        ingredient_conditions=[{"ingredient_name": "Panthenol", "operator": operator}],
     )
     payload = (await OptionCatalog().search_options(req)).model_dump(mode="json", by_alias=True)
-    payload["items"][0]["checks"].append(
-        {
-            "condition": "ingredient",
-            "ingredientName": "Panthenol",
-            "operator": "includes",
-            "verdict": "MATCH",
-            "reason": "ingredient_present",
-            "evidenceId": "synthetic-proof",
-            "sourceVersion": "synthetic-v1",
-            "sourceRef": "fixture://only",
-            "observedAt": "2026-11-01T00:00:00Z",
-            "reviewStatus": "verified",
-            "ingredientCoverage": "partial",
-            "normalizationStatus": "unverified",
-        }
-    )
-    if missing_proof:
-        payload["items"][0]["checks"][-1].pop("sourceRef")
+    check = {
+        "condition": "ingredient",
+        "ingredientName": "Panthenol",
+        "operator": operator,
+        "verdict": verdict,
+        "reason": reason,
+        "evidenceId": "synthetic-proof",
+        "sourceVersion": "synthetic-v1",
+        "sourceRef": "fixture://only",
+        "observedAt": "2026-11-01T00:00:00Z",
+        "reviewStatus": "verified",
+        "ingredientCoverage": "partial",
+        "normalizationStatus": "unverified",
+    }
+    if mutation == "missing_proof":
+        check.pop("sourceRef")
+    if mutation == "reversed_verdict":
+        check["verdict"] = "NOT_MATCH" if verdict == "MATCH" else "MATCH"
+    item = payload["items"][0]
+    item["checks"].append(check)
+    if check["verdict"] == "NOT_MATCH":
+        item["group"] = "EXCLUDED"
+        payload["products"] = []
+        payload["excludedCount"] = 1
     original = httpx.AsyncClient
     monkeypatch.setattr(
         httpx,
@@ -302,13 +318,21 @@ async def test_presence_proof_is_retained_and_missing_proof_rejected(monkeypatch
         ),
     )
     client = CatalogClient("http://catalog.test")
-    if missing_proof:
-        with pytest.raises(UpstreamError):
+    if mutation:
+        with pytest.raises(UpstreamError) as error:
             await client.search_options(req)
+        expected = {
+            "missing_proof": "Missing ingredient review or observation",
+            "reversed_verdict": "Ingredient predicate mismatch",
+        }
+        assert str(error.value.__cause__) == expected[mutation]
     else:
         result = await client.search_options(req)
-        assert result.items[0].checks[-1].ingredient_coverage == "partial"
-        assert result.items[0].checks[-1].observed_at is not None
+        proven = result.items[0].checks[-1]
+        assert proven.reason == reason
+        assert proven.verdict == verdict
+        assert proven.ingredient_coverage == "partial"
+        assert proven.observed_at is not None
 
 
 @pytest.mark.anyio

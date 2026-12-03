@@ -439,13 +439,13 @@ class CatalogClient:
                             or check.normalization_status != "verified"
                         ):
                             raise ValueError("Unverifiable absence")
+                        absent_verdict = "NOT_MATCH" if check.operator == "includes" else "MATCH"
                         expected = {
                             "ingredient_present": "MATCH"
                             if check.operator == "includes"
                             else "NOT_MATCH",
-                            "ingredient_absent": "NOT_MATCH"
-                            if check.operator == "includes"
-                            else "MATCH",
+                            "ingredient_absent": absent_verdict,
+                            "ingredient_absent_registered_list": absent_verdict,
                         }.get(check.reason)
                         if check.verdict != expected:
                             raise ValueError("Ingredient predicate mismatch")
