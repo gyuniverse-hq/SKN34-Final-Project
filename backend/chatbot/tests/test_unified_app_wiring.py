@@ -1138,10 +1138,11 @@ async def test_style_request_uses_actual_factory_and_delivers_the_requested_spec
     body = response.json()
     assert body["styleRecipe"]["lookId"] == "ST-A"
     assert body["styleContext"]["currentStep"] == 1
-    material = json.loads(model.calls[1][1]["content"])
-    data = material["reads"][0]["data"]
-    assert needle in json.dumps(data, ensure_ascii=False)
     if operation == "registered_products":
+        assert len(model.calls) == 2
+        material = json.loads(model.calls[1][1]["content"])
+        data = material["reads"][0]["data"]
+        assert needle in json.dumps(data, ensure_ascii=False)
         assert "specialist_guidance" not in data
         assert "catalog_products" not in data and "products" not in data
         assert data["registered_product_count"] == len(data["style_recipe"]["products"])
@@ -1151,8 +1152,10 @@ async def test_style_request_uses_actual_factory_and_delivers_the_requested_spec
         else:
             assert len(data["style_recipe"]["products"]) == 3
     else:
-        assert needle in data["specialist_guidance"]
-    assert len(model.calls) == 2
+        assert len(model.calls) == 1
+        assert needle in body["answer"]
+        assert body["styleRecipe"]["basis"] == "video_metadata"
+        assert body["styleRecipe"]["videoAnalyzed"] is False
 
 
 @pytest.mark.anyio

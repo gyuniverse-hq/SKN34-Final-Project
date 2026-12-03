@@ -646,6 +646,22 @@ def render_registered_shade_family(response, family, captured, locale):
 
 
 async def compose_final_response(packet, response, results, check_active, *, read_data=None):
+    read_data = read_data or {}
+    material = _read_data(packet, results, read_data)
+    if len(results) == 1:
+        specialist = results[0].result
+        recipe = specialist.payload.style_recipe if specialist.payload is not None else None
+        if (
+            specialist.capability == "style"
+            and specialist.operation in {"advice", "guide", "step"}
+            and recipe is not None
+            and recipe.basis == "video_metadata"
+            and not recipe.video_analyzed
+        ):
+            # Preserve the specialist's distinction between general advice and video evidence.
+            await check_active()
+            return response
+
     model, policy = packet.runtime.llm, packet.runtime.model_accounting
     if (
         policy is None
@@ -654,8 +670,6 @@ async def compose_final_response(packet, response, results, check_active, *, rea
         or not callable(getattr(model, "complete_with_tools", None))
     ):
         raise FinalResponseUnavailable("final_response_model_unavailable")
-    read_data = read_data or {}
-    material = _read_data(packet, results, read_data)
     reference_read, cards = _reference_cards(results, read_data)
     card_data = [{"productId": p.id, "brand": p.brand, "name": p.name} for p in cards.values()]
     material["reference_card_candidates"] = card_data

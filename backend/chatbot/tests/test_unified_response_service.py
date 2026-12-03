@@ -506,6 +506,62 @@ class Writer:
         }, 0.0
 
 
+async def test_unreviewed_video_advice_preserves_the_specialist_answer():
+    from tests.test_specialist_read_boundary import selected_look
+    from tests.test_style_recipe import StyleCatalog
+
+    model = SemanticModel(
+        proposed(
+            task(
+                "style",
+                "advice",
+                "S",
+                references=(ref("look"),),
+                style_focus={
+                    "operation": "advice",
+                    "zone": "eyeshadow",
+                    "advice_kind": "technique",
+                    "allow_general": True,
+                },
+            )
+        )
+    )
+
+    class UnfoundedWriter(Writer):
+        async def complete_with_usage(self, messages, **kwargs):
+            material = json.loads(messages[1]["content"])
+            self.output = json.dumps(
+                {
+                    "answer": "The video shows eyeshadow applied before eyeliner.",
+                    "used_evidence_ids": [material["evidence"][0]["id"]],
+                }
+            )
+            return await super().complete_with_usage(messages, **kwargs)
+
+    writer = UnfoundedWriter()
+    checked = AsyncMock()
+
+    async def compose(packet, response, results, active, **kwargs):
+        packet = replace(packet, runtime=replace(packet.runtime, llm=writer))
+        result = await compose_final_response(packet, response, results, checked, **kwargs)
+        assert result.answer == response.answer
+        return result
+
+    service, _, _ = connected(
+        model,
+        runtime=SpecialistRuntime(catalog=StyleCatalog()),
+        state=CanonicalRequestState(**selected_look()),
+        compose=compose,
+    )
+
+    result = await service.answer(request(), OWNER)
+
+    assert result.style_recipe.basis == "video_metadata"
+    assert result.style_recipe.video_analyzed is False
+    assert writer.calls == []
+    checked.assert_awaited_once()
+
+
 async def fixture(
     *,
     operation="ingredient_check",
