@@ -79,6 +79,35 @@ class PersistentGuardContext:
         )
 
 
+def _matches_restored_screen(screen, prepared):
+    if screen is None:
+        return True
+    if screen.ingredient_comparison is not None or (screen.look_id and screen.style_id):
+        return False
+    if (screen.option_id or screen.shade_id) and not screen.product_id:
+        return False
+    if screen.product_id:
+        restored = prepared.screen_context
+        if restored is None or any(
+            incoming is not None and incoming != stored
+            for incoming, stored in (
+                (screen.product_id, restored.product_id),
+                (screen.option_id, restored.option_id),
+                (screen.shade_id, restored.shade_id),
+            )
+        ):
+            return False
+    if screen.look_id or screen.style_id:
+        style = prepared.style_context
+        kind = "video" if screen.style_id else "catalog"
+        if style is None or (style.kind, style.look_id) != (
+            kind,
+            screen.style_id or screen.look_id,
+        ):
+            return False
+    return bool(screen.product_id or screen.look_id or screen.style_id)
+
+
 async def _verified_legacy_product_list_size(repo, room, owner, context, messages, eligible):
     if context.product is None or not context.product.historical_candidate_refs:
         return 0
@@ -273,8 +302,11 @@ class PersistentInputGuardAdapter:
                     removed,
                     cutoffs.get(str(room.id)),
                 )
+                screen_unverified = not _matches_restored_screen(
+                    self._request.screen_context, prepared
+                )
                 verified_product_list_size = 0
-                if not self._request.screen_context:
+                if self._request.screen_context is None:
                     verified_product_list_size = await _verified_product_list_size(
                         repo, room, owner, raw_context, versions, messages, prepared.recent_messages
                     )
@@ -326,7 +358,7 @@ class PersistentInputGuardAdapter:
                     self._request.ar_context
                     or self._request.request_type == "ar_command"
                     or (self._request.chat_context and self._request.chat_context.session)
-                    or self._request.screen_context
+                    or screen_unverified
                     and not self._inspection_only
                 )
                 result = PersistentGuardContext(
@@ -339,7 +371,7 @@ class PersistentInputGuardAdapter:
                         (
                             "product",
                             "UNVERIFIED"
-                            if self._request.screen_context
+                            if screen_unverified
                             else "AVAILABLE"
                             if verified_product_list_size
                             or (prepared.chat_context and prepared.chat_context.selected_product_id)
@@ -355,7 +387,7 @@ class PersistentInputGuardAdapter:
                     memory_epoch=owner.revocation_epoch,
                     memory_generation=generation,
                     inspection_only=self._inspection_only,
-                    execution_context_unverified=self._request.screen_context is not None,
+                    execution_context_unverified=screen_unverified,
                     caution_supported=caution_supported,
                 )
                 if (

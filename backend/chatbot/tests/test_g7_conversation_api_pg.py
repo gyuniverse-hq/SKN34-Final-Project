@@ -1184,6 +1184,8 @@ def test_persistent_guard_qualifies_only_a_live_stored_product_list(api, state_c
         ("selection_updated", "UNVERIFIED"),
         ("newer_text_only", "UNVERIFIED"),
         ("memory_revoked", "MISSING"),
+        ("matching_screen", "AVAILABLE"),
+        ("mismatching_screen", "UNVERIFIED"),
     ],
 )
 def test_persistent_guard_qualifies_legacy_displayed_product_list(api, source, expected_reference):
@@ -1212,6 +1214,13 @@ def test_persistent_guard_qualifies_legacy_displayed_product_list(api, source, e
                 "historicalCandidateRefs": ["p1", "p2", "reference-only"],
             },
         }
+        screen = None
+        if source in {"matching_screen", "mismatching_screen"}:
+            stored["product"].update(selectedProductId="p1", selectedOptionId="sale-1")
+            screen = {
+                "productId": "p1",
+                "optionId": "sale-1" if source == "matching_screen" else "foreign-option",
+            }
         product_ids = ["p1", "p2"]
         if source == "reordered_cards":
             product_ids.reverse()
@@ -1274,6 +1283,7 @@ def test_persistent_guard_qualifies_legacy_displayed_product_list(api, source, e
             conversation_id=room,
             request_id=followup,
             expected_conversation_version=version,
+            screen_context=screen,
         )
         guard = PersistentInputGuardAdapter(
             sessions,
@@ -1284,12 +1294,13 @@ def test_persistent_guard_qualifies_legacy_displayed_product_list(api, source, e
             question_version="synthetic",
             parent_deadline=asyncio.get_running_loop().time() + 10,
         )
-        await guard.prepare()
+        prepared = await guard.prepare()
         qualified = await guard.qualification_sources()
         facts = json.loads(guard.guard_messages()[0]["content"].split("\n", 1)[1])
         assert dict(qualified.references)["product"] == expected_reference
+        assert prepared.execution_context_unverified == (source == "mismatching_screen")
         assert facts.get("verifiedPreviousProductListSize") == (
-            2 if expected_reference == "AVAILABLE" else None
+            2 if expected_reference == "AVAILABLE" and screen is None else None
         )
         assert "reference-only" not in json.dumps(facts)
 
