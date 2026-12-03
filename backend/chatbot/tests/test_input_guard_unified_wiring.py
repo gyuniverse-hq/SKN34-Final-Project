@@ -19,6 +19,7 @@ from app.core.auth import ChatPrincipal, chat_principal
 from app.core.config import get_settings
 from app.core.errors import ApiError, UpstreamError, install_error_handlers
 from app.core.ratelimit import MemoryRateLimiter, get_rate_limiter
+from app.repositories import session_input_guard_repository
 from app.repositories.ar_command_repository import MemoryArRequestRepository
 from app.repositories.chat_session_repository import ChatSessionRepository
 from app.repositories.session_input_guard_repository import SessionInputGuardRepository
@@ -127,8 +128,33 @@ def anyio_backend():
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("safety_only", [False, True])
-async def test_guard_precedes_unified_and_replays(safety_only, monkeypatch):
+@pytest.mark.parametrize(
+    ("safety_only", "commit_at"),
+    [(False, None), (True, None), (False, "inspection_deadline"), (False, "execution_deadline")],
+)
+async def test_guard_precedes_unified_and_replays(safety_only, commit_at, monkeypatch):
+    if commit_at:
+        complete_normal = SessionInputGuardRepository.complete_normal
+
+        async def complete_at_deadline(repository, reservation, *args, **kwargs):
+            record = reservation.request
+            assert record.dispatch is not None and record.execution_deadline_ms is not None
+            assert record.dispatch.deadline_ms < record.execution_deadline_ms
+            deadline_ms = (
+                record.dispatch.deadline_ms
+                if commit_at == "inspection_deadline"
+                else record.execution_deadline_ms
+            )
+            with monkeypatch.context() as clock:
+                clock.setattr(
+                    session_input_guard_repository,
+                    "time",
+                    SimpleNamespace(time=lambda: (deadline_ms + 1) / 1000),
+                )
+                return await complete_normal(repository, reservation, *args, **kwargs)
+
+        monkeypatch.setattr(SessionInputGuardRepository, "complete_normal", complete_at_deadline)
+
     owner = "guest:synthetic"
     redis = RedisDouble()
     monkeypatch.setattr(redis, "pipeline", lambda transaction=True: GuardPipeline(redis))
@@ -192,6 +218,15 @@ async def test_guard_precedes_unified_and_replays(safety_only, monkeypatch):
             guard_context=guard_context,
             guard_safety_only=safety_only,
         )
+        if commit_at == "execution_deadline":
+            with pytest.raises(ApiError) as error:
+                await chat.answer(req, owner)
+            assert error.value.status == 409
+            assert error.value.code == "guard_request_conflict"
+            assert events.count("unified") == 1
+            assert await redis.get(sessions.request_key(owner, req.request_id)) is None
+            return
+
         response = await chat.answer(req, owner)
         assert response.guard_context.version == guard_context.version + 1
         assert events.count("unified") == (0 if safety_only else 1)

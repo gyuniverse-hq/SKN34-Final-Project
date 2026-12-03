@@ -1194,11 +1194,6 @@ class SessionInputGuardRepository:
             record.validate_dispatch_completion(execution)
             if pending_support(scope.safety):
                 raise ValueError("Pending support forbids normal execution")
-            if (
-                record.dispatch is not None
-                and int(time.time() * 1000) >= record.dispatch.deadline_ms
-            ):
-                raise _conflict()
             if safety_state_fingerprint(scope.safety) != expected_safety_fingerprint:
                 raise ValueError("Guard safety source changed before normal completion")
             if set(record.dispatched_providers) != {"decisions", "moderation"}:
