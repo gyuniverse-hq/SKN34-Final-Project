@@ -121,6 +121,72 @@ async def test_model_tool_session_replay_and_authoritative_option_scope(setup):
 
 
 @pytest.mark.anyio
+async def test_ascending_price_uses_only_previous_verified_options(setup, monkeypatch):
+    import time
+
+    from app.schemas.catalog import IngredientSelection, OptionPrice
+    from app.schemas.chat import BeautyContext, BeautyFilters
+    from app.schemas.supervisor import SearchPlan
+    from app.services.beauty_consultation_service import execute_beauty
+
+    service, _, _ = setup
+    catalog = service._catalog
+    fixture = await catalog.search_options(OptionSearchRequest(category="lip", maxPriceKRW=10000))
+    item = fixture.items[0]
+    labels = ("high", "unpriced", "low")
+    items = [
+        item.model_copy(
+            update={
+                "product_id": pid,
+                "option_id": f"option-{pid}",
+                "group": "ELIGIBLE",
+                "checks": [item.checks[0]],
+                "price": OptionPrice(
+                    requested_basis="collected_snapshot",
+                    observed_basis="collected_snapshot",
+                    amountKRW=amount,
+                    observed_at="2026-11-01T00:00:00Z",
+                    checked_at="2026-11-17T00:00:00Z",
+                    source_ref="test://catalog",
+                    source_version="sample",
+                )
+                if amount is not None
+                else None,
+            }
+        )
+        for pid, amount in zip(labels, (15000, None, 8000), strict=True)
+    ]
+    products = [fixture.products[0].model_copy(update={"id": pid}) for pid in labels]
+    refs = [
+        IngredientSelection(product_id=i.product_id, shade_id=i.shade_id, option_id=i.option_id)
+        for i in items
+    ]
+    prior = BeautyContext(
+        issued_at=int(time.time()),
+        filters=BeautyFilters(category="lip", option_search=True, price_basis="collected_snapshot"),
+        candidate_ids=list(labels),
+        option_scope=refs,
+    )
+
+    async def search_options(query):
+        assert query.option_scope == refs
+        assert query.include_option_prices and query.max_price_krw is None
+        assert query.price_basis == prior.filters.price_basis
+        return fixture.model_copy(update={"items": items, "products": products})
+
+    monkeypatch.setattr(catalog, "search_options", search_options)
+    answer = await execute_beauty(
+        request(message="가격 낮은 순으로 보여줘").model_copy(update={"chat_context": prior}),
+        SearchPlan(intent="detail", scope="previous", selection="price_ascending"),
+        catalog,
+    )
+    assert [p.id for p in answer.products] == ["low", "high", "unpriced"]
+    assert answer.chat_context.candidate_ids == ["low", "high", "unpriced"]
+    assert answer.chat_context.filters == prior.filters
+    assert "가격순 비교에서 제외" in answer.answer
+
+
+@pytest.mark.anyio
 async def test_failure_does_not_commit_and_foreign_owner_cannot_search(setup):
     service, redis, _ = setup
     first = await service.answer(request(), "user:a")

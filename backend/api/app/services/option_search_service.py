@@ -54,11 +54,12 @@ class OptionSearchService:
     async def _price(self, request, product, lookup):
         check = OptionCheck(condition="price", verdict="UNKNOWN", reason="price_unavailable")
         evidence = None
-        if request.max_price_krw is None:
+        has_budget = request.max_price_krw is not None
+        if not has_budget and not request.include_option_prices:
             return None, None
         if request.price_basis == "current_offer":
             check.reason = "current_price_unverified"
-            return check, None
+            return (check if has_budget else None), None
         now = datetime.now(UTC)
         # A product-wide floor may belong to a different sale option, including an accessory.
         if lookup.option_id:
@@ -66,7 +67,7 @@ class OptionSearchService:
                 row = await self.prices.option_price(lookup.option_id, product.id)
             except SQLAlchemyError:
                 check.verdict, check.reason = "ERROR", "price_lookup_failed"
-                return check, None
+                return (check if has_budget else None), None
             if row:
                 snapshot, amount, stamp, source = row
                 aware = stamp if stamp and stamp.tzinfo and stamp.utcoffset() is not None else None
@@ -92,7 +93,7 @@ class OptionSearchService:
                         source_ref=source,
                         source_version=version,
                     )
-        if evidence is None and product.price_krw > 0:
+        if evidence is None and has_budget and product.price_krw > 0:
             evidence = OptionPrice(
                 requested_basis=request.price_basis,
                 observed_basis="catalog_reference",
@@ -122,13 +123,15 @@ class OptionSearchService:
             ):
                 check.reason = "price_observation_unverified"
             else:
+                if not has_budget:
+                    return None, evidence
                 check.verdict = (
                     "MATCH" if evidence.amount_krw <= request.max_price_krw else "NOT_MATCH"
                 )
                 check.reason = (
                     "registered_option_reference" if option_reference else "requested_price_basis"
                 )
-        return check, evidence
+        return (check, evidence) if has_budget else (None, None)
 
     async def _ingredient_names(self, conditions):
         if conditions:

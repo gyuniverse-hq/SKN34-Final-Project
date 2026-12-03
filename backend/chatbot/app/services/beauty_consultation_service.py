@@ -175,7 +175,9 @@ Keep optionSearch for follow-up option searches. Product details use the existin
 category: lip | cheek | eye | base | skincare | suncare;
 maxPriceKRW: nonnegative integer KRW ceiling; fragranceFree: boolean;
 moisturizing: boolean (preference); query: explicit product/brand search text;
-selection: lowest_price (only for detail, scope previous, without ordinal).
+selection: lowest_price or price_ascending (only for detail, scope previous, without ordinal).
+Use price_ascending for ordering the whole previous list by increasing price. Use lowest_price
+only when the user asks you to choose a single cheapest product. Do not invent a budget.
 ordinal: 1..6; clearFilters: list of category|maxPriceKRW|fragranceFree|
 moisturizing|query|ingredientConditions.
 For product ingredient questions set ingredientLookup true, intent detail, scope previous.
@@ -230,6 +232,7 @@ To discard all prior conditions and search with new ones, use search, scope cata
 clearFilters for the old conditions and the new explicit fields. New values replace cleared values.
 Prior ingredientConditions remain required until explicitly cleared; omit unchanged conditions.
 "그중 가장 저렴한 제품" means detail, scope previous, selection lowest_price.
+"싼 것부터 전부 정렬해 줘" means detail, scope previous, selection price_ascending.
 Cheapest/lowest price is a server calculation, never a query word or a guessed ordinal.
 Only explicit brand/product names belong in query, not budget or adjective text.
 Never invent product IDs, shade IDs, ingredient facts, prices, or conditions the user did not ask.
@@ -1429,12 +1432,51 @@ async def execute_beauty(
             "무향료 조건과 향료 포함 조건이 함께 남아 있어요. 무향료 조건을 해제할까요?",
             req.chat_context or _context(BeautyFilters(), [], int(time.time())),
         )
-    if (
-        req.locale == "ko"
-        and get_settings().g1_supervisor_enabled
-        and effective_filters.option_search
-        and plan.selection
-    ):
+    if plan.selection == "price_ascending":
+        if (
+            not g4_enabled
+            or plan.intent != "detail"
+            or plan.scope != "previous"
+            or not previous
+            or not effective_filters.option_search
+            or effective_filters != previous.filters
+            or plan.ordinal is not None
+            or plan.query is not None
+            or plan.shade_name
+            or plan.ingredient_lookup
+            or plan.ingredient_name
+            or plan.ingredient_conditions
+            or (plan.product_requirement and plan.product_requirement.operation != "keep")
+        ):
+            return _reply(
+                TEXT[req.locale]["clarify"],
+                previous or _context(BeautyFilters(), [], int(time.time())),
+            )
+        if not 0 <= int(time.time()) - previous.issued_at <= CONTEXT_TTL_SECONDS:
+            return _reply(TEXT[req.locale]["expired"], previous)
+        targets = [
+            ref for ref in previous.option_scope or [] if ref.product_id in previous.candidate_ids
+        ]
+        if not targets:
+            return _reply(TEXT[req.locale]["no_price"], previous, result_type="clarification")
+        native = req._native_product_read
+        if native is not None and native.operation == "recommend_profile":
+            if native.requires_memory or native.unsupported_requirements or skincare is None:
+                return _reply(TEXT[req.locale]["no_price"], previous, result_type="clarification")
+            response = await _recommend_with_skin_type(
+                req,
+                plan,
+                catalog,
+                effective_filters,
+                skincare,
+                allow_user_profile=True,
+                candidate_references=targets,
+            )
+            return response or _reply(
+                TEXT[req.locale]["no_price"], previous, result_type="clarification"
+            )
+        return await _option_search(req, plan, catalog, effective_filters, candidate_scope=targets)
+    if g4_enabled and effective_filters.option_search and plan.selection == "lowest_price":
         return _reply(
             "옵션 검색 결과의 최저가 정렬은 아직 지원하지 않습니다. 확인할 상품을 선택해 주세요.",
             req.chat_context or _context(effective_filters, [], int(time.time())),
@@ -3025,6 +3067,43 @@ def option_search_query(message, filters, requirement):
     )
 
 
+def _order_option_prices(result, previous, filters):
+    def key(option):
+        return (option.product_id, option.shade_id, option.option_id)
+
+    prices = {
+        key(item): item.price.amount_krw
+        for item in result.items
+        if item.group == "ELIGIBLE"
+        and item.price is not None
+        and item.price.amount_krw > 0
+        and item.price.observed_basis == "collected_snapshot"
+        and item.price.requested_basis == filters.price_basis
+        and (filters.max_price_krw is None or option_price_matches_basis(item, filters.price_basis))
+    }
+    positions = {key(ref): index for index, ref in enumerate(previous.option_scope or [])}
+    items = sorted(
+        result.items,
+        key=lambda item: (
+            key(item) not in prices,
+            prices.get(key(item), 0),
+            positions.get(key(item), len(positions)),
+        ),
+    )
+    ids = list(dict.fromkeys(item.product_id for item in items if key(item) in prices))
+    ids.extend(pid for pid in previous.candidate_ids if pid not in ids)
+    products = {product.id: product for product in result.products}
+    result = result.model_copy(
+        update={"items": items, "products": [products[pid] for pid in ids if pid in products]}
+    )
+    if not prices:
+        return result, "같은 기준의 확인된 옵션 가격이 없어 가격순을 적용할 수 없어요."
+    notice = "기록된 판매 옵션 가격이 확인된 후보를 낮은 가격부터 보여드려요."
+    if any(item.group != "EXCLUDED" and key(item) not in prices for item in items):
+        notice += " 조건이나 가격을 확인할 수 없는 옵션은 가격순 비교에서 제외했어요."
+    return result, notice
+
+
 async def _option_search(req, plan, catalog, filters, *, candidate_scope=None, catalog_kinds=None):
     previous = req.chat_context
     if (
@@ -3066,6 +3145,7 @@ async def _option_search(req, plan, catalog, filters, *, candidate_scope=None, c
         texture=filters.texture,
         maxPriceKRW=filters.max_price_krw,
         price_basis=filters.price_basis,
+        include_option_prices=plan.selection == "price_ascending",
         ingredient_conditions=[c.model_dump() for c in filters.ingredient_conditions],
         fragrance_free=filters.fragrance_free,
         moisturizing=filters.moisturizing,
@@ -3168,6 +3248,9 @@ async def _option_search(req, plan, catalog, filters, *, candidate_scope=None, c
                 ]
         by_id = {p.id: p for p in result.products}
         result = result.model_copy(update={"products": [by_id[p.id] for p in ranked]})
+    price_order_notice = ""
+    if plan.selection == "price_ascending":
+        result, price_order_notice = _order_option_prices(result, previous, filters)
     # Incomplete empty scans must not replace the last usable server result set.
     incomplete_empty = not result.products and (
         not result.checked_scope.exhaustive or result.checked_scope.unidentified_options > 0
@@ -3240,6 +3323,8 @@ async def _option_search(req, plan, catalog, filters, *, candidate_scope=None, c
         answer += " " + ", ".join(violations) + " 조건에 맞지 않는 옵션은 제외했어요."
     if previous and plan.scope == "previous":
         answer += " 앞서 보여드린 후보 안에서 확인했어요."
+    if price_order_notice:
+        answer += " " + price_order_notice.strip()
     if not checked.exhaustive:
         answer += " 일부 후보만 확인했어요."
     if checked.errors:

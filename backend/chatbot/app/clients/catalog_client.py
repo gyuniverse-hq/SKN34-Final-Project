@@ -379,6 +379,26 @@ class CatalogClient:
                     request.ingredient_conditions
                 ):
                     raise ValueError("Missing or unexpected predicates")
+                if (
+                    request.include_option_prices
+                    and request.max_price_krw is None
+                    and (price := item.price) is not None
+                    and (
+                        request.price_basis == "current_offer"
+                        or price.requested_basis != request.price_basis
+                        or price.observed_basis != "collected_snapshot"
+                        or price.amount_krw <= 0
+                        or not price.source_ref.strip()
+                        or not price.source_version.strip()
+                        or (price.observed_at is None and price.observed_at_raw is None)
+                        or (price.observed_at is not None and price.observed_at > price.checked_at)
+                        or (
+                            price.observed_at_raw is not None
+                            and "timezone_unknown" not in price.limitations
+                        )
+                    )
+                ):
+                    raise ValueError("Invalid option price observation")
                 for check in item.checks:
                     if check.condition == "identity" and (
                         check.verdict != "MATCH" or check.source_version != item.source_version
