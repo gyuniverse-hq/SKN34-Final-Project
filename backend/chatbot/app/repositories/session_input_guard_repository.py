@@ -56,6 +56,7 @@ def _expired():
 
 _EXECUTION_FAILURE_ERRORS = {
     "upstream_error": (502, "Chatbot is temporarily unavailable"),
+    "invalid_llm_response": (502, "Invalid AR interpretation"),
     "chatbot_unavailable": (503, "Chatbot is temporarily unavailable"),
     "consultation_timeout": (503, "Consultation did not complete"),
     "consultation_cancelled": (503, "Consultation did not complete"),

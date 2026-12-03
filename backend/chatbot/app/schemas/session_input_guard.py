@@ -165,6 +165,7 @@ class SessionGuardRequest(GuardModel):
             "chatbot_unavailable",
             "compound_plan_timeout",
             "consultation_plan_invalid",
+            "invalid_llm_response",
             "chat_catalog_changed",
             "invalid_chat_selection",
             "catalog_unavailable",

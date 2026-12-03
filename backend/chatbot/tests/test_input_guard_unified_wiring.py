@@ -339,6 +339,7 @@ async def test_first_screen_is_admitted_only_with_catalog_proof(selection, monke
     ("status", "code", "recoverable"),
     [
         (504, "compound_plan_timeout", True),
+        (502, "invalid_llm_response", True),
         (422, "consultation_plan_invalid", True),
         (422, "chat_catalog_changed", True),
         (503, "catalog_unavailable", True),
