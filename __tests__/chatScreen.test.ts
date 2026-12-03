@@ -27,7 +27,7 @@ const mockMemorySettingsRefresh = jest.fn();
 const mockMemoryConfirm = jest.fn();
 const mockMemoryUpdate = jest.fn();
 const mockMemoryRemove = jest.fn();
-const mockUseChat = jest.fn(() => ({ mutateAsync: mockMutateAsync, isPending: false }));
+const mockUseChat = jest.fn(() => ({ mutateAsync: mockMutateAsync, isPending: false, guardEnabled: false }));
 const mockProductsByIds = jest.fn();
 const mockPush = jest.fn();
 const mockRefetch = jest.fn();
@@ -114,7 +114,7 @@ beforeEach(async () => {
   mockMemoryConfirm.mockReset();
   mockMemoryUpdate.mockReset();
   mockMemoryRemove.mockReset();
-  mockUseChat.mockReturnValue({ mutateAsync: mockMutateAsync, isPending: false });
+  mockUseChat.mockReturnValue({ mutateAsync: mockMutateAsync, isPending: false, guardEnabled: false });
   mockProductsByIds.mockReset().mockReturnValue({ data: [], isPending: false, isError: false, refetch: mockRefetch });
   mockPush.mockReset();
   mockRefetch.mockReset();
@@ -124,6 +124,26 @@ beforeEach(async () => {
   mockScreenFocused = false;
   mockLanguage = 'ko';
   mockDictionary = undefined;
+});
+
+it('pins a preissued Guard reference to the screen retry snapshot before the first response is lost', async () => {
+  mockUseChat.mockReturnValue({ mutateAsync: mockMutateAsync, isPending: false, guardEnabled: true });
+  const ref = { sessionId: 'guard-scope', sessionToken: 's'.repeat(40), version: 0,
+    expiresAt: Math.floor(Date.now()/1000)+300 };
+  mockMutateAsync.mockImplementationOnce(async (args) => {
+    expect(args.onGuardContext(ref)).toBe(true);
+    throw new ApiError('lost response', 0, 'network');
+  }).mockResolvedValueOnce({ answer: '재전송 안전 안내', products: [], guardContext: { ...ref, version: 1 },
+    inputGuard: { decision: 'SAFETY_GUIDE', contextEligible: false } });
+  const view = await renderScreen();
+  await act(async () => view.root.findByType(TextInput).props.onChangeText('합성 질문'));
+  await act(async () => view.root.findByProps({ accessibilityLabel: 'chat.ui.send' }).props.onPress());
+  await act(async () => buttonWithText(view.root, 'chat.ui.retry').props.onPress());
+  const [first, retry] = mockMutateAsync.mock.calls.map(([args]) => args);
+  expect(first.guardContext).toBeUndefined();
+  expect(retry.guardContext).toEqual(ref);
+  expect(retry.requestId).toBe(first.requestId);
+  await act(async () => view.unmount());
 });
 
 it('shows the server memory candidate and saves it only after confirmation', async () => {

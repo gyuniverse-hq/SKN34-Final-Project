@@ -13,6 +13,7 @@ from redis.exceptions import RedisError, WatchError
 
 from app.core.errors import ApiError
 from app.core.ratelimit import get_redis
+from app.repositories.session_input_guard_repository import SessionInputGuardRepository
 from app.schemas.chat import ArAdjustmentSnapshot, ChatSessionRef, ChatSessionState
 
 _SESSION_PREFIX = "vishue:chat:session:"
@@ -153,6 +154,7 @@ class ChatSessionRepository:
                 suffix = key.removeprefix(rate_prefix)
                 if key.startswith(rate_prefix) and suffix.isascii() and suffix.isdigit():
                     await self.client.delete(key)
+            await SessionInputGuardRepository(self.client, self.ttl_seconds).delete_owner(owner)
         except (RedisError, OSError, ValueError, TypeError, UnicodeError) as exc:
             raise ApiError(
                 503, "Chat session storage unavailable", "chat_session_unavailable"
@@ -253,6 +255,33 @@ class ChatSessionRepository:
                 503, "Chat session storage unavailable", "chat_session_unavailable"
             ) from exc
 
+    async def prepare_commit(self, pipe, state: ChatSessionState, expected_version: int | None):
+        """Validate under the caller's WATCH of both keys; do not queue or execute writes."""
+        self.available()
+        key = self.key(state.session_id)
+        request_key = self.request_key(state.owner, state.last_request_id)
+        raw, used = await pipe.get(key), await pipe.get(request_key)
+        if used is not None:
+            raise ApiError(409, "Request already committed", "chat_request_conflict")
+        current = ChatSessionState.model_validate_json(raw) if raw else None
+        if expected_version is not None and current is None:
+            raise ApiError(410, "Chat session expired", "chat_session_expired")
+        if (expected_version is None and current is not None) or (
+            expected_version is not None
+            and (
+                current is None
+                or current.state_version != expected_version
+                or current.owner != state.owner
+                or current.token_hash != state.token_hash
+                or current.conversation_id != state.conversation_id
+            )
+        ):
+            raise ApiError(409, "Chat session changed", "chat_session_conflict")
+        ttl = state.expires_at - int(time.time())
+        if ttl <= 0:
+            raise ApiError(410, "Chat session expired", "chat_session_expired")
+        return [(key, state.model_dump_json(), ttl), (request_key, str(state.session_id), ttl)]
+
     async def commit(self, state: ChatSessionState, expected_version: int | None) -> None:
         self.available()
         key = self.key(state.session_id)
@@ -260,31 +289,10 @@ class ChatSessionRepository:
         try:
             async with self.client.pipeline(transaction=True) as pipe:
                 await pipe.watch(key, request_key)
-                raw = await pipe.get(key)
-                used = await pipe.get(request_key)
-                if used is not None:
-                    # Never reveal another session's capability via an idempotency key.
-                    raise ApiError(409, "Request already committed", "chat_request_conflict")
-                current = ChatSessionState.model_validate_json(raw) if raw else None
-                if expected_version is not None and current is None:
-                    raise ApiError(410, "Chat session expired", "chat_session_expired")
-                if (expected_version is None and current is not None) or (
-                    expected_version is not None
-                    and (
-                        current is None
-                        or current.state_version != expected_version
-                        or current.owner != state.owner
-                        or current.token_hash != state.token_hash
-                        or current.conversation_id != state.conversation_id
-                    )
-                ):
-                    raise ApiError(409, "Chat session changed", "chat_session_conflict")
-                ttl = state.expires_at - int(time.time())
-                if ttl <= 0:
-                    raise ApiError(410, "Chat session expired", "chat_session_expired")
+                values = await self.prepare_commit(pipe, state, expected_version)
                 pipe.multi()
-                pipe.set(key, state.model_dump_json(), ex=ttl)
-                pipe.set(request_key, str(state.session_id), ex=ttl)
+                for target, value, ttl in values:
+                    pipe.set(target, value, ex=ttl)
                 acknowledgements = await pipe.execute()
                 if acknowledgements != [True, True]:
                     raise ApiError(

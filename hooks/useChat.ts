@@ -1,15 +1,15 @@
 import { useMutation } from '@tanstack/react-query';
 import { uuid } from 'expo';
-import { apiPostChat } from '@/lib/api';
+import { ApiError, apiCreateGuardContext, apiPostChat } from '@/lib/api';
 import type { RecentChatMessage, BeautyChatContext, ChatResponse, ChatScreenContext, ChatStyleCandidate, ChatStyleContext, ChatStyleCondition } from '@/types';
 
 type ChatLocale = 'en' | 'ko' | 'ja' | 'zh';
 const CHAT_TIMEOUT_MS = 90_000;
 
-export function useChat() {
-  return useMutation({
+export function useChat({ guardEnabled = false }: { guardEnabled?: boolean } = {}) {
+  const mutation = useMutation({
     retry: false,
-    mutationFn: async ({ message, locale, category, chatContext, screenContext, styleContext, styleSearch, excludedStyle, previousStyleCandidates, previousStyleSelection, styleConditions, styleCompare, requestId, expectedUserId, generalMakeup, recentMessages, clarificationId, conversationId, expectedConversationVersion }: {
+    mutationFn: async ({ message, locale, category, chatContext, screenContext, styleContext, styleSearch, excludedStyle, previousStyleCandidates, previousStyleSelection, styleConditions, styleCompare, requestId, expectedUserId, generalMakeup, recentMessages, clarificationId, conversationId, expectedConversationVersion, guardContext, onGuardContext }: {
       message: string; locale: ChatLocale; category?: 'product' | 'ingredient' | 'style';
       chatContext?: BeautyChatContext;
       screenContext?: ChatScreenContext;
@@ -27,9 +27,24 @@ export function useChat() {
       clarificationId?: string;
       conversationId?: string;
       expectedConversationVersion?: number;
-    }) =>
-      apiPostChat<ChatResponse>(
+      guardContext?: ChatResponse['guardContext'];
+      onGuardContext?: (reference: NonNullable<ChatResponse['guardContext']>) => boolean;
+    }) => {
+      const started = Date.now();
+      if (guardEnabled && !conversationId && !guardContext) {
+        if (expectedUserId === undefined || !onGuardContext || !requestId) {
+          throw new ApiError('Guard snapshot owner and request ID required', 0, 'guard_context_required');
+        }
+        guardContext = await apiCreateGuardContext({ expectedUserId, timeoutMs: CHAT_TIMEOUT_MS });
+        if (!onGuardContext(guardContext)) {
+          throw new ApiError('Guard request owner changed', 0, 'chat_owner_changed');
+        }
+      }
+      const remaining = CHAT_TIMEOUT_MS - (Date.now() - started);
+      if (remaining <= 0) throw new ApiError('Guard initialization timed out', 0, 'guard_bootstrap_timeout');
+      return apiPostChat<ChatResponse>(
         {
+          ...(guardContext ? { guardContext } : {}),
           ...(recentMessages?.length ? { recentMessages } : {}),
           ...(clarificationId ? { clarificationId } : {}),
           message, locale, requestId: requestId ?? uuid.v4(),
@@ -49,9 +64,11 @@ export function useChat() {
           ...(screenContext ? { screenContext } : {}),
         },
         {
-          timeoutMs: CHAT_TIMEOUT_MS,
+          timeoutMs: guardEnabled ? remaining : CHAT_TIMEOUT_MS,
           expectedUserId,
         }
-      ),
+      );
+    },
   });
+  return { ...mutation, guardEnabled };
 }

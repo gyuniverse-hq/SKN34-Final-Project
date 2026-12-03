@@ -1,7 +1,7 @@
 import { createElement } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { useChat } from '@/hooks/useChat';
-import { apiPostChat } from '@/lib/api';
+import { apiCreateGuardContext, apiPostChat } from '@/lib/api';
 import type { BeautyChatContext } from '@/types';
 
 let mockMutation: (input: unknown) => Promise<unknown>;
@@ -11,10 +11,65 @@ jest.mock('@tanstack/react-query', () => ({
     return {};
   },
 }));
-jest.mock('@/lib/api', () => ({ apiPostChat: jest.fn() }));
+jest.mock('@/lib/api', () => ({ apiPostChat: jest.fn(), apiCreateGuardContext: jest.fn(),
+  ApiError: class extends Error {
+    constructor(message: string, status: number, code?: string) {
+      super(message);
+      Object.assign(this, { status, code });
+    }
+  },
+}));
 jest.mock('@/lib/chatIdentity', () => ({ getAnonymousChatId: async () => 'guest-session-test' }));
 
-function Harness() { useChat(); return null; }
+function Harness({ guardEnabled = false }: { guardEnabled?: boolean }) { useChat({ guardEnabled }); return null; }
+
+it('pins the minted scope before the first text dispatch and reuses it after response loss', async () => {
+  let view!: ReactTestRenderer;
+  await act(async () => { view = create(createElement(Harness, { guardEnabled: true })); });
+  jest.mocked(apiCreateGuardContext).mockClear();
+  jest.mocked(apiPostChat).mockReset();
+  const reference = { sessionId: 'guard-scope', sessionToken: 's'.repeat(40), version: 0, expiresAt: 1234 };
+  jest.mocked(apiCreateGuardContext).mockResolvedValue(reference);
+  jest.mocked(apiPostChat).mockRejectedValueOnce(new Error('lost response')).mockResolvedValueOnce({ answer: 'replay', products: [] });
+  let pinned: typeof reference | undefined;
+  const args = Object.freeze({ message: '합성 질문', locale: 'ko', requestId: 'same-first-request', expectedUserId: null,
+    onGuardContext: (ref: typeof reference) => { pinned = ref; return true; } });
+  await expect(mockMutation(args)).rejects.toThrow('lost response');
+  expect(pinned).toEqual(reference);
+  await expect(mockMutation({ ...args, guardContext: pinned })).resolves.toEqual({ answer: 'replay', products: [] });
+  expect(apiCreateGuardContext).toHaveBeenCalledTimes(1);
+  const bodies = jest.mocked(apiPostChat).mock.calls.map(([body]) => body);
+  expect(bodies[0]).toEqual(bodies[1]);
+  expect(bodies[0]).toMatchObject({ requestId: args.requestId, guardContext: reference });
+  expect(args).not.toHaveProperty('guardContext');
+  await act(async () => { view.unmount(); });
+});
+
+it('never sends user text when scope binding loses its owner or bootstrap fails', async () => {
+  let view!: ReactTestRenderer;
+  await act(async () => { view = create(createElement(Harness, { guardEnabled: true })); });
+  jest.mocked(apiPostChat).mockReset();
+  jest.mocked(apiCreateGuardContext).mockResolvedValue({ sessionId: 'scope', sessionToken: 's'.repeat(40), version: 0, expiresAt: 1234 });
+  const args = { message: 'MUST_NOT_DISPATCH', locale: 'ko', requestId: 'fixed', expectedUserId: null,
+    onGuardContext: () => false };
+  await expect(mockMutation(args)).rejects.toMatchObject({ code: 'chat_owner_changed' });
+  jest.mocked(apiCreateGuardContext).mockRejectedValueOnce(new Error('bootstrap unavailable'));
+  await expect(mockMutation(args)).rejects.toThrow('bootstrap unavailable');
+  expect(apiPostChat).not.toHaveBeenCalled();
+  await act(async () => { view.unmount(); });
+});
+
+it('preserves the Guard capability and retry request ID without synthesizing product context', async () => {
+  let view!: ReactTestRenderer;
+  await act(async () => { view = create(createElement(Harness)); });
+  const guardContext = { sessionId: 'guard', sessionToken: 's'.repeat(40), version: 2, expiresAt: 1234 };
+  const args = { message: '후속 질문', locale: 'ko', requestId: 'same-retry-id', guardContext, expectedUserId: null };
+  await mockMutation(args);
+  await mockMutation(args);
+  expect(apiPostChat).toHaveBeenLastCalledWith({ message: args.message, locale: 'ko',
+    requestId: args.requestId, guardContext }, expect.objectContaining({ expectedUserId: null }));
+  await act(async () => { view.unmount(); });
+});
 
 it('sends style progress alongside product context and preserves the retry UUID', async () => {
   let view!: ReactTestRenderer;

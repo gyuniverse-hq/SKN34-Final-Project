@@ -3,6 +3,7 @@
 import json
 import time
 from dataclasses import dataclass, replace
+from functools import partial
 from types import SimpleNamespace
 
 from pydantic import ValidationError
@@ -69,6 +70,7 @@ from app.services.specialist_read_runtime import (
     ReadClient,
     ReadModel,
     SpecialistRuntime,
+    metered_call,
 )
 from app.services.style_recipe_service import execute_style
 from app.services.style_search_service import search_style
@@ -530,9 +532,10 @@ async def _dispatch(execution, compiled, runtime, observations):
         and runtime.knowledge_accounting
         and runtime.embedding_accounting
     ):
+        call = partial(metered_call, execution)
         knowledge = KnowledgeService(
-            KnowledgeReads(runtime.knowledge.retrieval, execution, runtime.embedding_accounting),
-            KnowledgeModel(runtime.knowledge.model, execution, runtime.knowledge_accounting),
+            KnowledgeReads(runtime.knowledge.retrieval, call, runtime.embedding_accounting),
+            KnowledgeModel(runtime.knowledge.model, call, runtime.knowledge_accounting),
         )
     if task.capability == "general":
         if not model.configured:

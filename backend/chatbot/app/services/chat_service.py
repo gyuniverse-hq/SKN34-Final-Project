@@ -6,7 +6,7 @@ import time
 import unicodedata
 from functools import partial
 from hashlib import sha256
-from typing import Protocol
+from typing import Annotated, Protocol
 from uuid import UUID, uuid4
 
 from fastapi import Depends
@@ -23,6 +23,7 @@ from app.repositories.chat_session_repository import ChatSessionRepository, get_
 from app.repositories.checkpoint_repository import CheckpointRepository
 from app.repositories.graph_repository import GraphRepository
 from app.repositories.owner_deletion_repository import legacy_owner_access
+from app.repositories.session_input_guard_repository import SessionInputGuardRepository
 from app.schemas.chat import (
     ArAckRequest,
     ArAdjustmentSnapshot,
@@ -81,12 +82,17 @@ from app.services.g1_model_service import (
 )
 from app.services.general_consultation_service import SYSTEM_PROMPT as SYSTEM_PROMPT
 from app.services.general_consultation_service import build_messages as build_messages
+from app.services.input_guard_caution_consultation import supports_caution_retrieval
+from app.services.input_guard_gateway_service import InputGuardGateway
+from app.services.input_guard_runtime_service import get_input_guard_gateway
+from app.services.input_guard_service import GuardControlRejected
 from app.services.knowledge_service import (
     EMBEDDING_MODEL,
     MODEL,
     configured_knowledge,
     consult_knowledge,
 )
+from app.services.nonpersistent_input_guard_service import answer_guarded_session
 from app.services.product_consultation_graph import (
     DurableRuntime,
     SupervisorRuntime,
@@ -646,6 +652,7 @@ class ChatService:
         skincare: SkincareRecommendationTool | None = None,
         ab_reads: ABReadConnector | None = None,
         unified: UnifiedConsultationService | None = None,
+        input_guard: InputGuardGateway | None = None,
     ) -> None:
         if ab_reads is not None and unified is not None:
             raise ValueError("Choose exactly one consultation comparison arm")
@@ -659,6 +666,7 @@ class ChatService:
         self._skincare = skincare
         self._ab_reads = ab_reads
         self._unified = unified
+        self._input_guard = input_guard
 
     async def _try_ab_read(self, req, principal_key, boundary, *, capability=None, pending=None):
         from app.services.memory_registry import is_explicit_request
@@ -675,7 +683,33 @@ class ChatService:
             req, principal_key, boundary, capability=capability, pending=pending
         )
 
+    def supports_guard_caution(self, request: ChatRequest) -> bool:
+        return (
+            request.locale == "ko"
+            and request.request_type in {"chat", "beauty_consultation", "knowledge_consultation"}
+            and not request.guard_safety_only
+            and request.ar_context is None
+            and request.screen_context is None
+            and supports_caution_retrieval(get_settings())
+        )
+
     async def answer(self, req: ChatRequest, principal_key: str | None = None) -> ChatResponse:
+        if self._input_guard is not None:
+            if req.conversation_id is not None or req._g7_execution is not None:
+                raise ApiError(503, "Persistent Guard unavailable", "guard_context_unavailable")
+            try:
+                return await answer_guarded_session(self, req, principal_key)
+            except GuardControlRejected:
+                raise ApiError(
+                    503,
+                    "Guard context unavailable",
+                    "guard_context_unavailable",
+                ) from None
+        if req.guard_context is not None or req.guard_safety_only or req.ar_source is not None:
+            raise ApiError(503, "Guard is not configured", "guard_storage_unavailable")
+        return await self._answer_consultation(req, principal_key)
+
+    async def _answer_consultation(self, req, principal_key):
         from app.services.consultation_result_service import finalize_result
         from app.services.consultation_state_contract import state_writing_enabled
         from app.services.memory_registry import is_explicit_request
@@ -1061,6 +1095,9 @@ class ChatService:
                 )
             if not principal_key or self._requests is None or req.request_id is None:
                 raise ApiError(503, "AR request storage is unavailable", "ar_requests_unavailable")
+            if req._input_guard_pending is not None:
+                # The Guard reservation already owns request deduplication and response storage.
+                return await self._run_supervisor(req, context, decision, ar_owner=principal_key)
             fingerprint = sha256(req.model_dump_json().encode("utf-8")).hexdigest()
             return await self._requests.run(
                 principal_key,
@@ -2381,9 +2418,12 @@ class ChatService:
         ctx = req.ar_context
         previous = None
         if ctx.session_id and ctx.previous_adjustment_id and self._sessions is not None:
-            snapshot = await self._sessions.load_adjustment(
-                owner, ctx.session_id, ctx.previous_adjustment_id
-            )
+            if req._input_guard_pending is not None:
+                snapshot = req._guard_ar_adjustment
+            else:
+                snapshot = await self._sessions.load_adjustment(
+                    owner, ctx.session_id, ctx.previous_adjustment_id
+                )
             if snapshot and snapshot.state_version == ctx.state_version:
                 previous = snapshot
         return await self._ar_agent.plan(req, previous)
@@ -2391,25 +2431,26 @@ class ChatService:
     async def acknowledge_ar(self, principal_key: str, ack: ArAckRequest) -> None:
         if get_settings().is_production or self._requests is None:
             raise ApiError(503, "AR request storage is unavailable", "ar_requests_unavailable")
+        if ack.guard_context is not None:
+            if (
+                self._input_guard is None
+                or self._sessions is None
+                or not principal_key.startswith(("user:", "guest:"))
+            ):
+                raise ApiError(503, "Guarded AR storage unavailable", "guard_storage_unavailable")
+            owner_id = (
+                principal_key.removeprefix("user:") if principal_key.startswith("user:") else None
+            )
+            async with legacy_owner_access(owner_id):
+                await SessionInputGuardRepository(
+                    self._sessions.client,
+                    self._sessions.ttl_seconds,
+                ).acknowledge_ar(principal_key, ack)
+            return
         delta = ack.intensity_change
         if delta is not None:
             proposal = self._requests.issued_proposal(principal_key, ack.request_id, ack.command_id)
-            direction = "down" if delta.after < delta.before else "up"
-            valid_choices = {
-                f"adjust_intensity/{delta.zone}/{direction}",
-                f"set_intensity/{delta.zone}/absolute",
-            }
-            if direction == "down":
-                valid_choices.add(f"set_intensity/{delta.zone}/half")
-            if (
-                not isinstance(proposal, ArControlProposal)
-                or ack.status != "APPLIED"
-                or proposal.session_id != ack.session_id
-                or ack.actual_state_version is None
-                or ack.actual_state_version <= proposal.expected_state_version
-                or delta.after == delta.before
-                or proposal.choice not in valid_choices
-            ):
+            if not ack.validates_intensity_change(proposal):
                 raise ApiError(422, "Invalid confirmed adjustment", "invalid_ar_result")
         received_at = self._requests.record_ack(principal_key, ack)
         if delta is not None and self._sessions is not None:
@@ -2428,6 +2469,7 @@ def get_chat_service(
     catalog: CatalogClient = Depends(get_catalog_client),
     requests: MemoryArRequestRepository = Depends(get_ar_requests),
     sessions: ChatSessionRepository = Depends(get_chat_sessions),
+    input_guard: Annotated[InputGuardGateway | None, Depends(get_input_guard_gateway)] = None,
 ) -> ChatService:
     skincare = SkincareRecommendationTool(
         SkincareRecommendationClient(get_settings().catalog_api_url)
@@ -2446,5 +2488,13 @@ def get_chat_service(
         )
         unified = UnifiedConsultationService(UnifiedRequestPreparation(runtime, settings))
     return ChatService(
-        None, llm, catalog, requests, sessions, ar_llm, skincare=skincare, unified=unified
+        None,
+        llm,
+        catalog,
+        requests,
+        sessions,
+        ar_llm,
+        skincare=skincare,
+        unified=unified,
+        input_guard=input_guard,
     )

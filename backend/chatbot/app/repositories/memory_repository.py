@@ -4,7 +4,7 @@ from datetime import datetime
 from hashlib import sha256
 from uuid import UUID
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.conversation import (
@@ -16,7 +16,127 @@ from app.models.conversation import (
     ChatMemorySource,
     ChatMessage,
     ChatOwnerStatus,
+    ChatTurn,
 )
+from app.schemas.input_guard_qualification import GuardExecutionV4
+
+
+def normal_turn_filter():
+    """SQL prefilter; readers also validate the complete v4 proof before consuming content."""
+    payload = ChatTurn.result_payload
+    return or_(
+        and_(ChatTurn.guard_contract_version == 0, payload.is_(None)),
+        and_(
+            ChatTurn.guard_contract_version == 4,
+            payload["contractVersion"].astext == "4",
+            payload["kind"].astext == "INPUT_GUARD_EXECUTED",
+            payload["decision"].astext.in_(("ALLOW", "ALLOW_WITH_CAUTION")),
+            payload["normalExecutionAllowed"].astext == "true",
+            payload["contextEligible"].astext == "true",
+            payload["memorySourceEligible"].astext == "true",
+        ),
+    )
+
+
+def normal_turn_source_valid(turn, question=None):
+    if turn.operation != "chat" or turn.status != "COMMITTED":
+        return False
+    if turn.guard_contract_version == 0:
+        return turn.result_payload is None
+    if turn.guard_contract_version != 4:
+        return False
+    payload = turn.result_payload
+    if (
+        not isinstance(payload, dict)
+        or payload.get("kind") != "INPUT_GUARD_EXECUTED"
+        or type(payload.get("contractVersion")) is not int
+        or payload["contractVersion"] != 4
+    ):
+        return False
+    try:
+        proof = GuardExecutionV4.model_validate(turn.result_payload)
+    except (ValueError, TypeError):
+        return False
+    bound = proof.binding
+    return (
+        bound.owner_id == turn.owner_id
+        and bound.scope_kind == "conversation"
+        and bound.scope_id == turn.conversation_id
+        and bound.request_id == turn.request_id
+        and bound.input_fingerprint == turn.fingerprint
+        and turn.base_version is not None
+        and turn.committed_version == turn.base_version + 1
+        and turn.turn_id is not None
+        and turn.response_message_id is not None
+        and (
+            question is None
+            or sha256(question.encode()).hexdigest() == proof.input_text_fingerprint
+        )
+    )
+
+
+async def verified_memory_source(session, owner_id, message_id):
+    row = (
+        await session.execute(
+            select(ChatTurn, ChatMessage.text)
+            .join(
+                ChatMessage,
+                and_(
+                    ChatMessage.request_id == ChatTurn.request_id,
+                    ChatMessage.conversation_id == ChatTurn.conversation_id,
+                ),
+            )
+            .where(
+                ChatMessage.id == message_id,
+                ChatTurn.owner_id == owner_id,
+                memory_source_eligible(owner_id),
+            ),
+        )
+    ).one_or_none()
+    if row is None:
+        return False
+    turn, question = row
+    if not normal_turn_source_valid(turn, question):
+        return False
+    if turn.guard_contract_version == 0:
+        return True
+    reply = await session.scalar(
+        select(ChatMessage.id).where(
+            ChatMessage.id == turn.response_message_id,
+            ChatMessage.conversation_id == turn.conversation_id,
+            ChatMessage.request_id == turn.request_id,
+            ChatMessage.role == "assistant",
+        )
+    )
+    return reply is not None
+
+
+def memory_source_eligible(owner_id: str):
+    """Only recognized, completed user turns may supply personal memory content."""
+    return (
+        select(ChatTurn.request_id)
+        .join(ChatConversation, ChatConversation.id == ChatTurn.conversation_id)
+        .join(ChatOwnerStatus, ChatOwnerStatus.owner_id == ChatConversation.owner_id)
+        .where(
+            ChatMessage.role == "user",
+            ChatTurn.request_id == ChatMessage.request_id,
+            ChatTurn.conversation_id == ChatMessage.conversation_id,
+            ChatTurn.owner_id == owner_id,
+            ChatConversation.owner_id == owner_id,
+            ChatConversation.deleted_at.is_(None),
+            ChatOwnerStatus.status == "ACTIVE",
+            ChatTurn.operation == "chat",
+            ChatTurn.status == "COMMITTED",
+            normal_turn_filter(),
+            # Caution remains normal history/clinical evidence, never personal memory content.
+            or_(
+                ChatTurn.guard_contract_version == 0,
+                ChatTurn.result_payload["decision"].astext == "ALLOW",
+            ),
+        )
+        .correlate(ChatMessage)
+        .exists()
+    )
 
 
 class MemoryRepository:
@@ -216,7 +336,7 @@ class MemoryRepository:
             return None
         if source_message_id is not None:
             source = await self.session.scalar(
-                select(ChatMessage.id)
+                select(ChatMessage)
                 .join(ChatConversation, ChatConversation.id == ChatMessage.conversation_id)
                 .where(
                     ChatMessage.id == source_message_id,
@@ -225,6 +345,11 @@ class MemoryRepository:
                 )
             )
             if source is None:
+                return None
+            # Pre-ledger messages have no request ID. Every ledger-bound source needs proof.
+            if source.request_id is not None and not await verified_memory_source(
+                self.session, owner_id, source_message_id
+            ):
                 return None
         row = ChatMemory(
             id=memory_id,

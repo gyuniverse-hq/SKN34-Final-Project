@@ -175,14 +175,13 @@ class ReadModel:
 
 
 class KnowledgeModel:
-    def __init__(self, client, execution, accounting):
-        self._client, self._execution, self._accounting = client, execution, accounting
+    def __init__(self, client, call, accounting):
+        self._client, self._call, self._accounting = client, call, accounting
 
     async def run(self, stage, prompt, value, schema, max_tokens):
         if self._accounting is None or max_tokens > self._accounting.max_output_tokens:
             raise BudgetExceeded("cost_unknown")
-        return await metered_call(
-            self._execution,
+        return await self._call(
             self._client.run,
             (stage, prompt, value, schema, max_tokens),
             {},
@@ -194,12 +193,11 @@ class KnowledgeModel:
 
 
 class KnowledgeReads:
-    def __init__(self, client, execution, accounting):
-        self._client, self._execution, self._accounting = client, execution, accounting
+    def __init__(self, client, call, accounting):
+        self._client, self._call, self._accounting = client, call, accounting
 
     async def search(self, question, strategy):
-        return await metered_call(
-            self._execution,
+        return await self._call(
             self._client.search,
             (question, strategy),
             {},
@@ -212,4 +210,4 @@ class KnowledgeReads:
         )
 
     async def context(self, locations):
-        return await metered_call(self._execution, self._client.context, (locations,), {})
+        return await self._call(self._client.context, (locations,), {})

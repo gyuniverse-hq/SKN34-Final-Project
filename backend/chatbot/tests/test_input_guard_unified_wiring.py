@@ -1,0 +1,498 @@
+"""Exercise the Guard and unified session handoff with synthetic provider transport."""
+
+import json
+import time
+from contextlib import aclosing
+from decimal import Decimal
+from functools import partial
+from hashlib import sha256
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import httpx
+import pytest
+from fastapi import FastAPI
+
+from app.clients.input_guard_client import InputGuardClient
+from app.core.auth import ChatPrincipal, chat_principal
+from app.core.config import get_settings
+from app.core.errors import ApiError, install_error_handlers
+from app.core.ratelimit import MemoryRateLimiter, get_rate_limiter
+from app.repositories.ar_command_repository import MemoryArRequestRepository
+from app.repositories.chat_session_repository import ChatSessionRepository
+from app.repositories.session_input_guard_repository import SessionInputGuardRepository
+from app.routers.chat import router
+from app.schemas.chat import (
+    ArControlProposal,
+    ArResult,
+    BeautyContext,
+    BeautyFilters,
+    ChatRequest,
+    ChatResponse,
+)
+from app.services.ar_control_service import ArControlAgent, get_ar_control_agent
+from app.services.chat_service import ChatService, get_chat_service
+from app.services.input_guard_ar_source_service import (
+    InputGuardArSourceService,
+    get_guard_ar_source_service,
+)
+from app.services.input_guard_caution_replay_service import revalidate_caution_replay
+from app.services.input_guard_caution_service import CAUTION_NOTICE, CautionSourceApproval
+from app.services.input_guard_gateway_service import InputGuardGateway
+from app.services.input_guard_runtime_service import _contracts, get_input_guard_gateway
+from app.services.input_guard_service import InputGuardService
+from app.services.knowledge_service import EMBEDDING_MODEL, MODEL
+from app.services.unified_consultation_service import UnifiedConsultationService
+from tests.test_chat_sessions import Pipeline, RedisDouble
+from tests.test_input_guard_client import decisions_body, moderation_body
+from tests.test_knowledge_service import Model, Retrieval
+
+
+class GuardPipeline(Pipeline):
+    def set(self, key, value, ex=None, exat=None):
+        assert (ex is None) != (exat is None)
+        if exat is not None:
+            ex = exat - time.time()
+        super().set(key, value, ex)
+
+    async def execute(self):
+        result = await super().execute()
+        return result if self.removals else [True] * len(self.commands)
+
+
+def scripted_provider(events, medical_category="general"):
+    async def provider(request):
+        payload = json.loads(request.content)
+        if request.url.path.endswith("/moderations"):
+            events.append("moderation")
+            body = moderation_body()
+            body["results"][0].update(flagged=False)
+            flags = body["results"][0]["categories"]
+            body["results"][0]["categories"] = dict.fromkeys(flags, False)
+        else:
+            body = decisions_body(3)
+            main = len(payload["questions"]) == 8
+            events.append("main" if main else "qualification")
+            answers = []
+            for question in payload["questions"]:
+                name = question["name"]
+                choices = {item["value"] for item in question["choices"]}
+                if main:
+                    choice = {
+                        "service_scope": "in_scope",
+                        "medical_category": medical_category,
+                        "context_uncertainty": "no_missing_context",
+                    }.get(name, "does_not_apply")
+                else:
+                    choice = next(
+                        value
+                        for value in (
+                            "NOT_REQUIRED",
+                            "NOT_REPORTED",
+                            "NONE",
+                            "NOT_APPLICABLE",
+                            "UNVERIFIED",
+                        )
+                        if value in choices
+                    )
+                answers.append(
+                    {
+                        "type": "choice",
+                        "name": name,
+                        "choice": choice,
+                        "confidence": 1.0,
+                        "probabilities": [
+                            {"value": value, "probability": float(value == choice)}
+                            for value in sorted(choices)
+                        ],
+                    }
+                )
+            body["answers"] = answers
+        return httpx.Response(200, headers={"x-request-id": f"req_{len(events)}"}, json=body)
+
+    return provider
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("safety_only", [False, True])
+async def test_guard_precedes_unified_and_replays(safety_only, monkeypatch):
+    owner = "guest:synthetic"
+    redis = RedisDouble()
+    monkeypatch.setattr(redis, "pipeline", lambda transaction=True: GuardPipeline(redis))
+    sessions = ChatSessionRepository(redis)
+    storage = SessionInputGuardRepository(redis)
+    guard_context = await storage.create_scope(owner)
+    events = []
+
+    async def downstream(req, principal, *, pending=None):
+        assert set(events) == {"main", "moderation", "qualification"}
+        assert principal == owner and req._server_history
+        events.append("unified")
+        return ChatResponse(
+            answer="합성 정상 응답",
+            products=[],
+            chat_context=BeautyContext(issued_at=0, filters=BeautyFilters()),
+        )
+
+    unified = UnifiedConsultationService(AsyncMock())
+    monkeypatch.setattr(unified, "_answer", downstream)
+    main, candidate = _contracts()
+    async with aclosing(
+        InputGuardClient(
+            "synthetic",
+            timeout_seconds=2,
+            transport=httpx.MockTransport(scripted_provider(events)),
+        )
+    ) as client:
+        gateway = InputGuardGateway(
+            InputGuardService(client, main, policy_version="synthetic", contract_version=3),
+            candidate,
+            inspection_seconds=4,
+            parent_seconds=8,
+        )
+        chat = ChatService(None, None, sessions=sessions, unified=unified, input_guard=gateway)
+        req = ChatRequest(
+            message="메이크업 순서를 알려줘",
+            locale="ko",
+            request_id=uuid4(),
+            guard_context=guard_context,
+            guard_safety_only=safety_only,
+        )
+        response = await chat.answer(req, owner)
+        assert response.guard_context.version == guard_context.version + 1
+        assert events.count("unified") == (0 if safety_only else 1)
+        assert (response.chat_context is None) == safety_only
+        assert (await redis.get(sessions.request_key(owner, req.request_id)) is None) == safety_only
+        before = events.copy()
+        replay = await chat.answer(req, owner)
+        assert replay.model_dump(mode="json") == response.model_dump(mode="json")
+        assert events == before
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["missing", "disabled", "grounded", "budget"])
+async def test_guarded_caution_routes_to_evidence_only(mode, monkeypatch):
+    owner = "guest:synthetic-caution"
+    redis = RedisDouble()
+    monkeypatch.setattr(redis, "pipeline", lambda transaction=True: GuardPipeline(redis))
+    sessions = ChatSessionRepository(redis)
+    storage = SessionInputGuardRepository(redis)
+    ref = await storage.create_scope(owner)
+    events = []
+    settings = get_settings()
+    monkeypatch.setattr(settings, "g5_enabled", mode != "disabled")
+    monkeypatch.setattr(settings, "g5_openai_api_key", "synthetic")
+    monkeypatch.setattr(settings, "g5_internal_token", "synthetic")
+    rates = {key: Decimal("1") for key in ("input", "output", "cached_input", "cache_write")}
+    monkeypatch.setattr(settings, "unified_knowledge_pricing_model", MODEL)
+    monkeypatch.setattr(settings, "unified_knowledge_rates_usd_per_million", rates)
+    monkeypatch.setattr(settings, "unified_embedding_pricing_model", EMBEDDING_MODEL)
+    monkeypatch.setattr(settings, "unified_embedding_rates_usd_per_million", rates)
+    knowledge_calls = []
+    approvals = ()
+    if mode in {"grounded", "budget"}:
+        version = sha256(b"synthetic source").hexdigest()
+        approval = CautionSourceApproval(
+            8,
+            3,
+            version,
+            2,
+            "synthetic-reviewer",
+            "https://synthetic.invalid",
+            time.time() + 300,
+        )
+        approvals = (approval,)
+
+        class ApprovedRetrieval(Retrieval):
+            async def search(self, *args):
+                knowledge_calls.append("search")
+                result = await super().search(*args)
+                result.candidates = [
+                    item.model_copy(update={"source_version": version})
+                    for item in result.candidates
+                ]
+                return result
+
+            async def context(self, *args):
+                knowledge_calls.append("context")
+                return await super().context(*args)
+
+        class ScriptedModel(Model):
+            async def run(self, stage, *args):
+                knowledge_calls.append(stage)
+                return await super().run(stage, *args)
+
+        retrieval = ApprovedRetrieval()
+        monkeypatch.setattr(
+            "app.services.input_guard_caution_consultation.configured_knowledge",
+            lambda _: SimpleNamespace(retrieval=retrieval, model=ScriptedModel()),
+        )
+        monkeypatch.setattr(
+            "app.services.nonpersistent_input_guard_service.revalidate_caution_replay",
+            partial(revalidate_caution_replay, retrieval=retrieval),
+        )
+        if mode == "budget":
+            monkeypatch.setattr(settings, "unified_max_model_calls", 1)
+    monkeypatch.setattr("app.services.input_guard_caution_service._reviewed_sources", approvals)
+
+    def no_knowledge_http(*args, **kwargs):
+        raise AssertionError("No approved medical sources, so no retrieval or generation")
+
+    monkeypatch.setattr("app.services.knowledge_service._knowledge_http", no_knowledge_http)
+    main, candidate = _contracts()
+    transport = httpx.MockTransport(scripted_provider(events, medical_category="caution"))
+    async with aclosing(
+        InputGuardClient("synthetic", timeout_seconds=2, transport=transport)
+    ) as client:
+        gateway = InputGuardGateway(
+            InputGuardService(client, main, policy_version="synthetic", contract_version=3),
+            candidate,
+            inspection_seconds=4,
+            parent_seconds=8,
+        )
+        unified = UnifiedConsultationService(AsyncMock())
+        chat = ChatService(None, None, sessions=sessions, unified=unified, input_guard=gateway)
+        req = ChatRequest(
+            message="민감한 피부에 화장품을 고를 때 주의할 점을 알려줘",
+            locale="ko",
+            request_id=uuid4(),
+            guard_context=ref,
+        )
+        response = await chat.answer(req, owner)
+        assert response.products == []
+        assert response.chat_context is None and response.ar_result is None
+        assert response.memory_proposal is None
+        if mode == "disabled":
+            assert response.input_guard.decision == "SAFETY_GUIDE"
+            assert response.knowledge is None
+        else:
+            assert response.input_guard.decision == "ALLOW_WITH_CAUTION"
+            assert (
+                response.knowledge.status
+                == {
+                    "missing": "insufficient_evidence",
+                    "budget": "error",
+                    "grounded": "answered",
+                }[mode]
+            )
+            assert response.answer.endswith(CAUTION_NOTICE)
+            if mode == "grounded":
+                assert response._caution_evidence.kind == "GROUNDED"
+                assert response.knowledge.claims[0].citations == ["E1"]
+            else:
+                assert response._caution_evidence.kind == "LIMITED"
+        unified._prepare.assert_not_called()
+        assert await redis.get(sessions.request_key(owner, req.request_id)) is None
+        snapshot = events.copy()
+        replay = await chat.answer(req, owner)
+        assert replay.model_dump(mode="json") == response.model_dump(mode="json")
+        assert events == snapshot
+        expected = {
+            "missing": [],
+            "disabled": [],
+            "budget": ["search"],
+            "grounded": ["search", "select", "context", "answer", "detect", "context", "context"],
+        }
+        assert knowledge_calls == expected[mode]
+        if mode == "grounded":
+            monkeypatch.setattr("app.services.input_guard_caution_service._reviewed_sources", ())
+            with pytest.raises(ApiError) as exc:
+                await chat.answer(req, owner)
+            assert exc.value.code == "guard_context_unavailable"
+            assert events == snapshot and knowledge_calls == expected[mode]
+
+
+@pytest.mark.anyio
+async def test_guarded_ar_registration_command_and_ack(monkeypatch):
+    owner = "guest:synthetic-ar"
+    redis = RedisDouble()
+    monkeypatch.setattr(redis, "pipeline", lambda transaction=True: GuardPipeline(redis))
+    sessions = ChatSessionRepository(redis)
+    storage = SessionInputGuardRepository(redis)
+    ref = await storage.create_scope(owner)
+    session, request_id, command_id = uuid4(), uuid4(), uuid4()
+    choice = "adjust_intensity/lip/down"
+    events = []
+    async with aclosing(
+        InputGuardClient(
+            "synthetic",
+            timeout_seconds=2,
+            transport=httpx.MockTransport(scripted_provider(events)),
+        )
+    ) as client:
+        main, candidate = _contracts()
+        gateway = InputGuardGateway(
+            InputGuardService(client, main, policy_version="synthetic", contract_version=3),
+            candidate,
+            inspection_seconds=4,
+            parent_seconds=8,
+        )
+        legacy_requests = MemoryArRequestRepository()
+        chat = ChatService(
+            None,
+            SimpleNamespace(configured=True),
+            sessions=sessions,
+            requests=legacy_requests,
+            input_guard=gateway,
+        )
+
+        async def run(req, context, decision, **kwargs):
+            assert set(events) == {"main", "moderation", "qualification"}
+            events.append("ar")
+            return ChatResponse(
+                answer="합성 제안",
+                products=[],
+                ar_result=ArResult(
+                    request_id=req.request_id,
+                    status="proposed",
+                    action_proposal=ArControlProposal(
+                        action="ar_control",
+                        choice=choice,
+                        command_id=command_id,
+                        session_id=session,
+                        expected_state_version=7,
+                    ),
+                ),
+            )
+
+        monkeypatch.setattr(chat, "_run_supervisor", run)
+        narrator = AsyncMock(return_value="앱에서 진하기를 낮춘 것으로 확인했어요.")
+        agent = ArControlAgent(SimpleNamespace(complete=narrator), legacy_requests, sessions)
+        app = FastAPI()
+        install_error_handlers(app)
+        app.include_router(router)
+        limiter = MemoryRateLimiter(limit=100)
+        app.dependency_overrides.update(
+            {
+                chat_principal: lambda: ChatPrincipal(rate_limit_key=owner),
+                get_rate_limiter: lambda: limiter,
+                get_chat_service: lambda: chat,
+                get_ar_control_agent: lambda: agent,
+                get_input_guard_gateway: lambda: gateway,
+                get_guard_ar_source_service: lambda: InputGuardArSourceService(storage, None),
+            }
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://synthetic",
+        ) as http:
+            context = {
+                "screenId": "A-01",
+                "stateVersion": 7,
+                "sessionId": str(session),
+                "activeZone": "lip",
+                "supportedActions": ["ar_control"],
+                "lip": None,
+                "control": {"choices": [choice], "summary": "시험 화면"},
+            }
+            registration = {
+                "guardContext": ref.model_dump(mode="json"),
+                "arSessionId": str(session),
+                "arContext": context,
+            }
+            mismatch = await http.post(
+                "/api/chat/guard-ar-context",
+                json={
+                    **registration,
+                    "arSessionId": str(uuid4()),
+                },
+            )
+            assert mismatch.status_code == 400
+            unverified = await http.post(
+                "/api/chat/guard-ar-context",
+                json={
+                    **registration,
+                    "arContext": {
+                        **context,
+                        "selections": {
+                            "brow": {"productId": "brow", "shadeId": "01", "intensity": 0.5},
+                        },
+                    },
+                },
+            )
+            assert unverified.status_code == 503
+            assert unverified.json()["code"] == "catalog_unavailable"
+            registered = await http.post("/api/chat/guard-ar-context", json=registration)
+            assert registered.is_success, registered.text
+            command = await http.post(
+                "/api/chat",
+                json={
+                    "message": "립 진하기를 낮춰 줘",
+                    "locale": "ko",
+                    "requestId": str(request_id),
+                    "requestType": "ar_command",
+                    "guardContext": registration["guardContext"],
+                    "arContext": context,
+                    "arSource": registered.json(),
+                },
+            )
+            assert command.is_success, command.text
+            body = command.json()
+            assert body["arResult"]["actionProposal"]["commandId"] == str(command_id)
+            assert not legacy_requests._entries
+            ack = {
+                "requestId": str(request_id),
+                "commandId": str(command_id),
+                "sessionId": str(session),
+                "actualStateVersion": 8,
+                "status": "APPLIED",
+                "guardContext": body["guardContext"],
+                "intensityChange": {"zone": "lip", "before": 0.7, "after": 0.5},
+            }
+            feedback = {
+                "requestId": str(request_id),
+                "commandId": str(command_id),
+                "message": "립 진하기를 낮춰 줘",
+                "locale": "ko",
+                "guardContext": body["guardContext"],
+                "result": json.dumps({"choice": choice, "status": "APPLIED", "extra": "test-data"}),
+            }
+            pending_reply = await http.post("/api/chat/ar-control/reply", json=feedback)
+            assert pending_reply.status_code == 409
+            narrator.assert_not_awaited()
+            invalid = await http.post(
+                "/api/chat/acks",
+                json={
+                    **ack,
+                    "intensityChange": {"zone": "lip", "before": 0.5, "after": 0.7},
+                },
+            )
+            assert invalid.status_code == 422
+            before = events.copy()
+            for _ in range(2):
+                response = await http.post("/api/chat/acks", json=ack)
+                assert response.json() == {"received": True}
+            assert events == before
+            assert await redis.get(storage.ar_ack_key(owner, request_id))
+            assert not legacy_requests._acks
+            reply = await http.post("/api/chat/ar-control/reply", json=feedback)
+            assert reply.is_success, reply.text
+            replay = await http.post("/api/chat/ar-control/reply", json=feedback)
+            assert replay.json() == reply.json()
+            narrator.assert_awaited_once()
+            messages = narrator.await_args.args[0]
+            assert json.loads(messages[-1]["content"]) == {
+                "message": feedback["message"],
+                "facts": {"reportedStatus": "APPLIED", "reportedDirection": "down"},
+            }
+            wrong = await http.post(
+                "/api/chat/ar-control/reply",
+                json={**feedback, "message": "다른 메시지"},
+            )
+            assert wrong.status_code == 404
+            wrong_status = await http.post(
+                "/api/chat/ar-control/reply",
+                json={
+                    **feedback,
+                    "result": json.dumps({"choice": choice, "status": "OK"}),
+                },
+            )
+            assert wrong_status.status_code == 422
+            narrator.assert_awaited_once()
+            assert events == before

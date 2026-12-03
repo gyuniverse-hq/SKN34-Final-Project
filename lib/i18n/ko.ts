@@ -1180,4 +1180,5 @@ export const ko: Dictionary = {
   'sale.image.color_compare': "색상 비교 참고 이미지",
   'sale.image.missing': "해당 옵션 이미지가 없어요.",
   'sale.observedAt': "가격 기준일: {date}",
+  'chat.guard.restart': '이 대화의 안전 검사 상태를 확인할 수 없습니다. 새 대화를 시작해 주세요.',
 };

@@ -1180,4 +1180,5 @@ export const ja: Dictionary = {
   'sale.image.color_compare': "色比較の参考画像",
   'sale.image.missing': "このオプションの画像はありません。",
   'sale.observedAt': "価格記録日: {date}",
+  'chat.guard.restart': 'この会話の安全確認の状態を確認できません。新しい会話を始めてください。',
 };

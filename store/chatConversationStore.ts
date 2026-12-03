@@ -11,7 +11,7 @@ export function recentChatMessages(messages: ChatMessage[], ownerKey: string, ge
   for (let i = messages.length - 1; i > 0; i -= 1) {
     const answer = messages[i], question = messages[i - 1];
     if (answer.role !== 'assistant' || question.role !== 'user') continue;
-    if ([question, answer].some((m) => m.failed || m.automatic || m.ownerKey !== ownerKey || m.generation !== generation)) continue;
+    if ([question, answer].some((m) => m.failed || m.automatic || m.inputGuard?.contextEligible === false || m.ownerKey !== ownerKey || m.generation !== generation)) continue;
     const q = Array.from(question.text).length, a = Array.from(answer.text).length;
     // Stop at a gap rather than silently use older context in place of the latest turn.
     if (!q || !a || q > 1000 || a > 2000 || total + q + a > 8000 || result.length + 2 > 8) break;
@@ -27,7 +27,7 @@ export function recentStyleMessages(messages: ChatMessage[], ownerKey: string, g
   const turns = messages.flatMap((answer, index) => {
     const question = messages[index - 1];
     if (answer.role !== 'assistant' || answer.styleCandidates === undefined || question?.role !== 'user' ||
-      [answer, question].some((item) => item.failed || item.automatic || item.ownerKey !== ownerKey || item.generation !== generation) ||
+      [answer, question].some((item) => item.failed || item.automatic || item.inputGuard?.contextEligible === false || item.ownerKey !== ownerKey || item.generation !== generation) ||
       !question.text || Array.from(question.text).length > 1000) return [];
     return [{ id: question.id, role: 'user' as const, text: question.text }];
   });
@@ -87,6 +87,8 @@ function createChatConversation(userId: string | null, ownerKey: string, entry: 
     pendingClarification: undefined as PendingClarification | undefined,
     dismissedClarificationId: undefined as string | undefined,
     beautyContext: undefined as BeautyChatContext | undefined,
+    guardContext: undefined as ChatResponse['guardContext'],
+    guardUnavailable: false,
     beautyContextTurn: 0,
     selection: {
       revision: 0, shades: {} as Record<string, string>, changed: {} as Record<string, number>,
@@ -167,11 +169,12 @@ type ChatStore = {
   selectShade: (target: ConversationTarget, productId: string, shadeId: string, message: ChatMessage) => void;
   setRecipeStep: (target: ConversationTarget, messageId: string, index: number) => void;
   beginRequest: (target: ConversationTarget, snapshot: ChatRequestSnapshot, retryId?: string) => ChatRequestTicket | undefined;
+  bindGuardContext: (ticket: ChatRequestTicket, reference: NonNullable<ChatResponse['guardContext']>) => boolean;
   beginRequestRecovery: (target: Readonly<ChatConversationState>, requestId: string, ticket?: ChatRequestTicket) => Readonly<ChatConversationState> | undefined;
   finishRequestRecovery: (expected: Readonly<ChatConversationState>, status: RequestRecoveryStatus | 'dismissed') => boolean;
   completeRequest: (ticket: ChatRequestTicket, response: ChatResponse, question: string) => boolean;
   confirmCancellation: (expected: Readonly<ChatConversationState>, version: number) => boolean;
-  failRequest: (ticket: ChatRequestTicket, key: TranslationKey, fatal: boolean, ownerError: boolean, clarificationConflict?: boolean) => void;
+  failRequest: (ticket: ChatRequestTicket, key: TranslationKey, fatal: boolean, ownerError: boolean, clarificationConflict?: boolean, guardFailure?: boolean) => void;
 };
 
 function resetRoom(room: ChatConversationState, record: ConversationRecord, key: TranslationKey, keepSelection = false) {
@@ -564,6 +567,11 @@ export const useChatConversationStore = create<ChatStore>((set, get) => {
       let ticket: ChatRequestTicket | undefined;
       change(target, (room, record) => {
         if (room.request || isRequestRecoveryPending(room.requestRecovery)) return false;
+        if (room.guardUnavailable || (room.guardContext && room.guardContext.expiresAt <= Date.now() / 1000)) {
+          room.guardUnavailable = true;
+          room.notice = 'chat.guard.restart';
+          return;
+        }
         const snapshot = retryId ? room.snapshots.get(retryId) : proposed;
         const retry = retryId ? record.messages.find((message) => message.id === retryId) : undefined;
         if (!snapshot || snapshot.generation !== room.generation ||
@@ -584,6 +592,20 @@ export const useChatConversationStore = create<ChatStore>((set, get) => {
         ticket = { ...target, messageId, requestId: room.request, generation: room.generation, attempt: room.attempt };
       });
       return ticket;
+    },
+    bindGuardContext: (ticket, reference) => {
+      let applied = false;
+      change(ticket, (room) => {
+        if (!matches(room, ticket) || room.serverId || room.guardUnavailable ||
+            reference.expiresAt <= Date.now()/1000 || reference.version !== 0 ||
+            (room.guardContext && room.guardContext.sessionId !== reference.sessionId)) return false;
+        const snapshot = room.snapshots.get(ticket.messageId)!;
+        room.guardContext = { ...reference };
+        room.snapshots.set(ticket.messageId, { ...snapshot,
+          args: { ...snapshot.args, guardContext: { ...reference } } });
+        applied = true;
+      });
+      return applied;
     },
     beginRequestRecovery: (target, requestId, ticket) => {
       let started: Readonly<ChatConversationState> | undefined;
@@ -639,6 +661,20 @@ export const useChatConversationStore = create<ChatStore>((set, get) => {
         }
         const { messageId } = ticket;
         const snapshot = room.snapshots.get(messageId)!;
+        if (response.guardContext && !room.serverId) room.guardContext = { ...response.guardContext };
+        if (response.inputGuard?.contextEligible === false) {
+          if (snapshot.automatic) room.bootstrap = 'ready';
+          record.messages = record.messages.flatMap((message): ChatMessage[] => message.id === messageId
+            ? [{ ...message, inputGuard: response.inputGuard }, {
+              id: `assistant-${++room.serial}`, role: 'assistant', text: response.answer,
+              products: [], ownerKey: room.ownerKey, generation: snapshot.generation,
+              inputGuard: response.inputGuard,
+            }] : [message]);
+          room.snapshots.delete(messageId);
+          room.request = undefined;
+          applied = true;
+          return;
+        }
         if (snapshot.automatic) room.bootstrap = 'ready';
         if (room.styleRevision === snapshot.styleRevision) {
           const expected = snapshot.args.styleContext;
@@ -693,6 +729,7 @@ export const useChatConversationStore = create<ChatStore>((set, get) => {
         }
         room.snapshots.delete(messageId);
         const answer: ChatMessage = {
+          ...(response.inputGuard ? { inputGuard: response.inputGuard } : {}),
           id: `assistant-${++room.serial}`, role: 'assistant', text: response.answer,
           products: snapshot.generalMakeup && !response.resultType ? [] : response.products,
           question,
@@ -727,11 +764,20 @@ export const useChatConversationStore = create<ChatStore>((set, get) => {
       });
       return applied;
     },
-    failRequest: (ticket, errorKey, fatal, ownerError, clarificationConflict = false) => { change(ticket, (room, record) => {
+    failRequest: (ticket, errorKey, fatal, ownerError, clarificationConflict = false, guardFailure = false) => { change(ticket, (room, record) => {
       if (!matches(room, ticket)) return false;
       const { messageId } = ticket;
       const snapshot = room.snapshots.get(messageId)!;
       if (snapshot.automatic) room.bootstrap = 'failed';
+      if (guardFailure) {
+        room.guardUnavailable = fatal;
+        room.notice = errorKey;
+        record.messages = record.messages.map((message) => message.id === messageId
+          ? { ...message, failed: true, errorKey, retryable: !fatal } : message);
+        if (!snapshot.automatic && !room.draft) room.draft = snapshot.args.message;
+        room.request = undefined;
+        return;
+      }
       if (fatal) {
         const oldTurn = Number(messageId.slice('user-'.length)) < room.beautyContextTurn;
         if (oldTurn && room.beautyContext?.session && !ownerError) {

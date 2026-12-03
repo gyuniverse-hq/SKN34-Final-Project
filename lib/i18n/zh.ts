@@ -1179,4 +1179,5 @@ export const zh: Dictionary = {
   'sale.image.color_compare': "颜色对比参考图",
   'sale.image.missing': "暂无此选项图片。",
   'sale.observedAt': "价格记录日期：{date}",
+  'chat.guard.restart': '无法确认此对话的安全检查状态。请开始新的对话。',
 };

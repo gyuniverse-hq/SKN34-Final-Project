@@ -1,7 +1,7 @@
 import { getAccessToken } from '@/lib/auth';
 import { getSupabase, isAuthConfigured } from '@/lib/auth/client';
 import { getAnonymousChatId } from '@/lib/chatIdentity';
-import type { ApiErrorBody } from '@/types';
+import type { InputGuardContext, ApiErrorBody } from '@/types';
 import Constants from 'expo-constants';
 
 export class ApiError extends Error {
@@ -229,13 +229,15 @@ export async function apiPostOwned<T>(
 }
 
 /** Pin chat to the credential owner actually sent; AR proposal/ACK behavior stays unchanged. */
-export async function apiPostChat<T>(
+async function postChatForOwner<T>(
+  path: string,
   body: unknown,
   options: { expectedUserId?: string | null; timeoutMs?: number } = {}
 ): Promise<T> {
-  if (typeof body === 'object' && body && 'chatContext' in body &&
-    typeof body.chatContext === 'object' && body.chatContext && 'session' in body.chatContext &&
-    body.chatContext.session && options.expectedUserId === undefined) {
+  if (typeof body === 'object' && body && options.expectedUserId === undefined &&
+    (('guardContext' in body && body.guardContext) || ('chatContext' in body &&
+      typeof body.chatContext === 'object' && body.chatContext && 'session' in body.chatContext &&
+      body.chatContext.session))) {
     throw new ApiError('Chat identity required for session references', 0, 'chat_owner_unavailable');
   }
   const client = getSupabase();
@@ -253,7 +255,7 @@ export async function apiPostChat<T>(
     }
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (owner.kind === 'guest') headers['X-Vishue-Anonymous-Id'] = owner.id;
-    const response = await apiRequest('/api/chat', { method: 'POST', headers, body: JSON.stringify(body) }, {
+    const response = await apiRequest(path, { method: 'POST', headers, body: JSON.stringify(body) }, {
       baseUrl: CHAT_API_BASE_URL, timeoutMs: options.timeoutMs, fixedToken: { value: token },
     });
     const data = (await response.json()) as T;
@@ -271,6 +273,30 @@ export async function apiPostChat<T>(
   } finally {
     subscription?.unsubscribe();
   }
+}
+
+export function apiPostChat<T>(
+  body: unknown,
+  options: { expectedUserId?: string | null; timeoutMs?: number } = {},
+): Promise<T> {
+  return postChatForOwner('/api/chat', body, options);
+}
+
+export async function apiCreateGuardContext(
+  options: { expectedUserId: string | null; timeoutMs?: number },
+): Promise<InputGuardContext> {
+  if (options.expectedUserId === undefined) {
+    throw new ApiError('Guard identity required', 0, 'chat_owner_unavailable');
+  }
+  const ref = await postChatForOwner<InputGuardContext>('/api/chat/guard-context', {}, options);
+  if (!ref || typeof ref.sessionId !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ref.sessionId) ||
+      typeof ref.sessionToken !== 'string' || ref.sessionToken.length < 32 || ref.sessionToken.length > 128 ||
+      ref.version !== 0 || !Number.isSafeInteger(ref.expiresAt) || ref.expiresAt <= Date.now()/1000) {
+    throw new ApiError('Invalid Guard bootstrap response', 502, 'guard_bootstrap_invalid');
+  }
+  return { sessionId: ref.sessionId, sessionToken: ref.sessionToken,
+    version: ref.version, expiresAt: ref.expiresAt };
 }
 
 export async function apiDelete(

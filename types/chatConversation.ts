@@ -46,6 +46,7 @@ export type ChatCancellationResult = {
   conversationVersion: number;
 };
 export type ChatMessage = {
+  inputGuard?: ChatResponse['inputGuard'];
   consultation?: ChatResponse['consultation'];
   id: string;
   role: 'user' | 'assistant';
@@ -83,6 +84,7 @@ export type ChatMessage = {
 
 export type ChatRequestSnapshot = {
   args: {
+    guardContext?: ChatResponse['guardContext'];
     recentMessages?: RecentChatMessage[];
     clarificationId?: string;
     generalMakeup?: boolean;

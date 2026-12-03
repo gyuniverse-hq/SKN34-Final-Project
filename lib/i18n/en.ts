@@ -1178,6 +1178,7 @@ export const en = {
   'sale.image.color_compare': "Color comparison reference",
   'sale.image.missing': "No image for this option.",
   'sale.observedAt': "Price recorded: {date}",
+  'chat.guard.restart': 'This conversation’s safety check context is unavailable. Please start a new conversation.',
 };
 
 export type TranslationKey = keyof typeof en;

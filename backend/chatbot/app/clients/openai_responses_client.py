@@ -8,6 +8,7 @@ from time import perf_counter
 import httpx
 
 from app.core.errors import UpstreamError
+from app.core.model_instruction_context import model_response_instructions
 from app.core.observability import observe_chat
 
 MODEL = "gpt-6.1-terra"
@@ -60,7 +61,7 @@ class OpenAIResponses:
             "stream": False,
             "service_tier": "default",
             "reasoning": {"effort": "none"},
-            "instructions": prompt,
+            "instructions": model_response_instructions(prompt),
             "input": json.dumps(value, ensure_ascii=False, separators=(",", ":")),
             "max_output_tokens": max_tokens,
             "text": {
