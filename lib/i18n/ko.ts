@@ -289,6 +289,7 @@ export const ko: Dictionary = {
 
   'chat.session.identityUnavailable': "현재 사용자 귀속을 확인할 수 없습니다. 로그인을 확인한 뒤 새 검색을 시작해 주세요.",
   'chat.session.forbidden': "세션 접근 권한을 확인할 수 없습니다. 새 검색을 시작해 주세요.",
+  'chat.session.conditionsConflict': '이전 추천 조건을 바꾸지 못했어요. 확인할 조건을 구체적으로 알려 주세요.',
   'chat.session.conflict': "후보 목록이나 요청 상태가 오래되었습니다. 같은 요청을 반복하지 말고 새 검색을 시작해 주세요.",
   'chat.session.expired': "후보 목록이 만료되었습니다. 새 검색을 시작해 주세요.",
   'chat.session.storageError': "세션 저장소를 이용할 수 없습니다. 잠시 후 같은 요청을 재시도하거나 새 독립 검색을 시작해 주세요.",
@@ -1183,4 +1184,5 @@ export const ko: Dictionary = {
   'sale.image.color_compare': "색상 비교 참고 이미지",
   'sale.image.missing': "해당 옵션 이미지가 없어요.",
   'sale.observedAt': "가격 기준일: {date}",
+  'chat.guard.restart': '이 대화의 안전 검사 상태를 확인할 수 없습니다. 새 대화를 시작해 주세요.',
 };

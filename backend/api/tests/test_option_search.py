@@ -213,6 +213,50 @@ def request(**changes):
 
 
 @pytest.mark.anyio
+async def test_excluding_broad_alcohol_requires_scope_before_search(setup):
+    service, repo = setup
+    result = await service.search(
+        request(ingredient_conditions=[{"ingredient_name": "알코올", "operator": "excludes"}])
+    )
+    assert result.checked_scope.stopped_reason == "INGREDIENT_CONFIRMATION"
+    assert result.items == [] and result.products == []
+    (resolution,) = result.ingredient_resolutions
+    assert resolution.status == "ambiguous"
+    assert resolution.suggestions == ["에탄올", "변성알코올", "지방알코올"]
+    assert not repo.name_calls and not repo.lookup_calls
+
+
+@pytest.mark.anyio
+async def test_unbudgeted_option_prices_keep_the_ingredient_predicate(setup, monkeypatch):
+    service, repo = setup
+    original = repo.option_price
+
+    async def option_price(option_id, product_id):
+        return await original(option_id, product_id) if option_id == "option-s1" else None
+
+    monkeypatch.setattr(repo, "option_price", option_price)
+    result = await service.search(
+        request(
+            product_ids=["fixture-product"],
+            option_scope=[
+                {"productId": "fixture-product", "shadeId": shade, "optionId": f"option-{shade}"}
+                for shade in ("s1", "s2")
+            ],
+            include_option_prices=True,
+            ingredient_conditions=[{"ingredient_name": "Panthenol", "operator": "includes"}],
+        )
+    )
+    by_id = {item.option_id: item for item in result.items}
+    assert by_id["option-s1"].price.amount_krw == 10000
+    assert by_id["option-s2"].price is None
+    assert all(item.group == "ELIGIBLE" for item in by_id.values())
+    assert all(
+        {check.condition for check in item.checks} == {"identity", "ingredient"}
+        for item in by_id.values()
+    )
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("operator,group", [("includes", "ELIGIBLE"), ("excludes", "EXCLUDED")])
 async def test_partial_positive_presence_and_same_option_intersection(setup, operator, group):
     service, _ = setup

@@ -20,7 +20,7 @@ import { theme } from '@/constants/theme';
 import { useChat } from '@/hooks/useChat';
 import { useChatMemory } from '@/hooks/useChatMemory';
 import { useChatConversations } from '@/hooks/useChatConversations';
-import { ApiError, apiChatUserRequest } from '@/lib/api';
+import { ApiError, apiChatUserRequest, apiRequestGuardReplacement } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import { getSupabase } from '@/lib/auth/client';
 import { conditionsFromChatFilters, extractChatConditions } from '@/lib/chatConditions';
@@ -31,7 +31,7 @@ import { chatRequestRecoveryKey } from '@/lib/storage';
 import { refersToPreviousLooks, selectedLookOrdinal, wantsDifferentStyle, wantsStyleSearch } from '@/lib/styleCoaching';
 import { canDeleteRoom, isChatSessionExpired, isRequestRecoveryPending, recentChatMessages, recentStyleMessages, useChatConversationStore, type ConversationRecord } from '@/store/chatConversationStore';
 import type { ChatCategory as Category, ChatMessage, ChatRequestSnapshot, ChatRequestTicket, ConversationEntry } from '@/types/chatConversation';
-import type { BeautyChatContext, ChatAppliedMemory, ChatMemorySettings, ChatProductEvidence, ChatProductRef } from '@/types';
+import type { BeautyChatContext, ChatAppliedMemory, ChatMemorySettings, ChatProductEvidence, ChatProductRef, ChatResponse } from '@/types';
 
 let observedAuthClient: ReturnType<typeof getSupabase>;
 
@@ -473,7 +473,9 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
   const { ownerKey, userId, subject, requestRecovery } = conversation;
   const target = { id: conversation.id, ownerKey };
   const { t, language } = useI18n();
-  const { mutateAsync } = useChat();
+  const { mutateAsync, guardEnabled } = useChat({
+    guardEnabled: process.env.EXPO_PUBLIC_INPUT_GUARD_ENABLED === 'true',
+  });
   const focused = useIsFocused();
   const memory = useChatMemory(userId, language);
   const memorySettings = memory.settings;
@@ -505,6 +507,12 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
   const recoveryPending = isRequestRecoveryPending(requestRecovery);
   const isSending = chatPending || statePending;
   const isPending = isSending || recoveryPending || memory.busy;
+  const replacement = useRef<{
+    requestId: string; nextId: string; generation: number; text: string; previousText?: string;
+  } | null>(null);
+  const canReplace = guardEnabled && chatPending && !conversation.serverId && !!conversation.guardContext &&
+    !conversation.guardUnavailable && !statePending && !recoveryPending && !memory.busy;
+  const inputPending = isPending && !canReplace;
   const conditions = extractChatConditions(input);
   const structuredGroups = memory.settings?.enabled !== false && memory.proposalState?.conversationId === conversation.serverId
     ? memory.proposalState?.groups ?? [] : [];
@@ -700,23 +708,51 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
     if (messages.length && nearBottom.current) scrollRef.current?.scrollToEnd({ animated: true });
   }, [messages.length, structuredGroups.length]);
 
-  const send = async (textToSend = input, retryId?: string, retryCategory?: Category, automatic = false) => {
+  const send = async (
+    textToSend = input, retryId?: string, retryCategory?: Category, automatic = false,
+    successor?: { requestId: string; source?: ChatRequestSnapshot['args']['guardReplacement'] },
+  ) => {
     const text = textToSend.trim();
-    if (!text || !owned() || currentRoom()?.request || stateBusy.current || memory.busy ||
+    if (!text || !owned() || stateBusy.current || memory.busy ||
         isRequestRecoveryPending(currentRoom()?.requestRecovery)) return;
     let room = currentRoom()!;
+    if (room.request) {
+      if (!guardEnabled || retryId || automatic || room.serverId || !room.guardContext ||
+          room.guardUnavailable || room.guardContext.expiresAt <= Date.now() / 1000) return;
+      const queued = replacement.current;
+      if (queued?.requestId === room.request && queued.generation === room.generation) {
+        queued.text = text;
+        return;
+      }
+      const prior = [...room.snapshots.values()].find((item) => item.args.requestId === room.request);
+      let nextId: string;
+      try { nextId = uuid.v4(); }
+      catch { store().setNotice(target, 'chat.session.idUnavailable'); return; }
+      replacement.current = {
+        requestId: room.request, nextId, generation: room.generation, text,
+        previousText: prior?.automatic ? undefined : prior?.args.message,
+      };
+      // Only the prior response settles the room. An unconfirmed cancellation leaves its draft.
+      void apiRequestGuardReplacement(room.request, nextId, room.guardContext, room.userId)
+        .catch(() => {});
+      return;
+    }
+    if (room.guardUnavailable || (room.guardContext && room.guardContext.expiresAt <= Date.now() / 1000)) {
+      store().setNotice(target, 'chat.guard.restart');
+      return;
+    }
     const expired = room.beautyContext?.session;
     if (expired && isChatSessionExpired(expired.expiresAt)) {
       resetSession('chat.session.expired');
       room = currentRoom()!;
       if (retryId) return;
     }
-    const failedMatch = retryId ?? messages.find((message) => message.role === 'user' &&
+    const failedMatch = successor ? undefined : retryId ?? messages.find((message) => message.role === 'user' &&
       message.failed && message.text === text && room.snapshots.has(message.id))?.id;
     const original = failedMatch ? room.snapshots.get(failedMatch) : undefined;
     if (retryId && !original) return;
     let requestId: string;
-    try { requestId = original?.args.requestId ?? uuid.v4(); }
+    try { requestId = original?.args.requestId ?? successor?.requestId ?? uuid.v4(); }
     catch { store().setNotice(target, 'chat.session.idUnavailable'); return; }
     const lookReference = /이\s*(?:룩|스타일)|\bthis (?:look|style)\b|このルック|这个妆容/i.test(text);
     const shopping = /추천|구매|가격|얼마|비교|성분|향료|recommend|price|compare|ingredient|fragrance|おすすめ|比較|価格|推荐|比较|价格|成分|香料/i.test(text);
@@ -798,6 +834,8 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
           candidateIds: [...context.candidateIds], scopeIds: [...context.scopeIds],
           ...(context.session ? { session: { ...context.session } } : {}),
           ...(context.shadeSelections ? { shadeSelections: { ...context.shadeSelections } } : {}) } } : {}),
+        ...(!room.serverId && room.guardContext ? { guardContext: { ...room.guardContext } } : {}),
+        ...(successor?.source ? { guardReplacement: successor.source } : {}),
         ...(!styleSearch && screen ? { screenContext: { ...screen } } : {}),
       },
     };
@@ -805,6 +843,8 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
     if (!ticket) return;
     if (!failedMatch) nearBottom.current = true;
     let recoveryMarker: string | undefined;
+    let replacementReady = false;
+    let cancelledForReplacement = false;
     try {
       const wantsMemory = /기억해|\bremember\b|覚えて|记住/i.test(text) &&
         !/기억하지\s*마|기억하지\s*말|(?:do\s+not|don't|never)\s+remember|\b(?:i|we)\s+remember\b|覚えない|不要记住|别记住/i.test(text);
@@ -866,6 +906,8 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
         recoveryMarker = marker;
       }
       const response = await mutateAsync({ ...snapshot.args,
+        ...(guardEnabled ? { onGuardContext: (reference: NonNullable<ChatResponse['guardContext']>) =>
+          store().bindGuardContext(ticket, reference) } : {}),
         ...(room.serverId ? { conversationId: room.serverId, expectedConversationVersion: version } : {}) });
       if (room.serverId && (!response.conversation || response.conversation.id !== room.serverId ||
           response.conversation.persistenceStatus !== 'stored' || !Number.isSafeInteger(response.conversation.version))) {
@@ -880,11 +922,17 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
       const applied = store().completeRequest(
         ticket, response, comparisonTarget && lastReply?.question ? lastReply.question : text,
       );
+      replacementReady = applied;
       if (recoveryMarker && applied) {
         void AsyncStorage.removeItem(recoveryMarker).catch(() => {});
       }
     } catch (error) {
       const api = error instanceof ApiError ? error : undefined;
+      if (api?.code === 'consultation_cancelled' && replacement.current?.requestId === ticket.requestId) {
+        replacementReady = store().discardReplacedRequest(ticket);
+        cancelledForReplacement = replacementReady;
+        return;
+      }
       if (recoveryMarker) {
         const uncertain = !api || api.status === 0 || api.status === 401 || api.status >= 500 ||
           api.code === 'request_in_progress' || api.code === 'request_interrupted' || api.code === 'request_failed';
@@ -895,13 +943,20 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
         void AsyncStorage.removeItem(recoveryMarker).catch(() => {});
       }
       const clarificationConflict = api?.code === 'chat_clarification_conflict';
-      const fatal = api && !clarificationConflict && ([403, 409, 410].includes(api.status) ||
-        ['chat_owner_changed', 'chat_owner_unavailable'].includes(api.code ?? ''));
-      const errorKey: TranslationKey = api?.code === 'memory_unavailable' ? 'chat.memory.unavailable'
+      const guardFailure = !!api?.code?.startsWith('guard_');
+      const guardPending = api?.code === 'guard_request_in_progress';
+      const transitionRequired = guardEnabled && !room.serverId && !!currentRoom()?.guardContext &&
+        api?.status === 409 && api.code === 'consultation_state_transition_required';
+      const fatal = (guardFailure && !guardPending) || (api && !guardPending && !clarificationConflict &&
+        !transitionRequired && ([403, 409, 410].includes(api.status) ||
+          ['chat_owner_changed', 'chat_owner_unavailable'].includes(api.code ?? '')));
+      const errorKey: TranslationKey = guardFailure && !guardPending ? 'chat.guard.restart'
+        : api?.code === 'memory_unavailable' ? 'chat.memory.unavailable'
         : api?.code === 'chat_owner_changed'
         ? 'chat.session.identityChanged'
         : api?.code === 'chat_owner_unavailable' ? 'chat.session.identityUnavailable'
         : api?.status === 403 ? 'chat.session.forbidden'
+          : transitionRequired ? 'chat.session.conditionsConflict'
           : api?.status === 409 ? 'chat.session.conflict'
             : api?.status === 410 ? 'chat.session.expired'
               : api?.status === 503 && api.code?.startsWith('chat_session_') ? 'chat.session.storageError'
@@ -914,7 +969,8 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
       const active = currentRoom();
       const recover = api?.code === 'conversation_conflict' && owned() && mounted.current &&
         active?.request === ticket.requestId && active.generation === ticket.generation && active.attempt === ticket.attempt;
-      store().failRequest(ticket, errorKey, !!fatal, !!api?.code?.startsWith('chat_owner_'), clarificationConflict);
+      store().failRequest(ticket, errorKey, !!fatal, !!api?.code?.startsWith('chat_owner_'),
+        clarificationConflict, guardFailure, transitionRequired);
       if (recover) {
         stateBusy.current = true;
         setStatePending(true);
@@ -923,6 +979,17 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
         } finally {
           stateBusy.current = false;
           if (mounted.current) setStatePending(false);
+        }
+      }
+    } finally {
+      const queued = replacement.current;
+      if (queued?.requestId === ticket.requestId && queued.generation === ticket.generation) {
+        replacement.current = null;
+        if (replacementReady && mounted.current && owned()) {
+          const source = cancelledForReplacement && queued.previousText
+            ? { previousRequestId: queued.requestId, previousText: queued.previousText }
+            : undefined;
+          void send(queued.text, undefined, undefined, false, { requestId: queued.nextId, source });
         }
       }
     }
@@ -1418,13 +1485,13 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
             <Text style={styles.selectionActionText}>{t('chat.cancel.action')}</Text>
           </Pressable> : null}
           <View style={styles.inputRow}>
-            <TextInput ref={inputRef} accessibilityLabel={t('chat.ui.placeholder')} editable={!isPending} maxLength={2000}
+            <TextInput ref={inputRef} accessibilityLabel={t('chat.ui.placeholder')} editable={!inputPending} maxLength={2000}
               multiline onChangeText={(value) => setInput(Array.from(value).slice(0, 1000).join(''))} onFocus={() => setEditing(true)} onBlur={() => setEditing(false)}
               placeholder={t('chat.ui.placeholder')} placeholderTextColor={theme.colors.inkFaint}
               style={[styles.input, editing && styles.inputEditing]} value={input} />
             <Pressable accessibilityRole="button" accessibilityLabel={t('chat.ui.send')}
-              accessibilityState={{ disabled: !input.trim() || isPending, busy: isPending }} disabled={!input.trim() || isPending}
-              onPress={() => void send()} style={[styles.send, (!input.trim() || isPending) && styles.sendDisabled]}>
+              accessibilityState={{ disabled: !input.trim() || inputPending, busy: isPending }} disabled={!input.trim() || inputPending}
+              onPress={() => void send()} style={[styles.send, (!input.trim() || inputPending) && styles.sendDisabled]}>
               <Ionicons name="arrow-up" size={20} color={theme.colors.white} />
             </Pressable>
           </View>

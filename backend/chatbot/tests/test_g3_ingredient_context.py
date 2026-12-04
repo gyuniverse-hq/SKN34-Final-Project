@@ -9,9 +9,11 @@ from pydantic import ValidationError
 
 from app.core.config import get_settings
 from app.core.errors import ApiError
+from app.schemas.catalog import CatalogIngredients
 from app.schemas.chat import ChatRequest
 from tests.test_g2_multiturn import request
 from tests.test_g2_multiturn import setup as make_setup
+from tests.test_ingredient_consultation import evidence
 
 
 @pytest.fixture
@@ -33,6 +35,90 @@ async def ask_shade(service, context):
         "ingredientLookup": True,
     }
     return await service.answer(request(context, "첫 번째 제품에 향료 있어?"), "user:a")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("alternates", "scope_error"),
+    [(0, None), (1, None), (2, None), (1, "product"), (1, "source")],
+)
+async def test_alternate_shade_uses_fresh_catalog_evidence(
+    setup, monkeypatch, alternates, scope_error
+):
+    service, _, repo, _ = setup
+    monkeypatch.setattr(get_settings(), "env", "development")
+    initial = await service.answer(request(), "user:a")
+    pending = await ask_shade(service, initial.chat_context)
+    service._llm.plan = {"intent": "detail", "scope": "previous", "shadeName": "03"}
+    selection = request(pending.chat_context, "03호")
+    selection.clarification_id = pending.pending_clarification.id
+    previous = await service.answer(selection, "user:a")
+    prior_evidence = previous.ingredient_results[0]
+    assert prior_evidence.verified and prior_evidence.verdict == "MATCH", prior_evidence.reason
+
+    catalog = service._catalog
+    product = await catalog.get_product("a")
+    for number in range(4, 4 + alternates):
+        label = f"{number:02d}"
+        product.shades.append(
+            product.shades[0].model_copy(update={"id": f"a-{label}", "name": label})
+        )
+    reads = []
+
+    async def fresh(pid, shade, *, ingredient_name, operator):
+        reads.append((pid, shade, ingredient_name, operator))
+        return CatalogIngredients.model_validate(
+            evidence(
+                pid=pid,
+                shade=shade,
+                name=ingredient_name,
+                operator=operator,
+                optionId="synthetic-option-04",
+                evidenceId="synthetic-evidence-04",
+                ingredients=[{"name": "정제수", "sequence": 1}],
+                reason="ingredient_absent_registered_list",
+            )
+        )
+
+    monkeypatch.setattr(catalog, "get_ingredients", fresh)
+    service._llm.plan = {"intent": "detail", "scope": "previous", "shadeReference": "alternate"}
+    followup = request(previous.chat_context, "다른 호수는 어때?")
+    if scope_error == "product":
+        followup.chat_context.selected_product_id = "b"
+    if scope_error == "source":
+        load = repo.load
+
+        async def outdated_evidence(owner, ref, *, conversation_id=None):
+            state = await load(owner, ref, conversation_id=conversation_id)
+            state.evidence_refs[0]["sourceVersion"] = "outdated-source"
+            return state
+
+        monkeypatch.setattr(repo, "load", outdated_evidence)
+    response = await service.answer(followup, "user:a")
+    if not alternates or scope_error:
+        assert response.result_type == "clarification" and response.session_status == "unchanged"
+        assert not reads
+        return
+    assert await service.answer(followup, "user:a") == response
+    if alternates == 2:
+        assert response.result_type == "clarification" and not reads
+        assert "04" in response.answer and "05" in response.answer
+        question = response.pending_clarification
+        assert question and question.ingredient_conditions[0].ingredient_name == "향료"
+        stored = await repo.load("user:a", response.chat_context.session)
+        assert stored.pending_clarification == question
+        selection = request(response.chat_context, "04")
+        selection.clarification_id = question.id
+        response = await service.answer(selection, "user:a")
+    assert response.pending_clarification is None
+    assert reads == [("a", "a-04", "향료", "includes")]
+    result = response.ingredient_results[0]
+    assert (result.verified, result.verdict, result.evidence_id) == (
+        True,
+        "NOT_MATCH",
+        "synthetic-evidence-04",
+    )
+    assert response.chat_context.shade_selections["a"] == "a-04"
 
 
 @pytest.mark.anyio

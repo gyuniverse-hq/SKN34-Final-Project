@@ -12,7 +12,7 @@ from app.core.config import get_settings
 from app.core.errors import ApiError, UpstreamError
 from app.core.request_budget import BudgetLimits
 from app.schemas.catalog import CatalogIngredients
-from app.schemas.chat import BeautyContext, BeautyFilters, ChatResponse
+from app.schemas.chat import BeautyContext, BeautyFilters, ChatResponse, RecentChatMessage
 from app.schemas.consultation_request import (
     CanonicalRequestState,
     Condition,
@@ -357,6 +357,204 @@ async def test_direct_general_uses_one_semantic_call_and_skips_every_legacy_entr
     }
     assert [event.phase for event in events] == ["semantic", "complete"]
     assert packets[0].budget.snapshot().model_calls == 1
+
+
+async def test_missing_ingredient_exclusion_clarification_does_not_start_a_product_read():
+    model = SemanticModel(SemanticProposal(mode="direct", answer="어떤 성분을 제외하고 찾을까요?"))
+    catalog = AsyncMock()
+    service, events, _ = connected(model, runtime=SpecialistRuntime(catalog=catalog))
+    req = request().model_copy(update={"message": "없는 걸로 바꾼다면 뭐가 있어?"})
+    req.recent_messages = [
+        RecentChatMessage(id="previous", role="user", text="피해야 하는 성분 알려줘"),
+        RecentChatMessage(id="error", role="assistant", text="지식 상담을 처리하지 못했어요."),
+    ]
+    req._server_history = True
+
+    response = await service.answer(req, OWNER)
+
+    assert response.answer == "어떤 성분을 제외하고 찾을까요?"
+    assert response.products == []
+    assert not catalog.mock_calls
+    assert [event.phase for event in events] == ["semantic", "complete"]
+
+
+@pytest.mark.parametrize("has_second_role", [True, False])
+async def test_product_set_returns_one_verified_card_per_available_role_without_a_shade(
+    has_second_role,
+):
+    catalog = AsyncMock()
+
+    async def search(value):
+        if value.category == "lip" and not has_second_role:
+            return option_result(())
+        rows = option_result((f"{value.category} first", f"{value.category} extra"))
+        for item, candidate in zip(rows.items, rows.products, strict=True):
+            candidate.id = item.product_id = f"{value.category}-{candidate.id}"
+            candidate.category = value.category
+            if value.category == "base":
+                candidate.shades = product("shade-source", 12000).shades
+                item.shade_id = candidate.shades[0].id
+        return rows
+
+    catalog.search_options.side_effect = search
+    model = SemanticModel(
+        SemanticProposal(
+            mode="tasks",
+            product_set_size=2,
+            new_tasks=tuple(
+                task("product", "search", tid, conditions=(condition("category", category),))
+                for tid, category in (("T1", "base"), ("T2", "lip"))
+            ),
+        )
+    )
+    service, _, _ = connected(model, runtime=SpecialistRuntime(catalog=catalog))
+
+    result = await service.answer(request(), OWNER)
+
+    assert [p.id for p in result.products] == ["base-p1"] + (["lip-p1"] if has_second_role else [])
+    assert f"2가지 중 {len(result.products)}가지" in result.answer
+    assert "호수를 고르지 않았어요" in result.answer
+    assert "Catalog Shade" not in result.answer
+    if has_second_role:
+        assert result.consultation.status == "completed"
+        assert not result.consultation.has_pending_input
+    assert result.option_search is None and result.chat_context is None
+    assert catalog.search_options.await_count == 2 and len(model.calls) == 1
+
+
+async def test_product_set_with_duplicate_role_is_rejected_before_catalog_reads():
+    duplicate = SemanticProposal(
+        mode="tasks",
+        product_set_size=2,
+        new_tasks=tuple(
+            task("product", "search", tid, conditions=(condition("category", "lip"),))
+            for tid in ("T1", "T2")
+        ),
+    )
+    model = SemanticModel(duplicate, duplicate)
+    catalog = AsyncMock()
+    service, events, _ = connected(model, runtime=SpecialistRuntime(catalog=catalog))
+
+    with pytest.raises(ApiError, match="Consultation plan could not be validated"):
+        await service.answer(request(), OWNER)
+
+    assert events[-1].rejection_code == "product_set_requires_distinct_roles"
+    assert not catalog.mock_calls
+    assert len(model.calls) == 2
+
+
+@pytest.mark.parametrize("resolved", [True, False])
+async def test_named_product_detail_uses_only_server_resolved_catalog_identity(resolved):
+    from app.schemas.supervisor import ScreenContext
+
+    name = "브랜드 치크밤"
+    request_data = request().model_copy(update={"message": f"{name} 가격과 용량을 알려줘"})
+    model = SemanticModel(
+        proposed(
+            task(
+                "product",
+                "detail",
+                "T1",
+                conditions=(
+                    ConditionDelta(
+                        field="product_requirement",
+                        action="set",
+                        value={"name_term": name},
+                        quote=name,
+                    ),
+                ),
+            ).model_copy(update={"source_quotes": (name,)})
+        )
+    )
+    catalog = AsyncMock()
+    catalog.get_product.return_value = product("confirmed", 12000)
+    catalog.get_product.return_value.volume = "3.5 g"
+    resolver = AsyncMock(return_value=ScreenContext(product_id="confirmed") if resolved else None)
+    service, events, _ = connected(
+        model,
+        runtime=SpecialistRuntime(catalog=catalog),
+        reads=READS | {("product", "detail")},
+        mutate_packet=lambda packet: replace(packet, resolve_named_product=resolver),
+    )
+
+    response = await service.answer(request_data, OWNER)
+
+    resolver.assert_awaited_once_with(name)
+    if resolved:
+        assert [item.id for item in response.products] == ["confirmed"]
+        assert response.chat_context.selected_product_id == "confirmed"
+        assert response.chat_context.shade_selections == {}
+        assert [e.outcome for e in events if e.phase == "read"] == ["fulfilled"]
+    else:
+        assert response.result_type == "clarification" and response.products == []
+        catalog.get_product.assert_not_awaited()
+
+
+async def test_selected_product_shade_count_uses_registered_family_only():
+    catalog = AsyncMock()
+    current = product("selected", 12000)
+    shade = current.shades[0]
+    current.shades = [
+        shade.model_copy(update={"name": "이름만 코랄"}),
+        shade.model_copy(update={"id": "verified", "name": "검증 색상", "color_family": "coral"}),
+    ]
+    catalog.get_product.return_value = current
+    model = SemanticModel(
+        SemanticProposal(
+            mode="tasks",
+            detail_shade_family="coral",
+            new_tasks=(task("product", "detail", "T1", references=(ref(),)),),
+        )
+    )
+    service, _, _ = connected(
+        model,
+        state=CanonicalRequestState(**selected_product("selected")),
+        runtime=SpecialistRuntime(catalog=catalog),
+        reads=READS | {("product", "detail")},
+    )
+
+    result = await service.answer(request(), OWNER)
+
+    assert "등록된 색상은 2개" in result.answer
+    assert "계열 정보가 없는 색상은 1개" in result.answer
+    assert "검증 색상" in result.answer and "이름만 코랄" not in result.answer
+    assert "판매 옵션 전체 수는 확인되지 않았어요" in result.answer
+    assert len(model.calls) == 1
+
+
+async def test_base_product_profile_uses_catalog_search_without_discarding_its_goals():
+    catalog = AsyncMock()
+    catalog.search_options.return_value = option_result(())
+    model = SemanticModel(
+        proposed(
+            task(
+                "product",
+                "recommend_profile",
+                "T1",
+                conditions=(
+                    condition("category", "base"),
+                    condition("product_type", "cushion"),
+                    condition("skin_type", "oily"),
+                    condition("skin_goals", ["blemish"]),
+                ),
+            )
+        )
+    )
+    service, events, _ = connected(model, runtime=SpecialistRuntime(catalog=catalog))
+
+    result = await service.answer(request(), OWNER)
+
+    catalog.search_options.assert_awaited_once()
+    search_request = catalog.search_options.call_args.args[0]
+    assert (search_request.category, search_request.product_type) == ("base", "cushion")
+    assert result.products == []
+    read = next(e.result.result for e in events if e.phase == "read")
+    assert read.operation == "search"
+    conditions = read.inputs["task"]["unresolved_requirements"]
+    assert {c["text"] for c in conditions} == {
+        "Personal suitability for the stated skin type (oily)",
+        "Product support for the stated skin goals (blemish)",
+    }
 
 
 @pytest.mark.parametrize("fault", [None, "syntax", "authority", "mixed", "shape"])
@@ -1625,6 +1823,121 @@ async def test_protected_routes_keep_existing_owner_without_entering_unified(
     legacy.assert_awaited_once()
 
 
+@pytest.mark.parametrize("storage_failure", [False, True])
+async def test_first_shade_requirement_commits_and_replays_guarded_question(
+    monkeypatch, storage_failure
+):
+    from contextlib import aclosing
+
+    import httpx
+
+    from app.clients.input_guard_client import InputGuardClient
+    from app.repositories.chat_session_repository import ChatSessionRepository
+    from app.repositories.session_input_guard_repository import SessionInputGuardRepository
+    from app.services.input_guard_gateway_service import InputGuardGateway
+    from app.services.input_guard_runtime_service import _contracts
+    from app.services.input_guard_service import InputGuardService
+    from tests.test_chat_sessions import RedisDouble
+    from tests.test_input_guard_unified_wiring import GuardPipeline, scripted_provider
+
+    redis = RedisDouble()
+    monkeypatch.setattr(redis, "pipeline", lambda transaction=True: GuardPipeline(redis))
+    sessions = ChatSessionRepository(redis)
+    if storage_failure:
+        monkeypatch.setattr(
+            sessions,
+            "prepare_commit",
+            AsyncMock(
+                side_effect=ApiError(503, "Synthetic storage failure", "chat_session_unavailable")
+            ),
+        )
+    context = BeautyContext(
+        issued_at=1,
+        filters=BeautyFilters(),
+        candidate_ids=["a"],
+        scope_ids=["a"],
+        selected_product_id="a",
+    )
+    catalog = AsyncMock()
+    catalog.get_product.return_value = product("a", 12000)
+    model = SemanticModel(
+        proposed(
+            task(
+                "product",
+                "ingredient_check",
+                "T1",
+                references=(ref(),),
+                conditions=(
+                    condition(
+                        "ingredient_conditions",
+                        [{"ingredient_name": "향료", "operator": "includes"}],
+                    ),
+                ),
+            )
+        )
+    )
+    connected_service, _, _ = connected(
+        model,
+        sessions=sessions,
+        runtime=SpecialistRuntime(catalog=catalog),
+        state=CanonicalRequestState(**selected_product("a")),
+        contexts={"T1": NativeReadContext(product=context)},
+    )
+    events = []
+    main, auxiliary = _contracts()
+    transport = httpx.MockTransport(scripted_provider(events))
+    async with aclosing(
+        InputGuardClient("synthetic", timeout_seconds=3, transport=transport)
+    ) as provider:
+        gateway = InputGuardGateway(
+            InputGuardService(provider, main, policy_version="synthetic", contract_version=3),
+            auxiliary,
+            inspection_seconds=5,
+            parent_seconds=10,
+        )
+        service = ChatService(
+            None,
+            None,
+            catalog=catalog,
+            sessions=sessions,
+            unified=connected_service._unified,
+            input_guard=gateway,
+        )
+        guard_ref = await SessionInputGuardRepository(redis).create_scope(OWNER)
+        initial = request(
+            request_type="beauty_consultation",
+            guard_context=guard_ref,
+            screen_context={"screenId": "product-detail", "productId": "a"},
+        )
+        if storage_failure:
+            with pytest.raises(ApiError) as failed:
+                await service.answer(initial, OWNER)
+            assert failed.value.code == "chat_session_unavailable"
+            with pytest.raises(ApiError) as replay:
+                await service.answer(initial, OWNER)
+            assert replay.value.code == "guard_request_in_progress"
+        else:
+            response = await service.answer(initial, OWNER)
+            assert response.input_guard.decision == "ALLOW"
+            assert response.ingredient_results[0].reason == "shade_required"
+            pending = response.pending_clarification
+            assert pending is not None
+            stored = await sessions.load(OWNER, response.chat_context.session)
+            assert stored.pending_clarification == pending
+            assert pending.created_request_id == initial.request_id
+            assert pending.result_set_id == stored.result_set_id
+            assert pending.created_state_version == stored.state_version
+            assert pending.expires_at == stored.expires_at
+            assert pending.product_id == "a" and pending.missing_slot == "shade"
+            assert [(c.ingredient_name, c.operator) for c in pending.ingredient_conditions] == [
+                ("향료", "includes")
+            ]
+            assert await service.answer(initial, OWNER) == response
+        assert events == ["main", "moderation", "qualification"]
+        assert len(model.calls) == 1
+        catalog.get_ingredients.assert_not_awaited()
+
+
 async def test_u_s04_01_pending_question_survives_topic_change_and_resumes_exactly(monkeypatch):
     monkeypatch.setattr(get_settings(), "g1_supervisor_enabled", True)
     monkeypatch.setattr("app.services.chat_service.legacy_owner_access", access)
@@ -1916,6 +2229,26 @@ async def test_combined_general_and_product_keep_success_and_one_shared_budget(
     if failed_part != "product":
         assert result.products[0].id == "a" and "12,000" in result.answer
     assert result.consultation.status == ("partial" if failed_part else "completed")
+
+
+async def test_combined_search_context_with_empty_query_round_trips():
+    model = SemanticModel(
+        proposed(
+            task("general", "explain", "G"),
+            task("product", "search", "P", conditions=(condition("category", "skincare"),)),
+        ),
+        "General explanation",
+    )
+    catalog = AsyncMock()
+    catalog.search_options.return_value = option_result()
+    service, _, _ = connected(model, runtime=SpecialistRuntime(catalog=catalog))
+
+    response = await service.answer(request(), OWNER)
+
+    assert response.products and response.chat_context is not None
+    restored = BeautyContext.model_validate_json(response.chat_context.model_dump_json())
+    assert restored.filters.query == ""
+    assert restored.candidate_ids == [product.id for product in response.products]
 
 
 @pytest.mark.parametrize("invalid", ["dependent_general", "dependent_product", "two_general"])

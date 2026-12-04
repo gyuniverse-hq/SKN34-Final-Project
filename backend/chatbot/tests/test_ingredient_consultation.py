@@ -108,6 +108,24 @@ def request(ctx=None, locale="ko", **changes):
 
 
 @pytest.mark.anyio
+async def test_unknown_shade_still_clarifies_alcohol_scope():
+    from app.schemas.supervisor import SearchPlan
+    from app.services.beauty_consultation_service import _ingredient_consultation
+
+    catalog = IngredientsCatalog(None)
+    req = request(context(shades=False), message="이 상품에 알코올이 들어 있어?")
+    result = await _ingredient_consultation(
+        req,
+        SearchPlan(intent="detail", scope="previous", ingredient_name="알코올"),
+        catalog,
+        req.chat_context.filters,
+    )
+    assert result.result_type == "clarification"
+    assert "호수" in result.answer and "에탄올" in result.answer and "지방알코올" in result.answer
+    assert result.chat_context.selected_product_id == "a" and not catalog.calls
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     "name,operator,verdict",
     [

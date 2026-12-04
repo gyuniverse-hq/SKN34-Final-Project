@@ -277,6 +277,37 @@ async def test_empty_conditions_never_restore_a_deleted_condition_from_history()
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("previous_occasion", "expected"),
+    [
+        ("결혼식 하객룩", "결혼식 하객룩 · 봄 야외"),
+        ("결혼식 하객룩" * 14, "결혼식 하객룩" * 14),
+    ],
+)
+async def test_occasion_detail_keeps_existing_purpose(previous_occasion, expected):
+    changes = [
+        {"slot": "occasion", "action": "add", "evidence": "봄 야외 결혼식", "value": "봄 야외"}
+    ]
+    request = ChatRequest.model_validate(
+        {
+            "message": "봄 야외 결혼식이면 뭐가 달라?",
+            "locale": "ko",
+            "styleSearch": True,
+            "styleConditions": [
+                {"slot": "occasion", "value": previous_occasion},
+                {"slot": "mood", "value": "단정한"},
+            ],
+        }
+    )
+    result = await ChatService(None, Model([], changes=changes), Looks()).answer(request)
+
+    assert {c.slot: c.value for c in result.style_conditions} == {
+        "occasion": expected,
+        "mood": "단정한",
+    }
+
+
+@pytest.mark.anyio
 async def test_replacing_an_occasion_cannot_match_the_old_one():
     changes = [
         {"slot": "occasion", "action": "set", "evidence": "출근 말고 데이트", "value": "데이트"}

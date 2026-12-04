@@ -12,7 +12,11 @@ from app.schemas.consultation_task import (
 from app.schemas.supervisor import SearchPlan
 from app.services.beauty_consultation_service import execute_beauty
 from app.services.consultation_parent_graph import execute_request
-from app.services.product_search_contract import catalog_kind, resolve_requirement
+from app.services.product_search_contract import (
+    catalog_kind,
+    inspect_candidates,
+    resolve_requirement,
+)
 from tests.test_beauty_consultation import Catalog, product
 
 
@@ -42,6 +46,18 @@ def named(name, price=15000):
 )
 def test_catalog_identity_not_generic_cream_substring(name, kind):
     assert catalog_kind(named(name)) == kind
+
+
+def test_ranked_catalog_subcategory_resolves_ambiguous_product_name():
+    ambiguous = named("앰플 토너")
+    other = named("보습 토너")
+    accepted, _, evidence = inspect_candidates(
+        [ambiguous, other],
+        ProductRequirement(kind="toner"),
+        catalog_kinds={ambiguous.id: "toner", other.id: "lotion"},
+    )
+    assert accepted == [ambiguous]
+    assert evidence[ambiguous.id]["source"] == "catalog_skincare_subcategory"
 
 
 def test_delta_preserves_changes_and_requires_grounded_release():

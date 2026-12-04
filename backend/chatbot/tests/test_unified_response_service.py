@@ -506,6 +506,96 @@ class Writer:
         }, 0.0
 
 
+async def test_unreviewed_video_advice_preserves_the_specialist_answer():
+    from tests.test_specialist_read_boundary import selected_look
+    from tests.test_style_recipe import StyleCatalog
+
+    model = SemanticModel(
+        proposed(
+            task(
+                "style",
+                "advice",
+                "S",
+                references=(ref("look"),),
+                style_focus={
+                    "operation": "advice",
+                    "zone": "eyeshadow",
+                    "advice_kind": "technique",
+                    "allow_general": True,
+                },
+            )
+        )
+    )
+
+    class UnfoundedWriter(Writer):
+        async def complete_with_usage(self, messages, **kwargs):
+            material = json.loads(messages[1]["content"])
+            self.output = json.dumps(
+                {
+                    "answer": "The video shows eyeshadow applied before eyeliner.",
+                    "used_evidence_ids": [material["evidence"][0]["id"]],
+                }
+            )
+            return await super().complete_with_usage(messages, **kwargs)
+
+    writer = UnfoundedWriter()
+    checked = AsyncMock()
+
+    async def compose(packet, response, results, active, **kwargs):
+        packet = replace(packet, runtime=replace(packet.runtime, llm=writer))
+        result = await compose_final_response(packet, response, results, checked, **kwargs)
+        assert result.answer == response.answer
+        return result
+
+    service, _, _ = connected(
+        model,
+        runtime=SpecialistRuntime(catalog=StyleCatalog()),
+        state=CanonicalRequestState(**selected_look()),
+        compose=compose,
+    )
+
+    result = await service.answer(request(), OWNER)
+
+    assert result.style_recipe.basis == "video_metadata"
+    assert result.style_recipe.video_analyzed is False
+    assert writer.calls == []
+    checked.assert_awaited_once()
+
+
+@pytest.mark.parametrize("trusted", [False, True])
+async def test_video_registered_products_keep_unverified_use_notice(trusted):
+    from tests.test_specialist_read_boundary import selected_look
+    from tests.test_style_recipe import StyleCatalog, video
+
+    look = video()
+    if trusted:
+        look.id = "-sEFzOlm5xg"
+    model = SemanticModel(
+        proposed(task("style", "registered_products", "S", references=(ref("look"),)))
+    )
+    writer = Writer()
+    checked = AsyncMock()
+
+    async def compose(packet, response, results, active, **kwargs):
+        packet = replace(packet, runtime=replace(packet.runtime, llm=writer))
+        return await compose_final_response(packet, response, results, checked, **kwargs)
+
+    service, _, _ = connected(
+        model,
+        runtime=SpecialistRuntime(catalog=StyleCatalog(look)),
+        state=CanonicalRequestState(**selected_look(look.id)),
+        compose=compose,
+    )
+
+    result = await service.answer(request(), OWNER)
+
+    assert result.style_recipe.product_usage_trusted is trusted
+    assert ("실제 사용 여부는 확인되지" in result.answer) is not trusted
+    assert len(writer.calls) == int(trusted)
+    if not trusted:
+        checked.assert_awaited_once()
+
+
 async def fixture(
     *,
     operation="ingredient_check",

@@ -754,7 +754,28 @@ export interface OwnedLookOptionDisplay {
   failedProductIds: string[];
 }
 
+export interface InputGuardContext {
+  sessionId: string;
+  sessionToken: string;
+  version: number;
+  expiresAt: number;
+}
+
+export interface InputGuardArSource {
+  arSessionId: string;
+  revision: number;
+  sourceFingerprint: string;
+  expiresAt: number;
+}
+
+export interface InputGuardMarker {
+  decision: 'ALLOW' | 'ALLOW_WITH_CAUTION' | 'BLOCK' | 'CLARIFY' | 'REDIRECT' | 'SAFETY_GUIDE' | 'UNAVAILABLE';
+  contextEligible: boolean;
+}
+
 export interface ChatResponse {
+  guardContext?: InputGuardContext;
+  inputGuard?: InputGuardMarker;
   consultation?: {
     status: 'completed' | 'partial' | 'waiting_user' | 'failed' | 'cancelled' | 'pending';
     hasPendingInput: boolean;

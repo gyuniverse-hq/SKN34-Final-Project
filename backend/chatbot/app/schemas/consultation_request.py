@@ -11,6 +11,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
+from app.schemas.catalog import ColorFamily
 from app.schemas.chat import ChatRequest
 from app.schemas.consultation_parent import (
     ConsultationChange,
@@ -55,6 +56,7 @@ ConditionField = Literal[
     "query",
     "skin_type",
     "skin_goals",
+    "ar_option",
 ]
 Text = Annotated[str, Field(min_length=1, max_length=2000, pattern=r"\S")]
 Identifier = Annotated[str, Field(min_length=1, max_length=128, pattern=r"\S")]
@@ -152,6 +154,12 @@ class BoundReference(RequestModel):
     position: Annotated[int, Field(strict=True, ge=1, le=10)] | None = None
 
 
+class ArOptionRequirement(RequestModel):
+    color_family: ColorFamily | None = None
+    prefer_lighter: bool = Field(default=False, strict=True)
+    limit: Annotated[int, Field(strict=True, ge=1, le=6)] | None = None
+
+
 def normalize_condition_value(field: ConditionField, value: JsonValue) -> JsonValue:
     """Use existing native field types and limits; no utterance classification."""
     if value is None:
@@ -168,6 +176,8 @@ def normalize_condition_value(field: ConditionField, value: JsonValue) -> JsonVa
     if field == "skin_goals":
         tool_input = SkincareToolInput.model_validate({"goals": value}, strict=True)
         return tool_input.model_dump(mode="json")["goals"]
+    if field == "ar_option":
+        return ArOptionRequirement.model_validate(value, strict=True).model_dump(mode="json")
     plan = SearchPlan.model_validate({"intent": "search", field: value}, strict=True)
     return plan.model_dump(mode="json")[field]
 
@@ -420,12 +430,34 @@ class SemanticProposal(RequestModel):
     answer: Text | None = None
     plan_id: UUID | None = None
     version: Revision | None = None
+    product_set_size: int | None = Field(default=None, strict=True, ge=2, le=5)
+    detail_shade_family: ColorFamily | None = None
     new_tasks: tuple[TaskProposal, ...] = Field(default=(), max_length=5)
     changes: tuple[TaskDelta, ...] = Field(default=(), max_length=5)
     question_changes: tuple[QuestionChange, ...] = ()
 
     @model_validator(mode="after")
     def exclusive_mode(self) -> Self:
+        if self.detail_shade_family is not None and (
+            self.mode != "tasks"
+            or self.product_set_size is not None
+            or self.changes
+            or self.question_changes
+            or len(self.new_tasks) != 1
+            or (self.new_tasks[0].capability, self.new_tasks[0].operation) != ("product", "detail")
+        ):
+            raise ValueError("A shade-family answer needs one product detail read")
+        if self.product_set_size is not None and (
+            self.mode != "tasks"
+            or self.changes
+            or self.question_changes
+            or len(self.new_tasks) != self.product_set_size
+            or any(
+                task.capability != "product" or task.operation != "search" or task.depends_on
+                for task in self.new_tasks
+            )
+        ):
+            raise ValueError("A product set needs one independent search per requested role")
         work = bool(self.new_tasks or self.changes or self.question_changes)
         if self.mode == "direct":
             if not self.answer or work:

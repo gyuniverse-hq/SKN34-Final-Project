@@ -8,18 +8,46 @@ import { readShadePreference } from '@/lib/arShadePreference';
 import type { Language } from '@/lib/i18n';
 import { geometryFromStyle } from '@/lib/zoneRecipe';
 import { AR_PAINT_ZONES, arPaintMakeup, isArPaintZone, isLookPaintZone, useMakeupStore, type ArOutcome, type ArProposal } from '@/store/makeupStore';
-import type { ArRenderCommand, ArRenderResult, MakeupZone, ZoneGeometry } from '@/types';
+import type { ArRenderCommand, ArRenderResult, InputGuardArSource, InputGuardContext, InputGuardMarker, MakeupZone, ZoneGeometry } from '@/types';
 
 type Phase = 'idle' | 'interpreting' | 'proposed' | 'applying' | 'applied' | 'no_change' | 'clarification' | 'rejected' | 'failed' | 'unknown';
 type RestorePhase = 'idle' | 'pending' | 'confirmed' | 'failed' | 'unknown' | 'unavailable';
 export type VoiceToolCall = { args: Record<string, unknown>; owner: ArRequestOwner; stateVersion: number; contextKey: string };
-type Command = { requestId: string; sessionId: string; owner: ArRequestOwner; proposal: ArProposal; renderSeq: number; rendererId: string; authEpoch: number };
+type Command = { requestId: string; sessionId: string; owner: ArRequestOwner; proposal: ArProposal; renderSeq: number; rendererId: string; authEpoch: number; guardContext?: InputGuardContext };
 type Restore = { cmd: Command; restoreId: string; renderSeq: number; rendererId: string; stateVersion: number; displayKey: string };
-type Options = { active: boolean; enabled: boolean; activeZone: MakeupZone; locale: Language; rendererId: string;
+type Options = { active: boolean; enabled: boolean; guardEnabled?: boolean; activeZone: MakeupZone; locale: Language; rendererId: string;
   visibleZones?: MakeupZone[] | null; control?: ControlScreen; fallbackText?: (outcome: ControlResult) => string;
   preview?: (makeup: ArRenderCommand['makeup'], strength?: number, modified?: MakeupZone[]) => ArRenderCommand['makeup'] };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const RENDER_TIMEOUT_MS = 6000;
+const CHAT_TIMEOUT_MS = 90_000;
+const REGISTRATION_TIMEOUT_MS = 15_000;
+type GuardTurn = {
+  requestId: string; text: string; requestBody: string; stateVersion: number;
+  contextKey?: string; catalogApplyKey?: string; rendererId: string; sessionId: string; hasArSource: boolean;
+};
+type ArChatReply = { answer?: unknown; arResult?: unknown; guardContext?: InputGuardContext; inputGuard?: InputGuardMarker };
+const TERMINAL_GUARD_ACTIONS = ['BLOCK', 'CLARIFY', 'REDIRECT', 'SAFETY_GUIDE', 'UNAVAILABLE'];
+
+function validGuardContext(ref: InputGuardContext | undefined): ref is InputGuardContext {
+  return !!ref && typeof ref.sessionId === 'string' && UUID.test(ref.sessionId) &&
+    typeof ref.sessionToken === 'string' &&
+    ref.sessionToken.length >= 32 && ref.sessionToken.length <= 128 &&
+    Number.isSafeInteger(ref.version) && ref.version >= 0 &&
+    Number.isSafeInteger(ref.expiresAt) && ref.expiresAt > Date.now() / 1000;
+}
+
+function arRegistrationAllowsSafetyFallback(error: unknown) {
+  const failure = error as { status?: unknown; code?: unknown } | null;
+  return !!failure && (
+    (failure.status === 0 && failure.code === 'network') ||
+    ((failure.status === 502 || failure.status === 503) &&
+      ['catalog_unavailable', 'guard_context_unavailable', 'guard_storage_unavailable'].includes(String(failure.code))) ||
+    (failure.status === 409 && failure.code === 'ar_source_conflict') ||
+    (failure.status === 429 && failure.code === 'rate_limited')
+  );
+}
+
 const displayKey = (options: Options) => options.visibleZones ? options.visibleZones.join('|') : '*';
 
 function confirmedIntensityChange(choice: string, outcome: ControlResult) {
@@ -95,6 +123,8 @@ export function useArCommand(options: Options, store = useMakeupStore) {
   const restoreTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mounted = useRef(false);
   const authEpoch = useRef(0);
+  const pendingGuardTurn = useRef<GuardTurn | null>(null);
+  const guardScope = useRef<{ ref: InputGuardContext; owner: ArRequestOwner } | null>(null);
 
   useLayoutEffect(() => { current.current = options; }, [options]);
   useEffect(() => subscribeArAcks(() => {
@@ -128,7 +158,8 @@ export function useArCommand(options: Options, store = useMakeupStore) {
   }, [store]);
 
   const complete = useCallback((cmd: Command, outcome: ArOutcome, needsRestore = false) => {
-    queueArAck({ requestId: cmd.requestId, commandId: cmd.proposal.commandId, sessionId: cmd.sessionId, ...outcome }, cmd.owner);
+    queueArAck({ requestId: cmd.requestId, commandId: cmd.proposal.commandId, sessionId: cmd.sessionId, ...outcome,
+      ...(cmd.guardContext && { guardContext: cmd.guardContext }) }, cmd.owner);
     // A reply from a departed session must not cancel a newer session's work.
     if (activeRequest.current !== cmd.requestId) return;
     activeRequest.current = null;
@@ -152,6 +183,8 @@ export function useArCommand(options: Options, store = useMakeupStore) {
 
   useEffect(() => subscribeArIdentityChange(() => {
     authEpoch.current++;
+    guardScope.current = null;
+    pendingGuardTurn.current = null;
     lastAdjustment.current = null;
     frame.current?.finish('stale');
     store.setState(s => ({ arUndo: null, tryOnHistory: s.tryOnHistory ? [] : null }));
@@ -167,6 +200,8 @@ export function useArCommand(options: Options, store = useMakeupStore) {
     if (!options.active) return;
     const id = uuid.v4();
     session.current = id;
+    guardScope.current = null;
+    pendingGuardTurn.current = null;
     lastAdjustment.current = null;
     executed.current.clear();
     store.getState().beginArSession(id);
@@ -178,7 +213,7 @@ export function useArCommand(options: Options, store = useMakeupStore) {
       }
       if (frame.current && next.arVersion !== previous.arVersion) frame.current.finish('stale');
       if (!current.current.control && !previous.pendingArCommand && !next.pendingArCommand && activeRequest.current && !command.current &&
-          requestVersion.current !== next.arVersion) {
+          requestVersion.current !== next.arVersion && !current.current.guardEnabled) {
         activeRequest.current = null;
         busy.current = false;
         if (mounted.current) { setState('idle'); setMessage(''); }
@@ -187,6 +222,8 @@ export function useArCommand(options: Options, store = useMakeupStore) {
     });
     return () => {
       session.current = null;
+      guardScope.current = null;
+      pendingGuardTurn.current = null;
       frame.current?.finish('stale');
       if (store.getState().arSessionId === id) store.getState().endArSession();
       if (restore.current) {
@@ -265,21 +302,27 @@ export function useArCommand(options: Options, store = useMakeupStore) {
     const opts = current.current;
     const sessionId = session.current;
     if ((!text.trim() && !voiceCall) || busy.current || restore.current || (!opts.enabled && !opts.control) || !sessionId) return;
-    if (voiceCall && (!opts.control || opts.control.contextKey !== voiceCall.contextKey ||
+    if (voiceCall && (opts.guardEnabled || !opts.control || opts.control.contextKey !== voiceCall.contextKey ||
       store.getState().arVersion !== voiceCall.stateVersion || signal?.aborted)) return;
+    const retry = opts.guardEnabled ? pendingGuardTurn.current : null;
+    if (retry && (retry.text !== text.trim() || retry.sessionId !== sessionId)) return;
     setControlChoice('');
     setControlResult(null);
     busy.current = true;
     setMessage('');
     setState('interpreting');
-    const requestId = uuid.v4();
+    const requestId = retry?.requestId ?? uuid.v4();
     activeRequest.current = lastRequest.current = requestId;
     requestRendererId.current = opts.rendererId;
     const snapshot = store.getState();
     const epoch = authEpoch.current;
     requestVersion.current = snapshot.arVersion;
     let screenKey: 'contextKey' | 'catalogApplyKey' = 'contextKey';
-    const isCurrent = () => !signal?.aborted && authEpoch.current === epoch && activeRequest.current === requestId && session.current === sessionId &&
+    const matchesRetryScreen = () => !retry || (
+      retry.rendererId === opts.rendererId && retry.stateVersion === snapshot.arVersion &&
+      (!opts.control || retry[screenKey] === opts.control[screenKey])
+    );
+    const isCurrent = () => matchesRetryScreen() && !signal?.aborted && authEpoch.current === epoch && activeRequest.current === requestId && session.current === sessionId &&
       mounted.current && current.current.active && (opts.control ? current.current.control?.[screenKey] === opts.control[screenKey] : current.current.enabled) &&
       current.current.rendererId === opts.rendererId &&
       store.getState().arVersion === snapshot.arVersion;
@@ -293,12 +336,12 @@ export function useArCommand(options: Options, store = useMakeupStore) {
       const prior = lastAdjustment.current;
       const previousAdjustmentId = !voiceCall && opts.control && prior?.version === snapshot.arVersion &&
         await confirmArAck(prior.commandId) ? prior.commandId : undefined;
-      if (prior && !isCurrent()) throw new Error('AR screen changed');
-      const { data: response, owner } = voiceCall ? {
-        data: { answer: '', arResult: { requestId, status: 'proposed', actionProposal: {
-          ...voiceCall.args, action: 'ar_control', commandId: uuid.v4(), expectedStateVersion: voiceCall.stateVersion,
-        } } }, owner: voiceCall.owner,
-      } : await apiPostOwned<{ answer?: unknown; arResult?: unknown }>('/api/chat', {
+      if (!opts.guardEnabled && prior && !isCurrent()) throw new Error('AR screen changed');
+      const started = Date.now();
+      const ownsTurn = () => !signal?.aborted && mounted.current && authEpoch.current === epoch &&
+        activeRequest.current === requestId && session.current === sessionId && current.current.active &&
+        current.current.rendererId === opts.rendererId;
+      const commandBody = {
         message: text.trim(), locale: opts.locale, requestType: 'ar_command', requestId,
         arContext: { screenId: 'A-01', stateVersion: snapshot.arVersion,
           activeZone: isArPaintZone(opts.activeZone) ? opts.activeZone : null,
@@ -310,7 +353,97 @@ export function useArCommand(options: Options, store = useMakeupStore) {
           highlighter: zoneSnap(snapshot, 'highlighter'), contour: zoneSnap(snapshot, 'contour'),
           blush: zoneSnap(snapshot, 'blush'), eyeshadow: zoneSnap(snapshot, 'eyeshadow'),
           eyeliner: zoneSnap(snapshot, 'eyeliner'), mascara: zoneSnap(snapshot, 'mascara') },
-      }, { timeoutMs: 90_000, signal });
+      };
+      let reply: { data: ArChatReply; owner: ArRequestOwner };
+      if (voiceCall) {
+        reply = {
+          data: { answer: '', arResult: { requestId, status: 'proposed', actionProposal: {
+            ...voiceCall.args, action: 'ar_control', commandId: uuid.v4(), expectedStateVersion: voiceCall.stateVersion,
+          } } }, owner: voiceCall.owner,
+        };
+      } else if (!opts.guardEnabled) {
+        reply = await apiPostOwned<ArChatReply>('/api/chat', commandBody, { timeoutMs: CHAT_TIMEOUT_MS, signal });
+      } else {
+        if (!ownsTurn()) return;
+        const remaining = () => {
+          const time = CHAT_TIMEOUT_MS - (Date.now() - started);
+          if (time <= 0) throw new Error('AR request timed out');
+          return time;
+        };
+        if (!guardScope.current) {
+          const minted = await apiPostOwned<InputGuardContext>('/api/chat/guard-context', {}, {
+            timeoutMs: remaining(), signal,
+          });
+          if (!ownsTurn()) return;
+          if (!validGuardContext(minted.data)) throw new Error('Invalid Guard context');
+          guardScope.current = { ref: minted.data, owner: minted.owner };
+        }
+        const { ref, owner: expectedOwner } = guardScope.current;
+        if (!validGuardContext(ref)) throw new Error('Guard context expired');
+        const safety = {
+          message: commandBody.message, requestId, locale: commandBody.locale,
+          requestType: 'chat', guardContext: ref, guardSafetyOnly: true,
+        };
+        let arSource: InputGuardArSource | undefined;
+        if (!retry && isCurrent()) {
+          try {
+            const { data } = await apiPostOwned<InputGuardArSource>('/api/chat/guard-ar-context', {
+              guardContext: ref, arSessionId: sessionId, arContext: commandBody.arContext,
+            }, { expectedOwner, timeoutMs: Math.min(REGISTRATION_TIMEOUT_MS, remaining()), signal });
+            if (!ownsTurn()) return;
+            if (data?.arSessionId === sessionId && Number.isSafeInteger(data.revision) && data.revision > 0 &&
+              /^[0-9a-f]{64}$/.test(data.sourceFingerprint) &&
+              Number.isSafeInteger(data.expiresAt) && data.expiresAt > Date.now() / 1000 &&
+              data.expiresAt <= ref.expiresAt && isCurrent()) arSource = data;
+          } catch (error) {
+            if (!ownsTurn()) return;
+            if (!arRegistrationAllowsSafetyFallback(error)) throw error;
+          }
+        }
+        const post = (source?: InputGuardArSource) => {
+          const turn = retry ?? {
+            requestId, text: text.trim(), sessionId, rendererId: opts.rendererId,
+            stateVersion: snapshot.arVersion, contextKey: opts.control?.contextKey,
+            catalogApplyKey: opts.control?.catalogApplyKey, hasArSource: !!source,
+            requestBody: JSON.stringify(source ? { ...commandBody, guardContext: ref, arSource: source } : safety),
+          };
+          pendingGuardTurn.current = turn;
+          return apiPostOwned<ArChatReply>('/api/chat', JSON.parse(turn.requestBody),
+            { expectedOwner, timeoutMs: remaining(), signal });
+        };
+        try {
+          reply = await post(arSource);
+        } catch (error) {
+          const failure = error as { status?: unknown; code?: unknown } | null;
+          if (retry || !ownsTurn() || !arSource || failure?.status !== 409 ||
+              failure.code !== 'ar_source_expired_before_dispatch') throw error;
+          arSource = undefined;
+          reply = await post();
+        }
+        if (!ownsTurn()) return;
+        const next = reply.data.guardContext;
+        const marker = reply.data.inputGuard;
+        if (!validGuardContext(next) || next.sessionId !== ref.sessionId ||
+            next.sessionToken !== ref.sessionToken || next.version !== ref.version + 1 || !marker) {
+          throw new Error('Invalid Guard completion');
+        }
+        if (marker.contextEligible === false && TERMINAL_GUARD_ACTIONS.includes(marker.decision)) {
+          guardScope.current = { ref: next, owner: expectedOwner };
+          pendingGuardTurn.current = null;
+          activeRequest.current = null;
+          busy.current = false;
+          const answer = typeof reply.data.answer === 'string' ? reply.data.answer : '';
+          setMessage(answer);
+          setState('clarification');
+          return answer;
+        }
+        if (!(retry?.hasArSource ?? !!arSource) || marker.contextEligible !== true || marker.decision !== 'ALLOW') {
+          throw new Error('Missing Guard authority');
+        }
+        guardScope.current = { ref: next, owner: expectedOwner };
+        pendingGuardTurn.current = null;
+      }
+      const { data: response, owner } = reply;
       if (signal?.aborted) throw new Error('Voice conversation ended');
       const ar = response?.arResult;
       if (!ar || typeof ar !== 'object') throw new Error('Invalid AR response');
@@ -379,7 +512,8 @@ export function useArCommand(options: Options, store = useMakeupStore) {
         const version = store.getState().arVersion;
         const remember = !voiceCall && owned() && tool.sessionId === sessionId && intensityChange && version > snapshot.arVersion;
         if (!voiceCall) queueArAck({ requestId, commandId: id, sessionId, actualStateVersion: version,
-          status: outcome.status, ...(remember && { intensityChange }) }, owner);
+          status: outcome.status, ...(remember && { intensityChange }),
+          ...(response.guardContext && { guardContext: response.guardContext }) }, owner);
         if (!owned()) return;
         if (outcome.status !== 'OK') lastAdjustment.current = remember
           ? { commandId: id, version, amount: Math.abs(intensityChange.after - intensityChange.before) } : null;
@@ -401,8 +535,12 @@ export function useArCommand(options: Options, store = useMakeupStore) {
           return prepared;
         }
         try {
+          if (response.guardContext && !await confirmArAck(id)) throw new Error('AR ACK unavailable');
+          if (!owned()) return;
           const feedback = await apiPostOwned<{ answer: string }>('/api/chat/ar-control/reply', {
-            requestId, commandId: id, message: text, locale: opts.locale, result: JSON.stringify({ choice,
+            requestId, commandId: id, message: response.guardContext ? text.trim() : text, locale: opts.locale,
+            ...(response.guardContext && { guardContext: response.guardContext }),
+            result: JSON.stringify(response.guardContext ? { choice, status: outcome.status } : { choice,
               displayMode: choice === 'control_camera/swatches_only' && outcome.status === 'APPLIED' ? 'swatches_only' : opts.control.displayMode, ...outcome }),
           }, { expectedOwner: owner, timeoutMs: 15000, signal });
           if (owned() && feedback.data.answer?.trim()) {
@@ -415,7 +553,7 @@ export function useArCommand(options: Options, store = useMakeupStore) {
       }
       const proposal = proposalOf(result.actionProposal);
       if (!proposal) throw new Error('Invalid AR proposal');
-      const cmd: Command = { requestId, sessionId, owner, proposal, renderSeq: ++sequence.current, rendererId: opts.rendererId, authEpoch: epoch };
+      const cmd: Command = { requestId, sessionId, owner, proposal, renderSeq: ++sequence.current, rendererId: opts.rendererId, authEpoch: epoch, guardContext: response.guardContext };
       if (!isCurrent() || !current.current.enabled) {
         complete(cmd, { status: 'REJECTED', actualStateVersion: store.getState().arVersion });
         return;
@@ -435,8 +573,14 @@ export function useArCommand(options: Options, store = useMakeupStore) {
         command.current = null;
         complete(cmd, store.getState().finishArCommand(proposal.commandId, sessionId, 'unknown'), true);
       }, RENDER_TIMEOUT_MS);
-    } catch {
+    } catch (error) {
       if (mounted.current && activeRequest.current === requestId) {
+        const failure = error as { status?: unknown; code?: unknown } | null;
+        if (opts.guardEnabled && pendingGuardTurn.current?.requestId === requestId && (
+          (failure?.status === 502 && failure.code === 'upstream_error') ||
+          (failure?.status === 503 && ['chatbot_unavailable', 'consultation_cancelled',
+            'consultation_timeout'].includes(String(failure.code)))
+        )) pendingGuardTurn.current = null;
         activeRequest.current = null;
         busy.current = false;
         setState(signal?.aborted ? 'rejected' : 'failed');

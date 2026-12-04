@@ -5,6 +5,7 @@ import httpx
 
 from app.core.config import get_settings
 from app.core.errors import UpstreamError
+from app.core.model_instruction_context import model_chat_messages
 from app.core.observability import ChatObservation, observe_chat
 
 
@@ -56,7 +57,7 @@ class LlmClient:
         return_usage: bool = False,
         **options,
     ) -> dict:
-        payload = {"model": self._model, "messages": messages, **options}
+        payload = {"model": self._model, "messages": model_chat_messages(messages), **options}
         if self._model != "gpt-6-luna":
             payload["temperature"] = 0.3
         headers = {"Authorization": f"Bearer {self._api_key}"}
@@ -103,7 +104,7 @@ class LlmClient:
     ) -> tuple[dict, float]:
         payload = {
             "model": self._model,
-            "messages": messages,
+            "messages": model_chat_messages(messages, consumer="chat_completions_tools"),
             "store": False,
         }
         if max_output_tokens is not None:

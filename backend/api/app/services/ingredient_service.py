@@ -28,6 +28,18 @@ def normalize_ingredient_name(value: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
 
 
+def ingredient_scope_choices(value: str) -> tuple[str, ...]:
+    if normalize_ingredient_name(value) in {
+        "알코올",
+        "알코올 성분",
+        "알코올성분",
+        "alcohol",
+        "alcohols",
+    }:
+        return ("에탄올", "변성알코올", "지방알코올")
+    return ()
+
+
 def evaluate_ingredient(
     condition: IngredientCondition,
     lookup: IngredientLookupResult,
@@ -49,8 +61,10 @@ def evaluate_ingredient(
 
     if lookup.status == "error":
         return decision("ERROR", lookup.error_code)
+    scope_ambiguous = bool(ingredient_scope_choices(condition.ingredient_name))
     if lookup.status == "not_found":
-        return decision("UNKNOWN", "evidence_not_found")
+        reason = "ingredient_scope_ambiguous" if scope_ambiguous else "evidence_not_found"
+        return decision("UNKNOWN", reason)
     evidence = lookup.evidence
     assert evidence is not None  # enforced by the lookup contract
     if not condition.option_id:
@@ -67,6 +81,8 @@ def evaluate_ingredient(
             verdict, reason, evidence_id=evidence.evidence_id, synthetic=evidence.synthetic
         )
 
+    if scope_ambiguous:
+        return supported("UNKNOWN", "ingredient_scope_ambiguous")
     if evidence.mapping_status != "verified":
         return supported("UNKNOWN", "mapping_not_verified")
     if evidence.source not in {"product_notice", "option_ingredients"}:
@@ -190,7 +206,9 @@ class IngredientService:
             try:
                 identity = (
                     await self._repository.resolve_identity(ingredient_name)
-                    if evidence and not blocking_issues
+                    if evidence
+                    and not blocking_issues
+                    and not ingredient_scope_choices(ingredient_name)
                     else None
                 )
             except SQLAlchemyError as exc:
@@ -200,7 +218,7 @@ class IngredientService:
             check = evaluate_ingredient(condition, lookup, identity)
             if blocking_issues:
                 check.verdict, check.reason = "UNKNOWN", "evidence_requires_review"
-            elif evidence is None:
+            elif evidence is None and check.reason != "ingredient_scope_ambiguous":
                 check.reason = result.reason
             result.conditions = [check]
             result.verdict = check.verdict

@@ -675,6 +675,124 @@ def test_structured_proposal_uses_prior_user_source_and_expires(memory_api, monk
     assert (outcome.status_code, outcome.json()["code"]) == (410, "proposal_expired")
 
 
+def mark_caution_source(room, request_id):
+    """Seed the database eligibility marker without a provider call."""
+    dsn = make_url(URL).set(drivername="postgresql").render_as_string(hide_password=False)
+    with psycopg.connect(dsn) as db:
+        (owner,) = db.execute(
+            "UPDATE chat_turns SET guard_contract_version = 4, result_payload = "
+            "jsonb_build_object('kind', 'INPUT_GUARD_EXECUTED', 'contractVersion', 4, "
+            "'decision', 'ALLOW_WITH_CAUTION', 'normalExecutionAllowed', true, "
+            "'contextEligible', true, 'memorySourceEligible', true) "
+            "WHERE conversation_id = %s AND request_id = %s AND status = 'COMMITTED' "
+            "RETURNING owner_id",
+            (room, request_id),
+        ).fetchone()
+        return owner
+
+
+def test_caution_cannot_supply_a_new_structured_proposal_or_rebind_to_older_turn(
+    memory_api, monkeypatch
+):
+    client, _ = memory_api
+    monkeypatch.setattr(get_settings(), "g7_structured_memory_enabled", True)
+    room = new_room(client)
+    ask(client, room, 0, "나는 복합성이야", structured=True)
+    caution = str(uuid4())
+    ask(client, room, 1, "내 피부 타입은 건성이야", caution, structured=True)
+    mark_caution_source(room, caution)
+
+    ask(client, room, 2, "방금 말한 내용을 기억해줘", structured=True)
+    path = "/api/chat/v2/memory-proposals"
+    params = {"conversationId": room}
+    assert client.get(path, headers=AUTH, params=params).json() == []
+
+    ask(client, room, 3, "나는 지성이야", structured=True)
+    ask(client, room, 4, "방금 말한 내용을 기억해줘", structured=True)
+    (group,) = client.get(path, headers=AUTH, params=params).json()
+    (item,) = group["items"]
+    assert item["value"] == {"type": "oily"}
+
+
+@pytest.mark.parametrize("structured", [False, True])
+def test_existing_proposal_is_unusable_when_its_source_is_caution(
+    memory_api, monkeypatch, structured
+):
+    client, _ = memory_api
+    monkeypatch.setattr(get_settings(), "g7_structured_memory_enabled", structured)
+    room = new_room(client)
+    request_id = str(uuid4())
+    result = ask(
+        client, room, 0, "내 피부 타입은 건성이야, 기억해줘", request_id, structured=structured
+    )
+    path = "/api/chat/v2/memory-proposals"
+    params = {"conversationId": room}
+    if structured:
+        (group,) = client.get(path, headers=AUTH, params=params).json()
+        (item,) = group["items"]
+    else:
+        proposal = result["memoryProposal"]
+    owner = mark_caution_source(room, request_id)
+
+    if structured:
+        assert client.get(path, headers=AUTH, params=params).json() == []
+        outcome = client.post(
+            f"{path}/{group['groupId']}/decisions",
+            headers=AUTH,
+            json={
+                "requestId": str(uuid4()),
+                "decisions": [
+                    {
+                        "itemId": item["itemId"],
+                        "expectedVersion": item["version"],
+                        "action": "approve",
+                        "confirmed": True,
+                    }
+                ],
+            },
+        )
+        assert outcome.status_code == 409, outcome.text
+    else:
+        from uuid import UUID
+
+        from app.core.db import get_chat_sessionmaker
+
+        async def verify_candidate_not_visible():
+            async with get_chat_sessionmaker().begin() as session:
+                assert (
+                    await memory_service.replay_candidate(
+                        session, owner, UUID(room), UUID(request_id)
+                    )
+                    is None
+                )
+                assert (
+                    await memory_service.create_candidate(
+                        session,
+                        owner,
+                        UUID(room),
+                        UUID(request_id),
+                        0,
+                        "내 피부 타입은 건성이야, 기억해줘",
+                    )
+                    is None
+                )
+
+        client.portal.call(verify_candidate_not_visible)
+        outcome = client.post(
+            "/api/chat/memories",
+            headers=AUTH,
+            json={
+                "requestId": str(uuid4()),
+                "proposalId": proposal["proposalId"],
+                "expectedProposalVersion": proposal["version"],
+                "confirmed": True,
+            },
+        )
+        assert (outcome.status_code, outcome.json()["code"]) == (409, "proposal_expired")
+    list_path = "/api/chat/v2/memories" if structured else "/api/chat/memories"
+    assert client.get(list_path, headers=AUTH).json()["memories"] == []
+
+
 def test_structured_skin_replacement_and_second_decision_use_latest_versions(
     memory_api, monkeypatch
 ):

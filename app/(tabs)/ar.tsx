@@ -1004,7 +1004,8 @@ function ArTryOn({ routeProductId, routeShadeId, fromVideo, lookMode, comparePar
     familyFilter, careChip, shadowPointing, screenState.anchor, nearby.direction, conversationSwatch?.product.id]);
   const control: ControlScreen = {summary, choices, displayMode, contextKey:summary, catalogApplyKey,
     matchCatalog: message => catalogMatches(tryOnProducts, message) };
-  const arCommand = useArCommand({active:cameraActive, enabled:tracking, locale:language, rendererId, activeZone:zone, control,
+  const guardEnabled = process.env.EXPO_PUBLIC_INPUT_GUARD_ENABLED === 'true';
+  const arCommand = useArCommand({active:cameraActive, enabled:tracking, guardEnabled, locale:language, rendererId, activeZone:zone, control,
      visibleZones: practicing && !peek && practice ? practice.visited : null,
      fallbackText:r => {
        const label = r.featuredShade ? [
@@ -1037,7 +1038,7 @@ function ArTryOn({ routeProductId, routeShadeId, fromVideo, lookMode, comparePar
     finally { submittedDraft.current = null; setSendingChat(false); }
   }
   const voiceEnabled = voiceActive;
-  const useIntegratedVoice = !!integratedVoiceModel && language === 'ko';
+  const useIntegratedVoice = !guardEnabled && !!integratedVoiceModel && language === 'ko';
   const recordedVoice = useArVoice(voiceEnabled && !useIntegratedVoice, submitRequest, () => {
     const recommendationPalette = conversationContent?.kind === 'recommendations' ? recentRecommendations?.items : undefined;
     return arVoiceKeywords(tryOnProducts, recommendationPalette ?? controlSwatches, recommendationPalette ? 0 : center,

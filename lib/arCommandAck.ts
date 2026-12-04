@@ -1,10 +1,11 @@
 import { apiPostOwned, type ArRequestOwner } from '@/lib/api';
 import type { ArOutcome } from '@/store/makeupStore';
-import type { MakeupZone } from '@/types';
+import type { InputGuardContext, MakeupZone } from '@/types';
 
 export type ArAck = Omit<ArOutcome, 'status'> & {
   status: ArOutcome['status'] | 'OK'; requestId: string; commandId: string; sessionId: string;
   intensityChange?: { zone: MakeupZone; before: number; after: number };
+  guardContext?: InputGuardContext;
 };
 
 // Development-only outbox: retained while the JS process lives, never re-executes a command.
@@ -57,7 +58,8 @@ async function sendAck(commandId: string): Promise<void> {
 
 export function queueArAck(body: ArAck, owner: ArRequestOwner) {
   if (outbox.has(body.commandId)) return;
-  outbox.set(body.commandId, { body: { ...body }, owner: { ...owner }, needsRetry: false });
+  outbox.set(body.commandId, { body: { ...body, ...(body.guardContext && { guardContext: { ...body.guardContext } }) },
+    owner: { ...owner }, needsRetry: false });
   notify();
   void sendAck(body.commandId);
 }

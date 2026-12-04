@@ -22,7 +22,11 @@ from app.models.conversation import (
     ChatTurn,
 )
 from app.repositories.conversation_repository import ConversationRepository
-from app.repositories.memory_repository import MemoryRepository
+from app.repositories.memory_repository import (
+    MemoryRepository,
+    memory_source_eligible,
+    verified_memory_source,
+)
 from app.schemas.memory import (
     DecideStructuredProposals,
     EditStructuredProposal,
@@ -137,15 +141,17 @@ async def issue_group(
             ChatMessage.conversation_id == room_id,
             ChatMessage.request_id == request_id,
             ChatMessage.role == "user",
+            memory_source_eligible(owner),
         )
     )
-    if current is None:
-        raise ValueError("Missing source for structured memory")
+    if current is None or not await verified_memory_source(session, owner, current.id):
+        return "not_proposed"
     source_ids = [current.id]
     blocked = False
     if prior and not drafts:
-        previous = await session.scalar(
-            select(ChatMessage)
+        # Resolve the nearest user turn before applying source eligibility.
+        previous_id = (
+            select(ChatMessage.id)
             .where(
                 ChatMessage.conversation_id == room_id,
                 ChatMessage.role == "user",
@@ -153,8 +159,18 @@ async def issue_group(
             )
             .order_by(ChatMessage.sequence.desc())
             .limit(1)
+            .correlate(None)
+            .scalar_subquery()
+        )
+        previous = await session.scalar(
+            select(ChatMessage).where(
+                ChatMessage.id == previous_id,
+                memory_source_eligible(owner),
+            )
         )
         if previous is not None:
+            if not await verified_memory_source(session, owner, previous.id):
+                return "not_proposed"
             drafts = extract_values(previous.text, locale)
             legacy_blocked = await session.scalar(
                 select(ChatMemory.id)
@@ -285,11 +301,15 @@ async def _sources(session: AsyncSession, item: ChatMemoryProposalItem, group) -
                 ChatConversation.id == group.conversation_id,
                 ChatConversation.owner_id == group.owner_id,
                 ChatConversation.deleted_at.is_(None),
+                memory_source_eligible(group.owner_id),
             )
         )
     )
     if len(verified) != item.source_count or verified != ids:
         raise _conflict()
+    for message_id in verified:
+        if not await verified_memory_source(session, group.owner_id, message_id):
+            raise _conflict()
     return links
 
 

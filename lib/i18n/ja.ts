@@ -289,6 +289,7 @@ export const ja: Dictionary = {
 
   'chat.session.identityUnavailable': "現在の利用者を確認できません。ログインを確認し、新しく検索してください。",
   'chat.session.forbidden': "セッションへのアクセスを確認できません。新しい検索を始めてください。",
+  'chat.session.conditionsConflict': '前回のおすすめ条件を変更できませんでした。確認したい条件を具体的に教えてください。',
   'chat.session.conflict': "候補一覧またはリクエストが古くなりました。同じ要求を繰り返さず、新しく検索してください。",
   'chat.session.expired': "候補一覧の有効期限が切れました。新しく検索してください。",
   'chat.session.storageError': "セッション保存先を利用できません。後で再試行するか、新しく検索してください。",
@@ -1183,4 +1184,5 @@ export const ja: Dictionary = {
   'sale.image.color_compare': "色比較の参考画像",
   'sale.image.missing': "このオプションの画像はありません。",
   'sale.observedAt': "価格記録日: {date}",
+  'chat.guard.restart': 'この会話の安全確認の状態を確認できません。新しい会話を始めてください。',
 };

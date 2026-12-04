@@ -99,10 +99,10 @@ def _product_plan(task):
     }:
         return None
     values = {c.field: c.value for c in task.effective_conditions}
-    if any(
-        c.strength == "required" and c.field not in _PRODUCT_PLAN_FIELDS | {"product_requirement"}
-        for c in task.effective_conditions
-    ):
+    allowed = _PRODUCT_PLAN_FIELDS | {"product_requirement"}
+    if task.operation == "search":
+        allowed.add("ar_option")
+    if any(c.strength == "required" and c.field not in allowed for c in task.effective_conditions):
         raise ContractViolation("condition_not_supported_by_operation", task.task_id)
     slots = {key: value for key, value in values.items() if key in _PRODUCT_PLAN_FIELDS}
     requirement = values.get("product_requirement")

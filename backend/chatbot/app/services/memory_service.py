@@ -14,7 +14,11 @@ from app.core.db import get_chat_sessionmaker
 from app.core.errors import ApiError
 from app.models.conversation import ChatMemoryProposal, ChatMessage, ChatTurn
 from app.repositories.conversation_repository import ConversationRepository
-from app.repositories.memory_repository import MemoryRepository
+from app.repositories.memory_repository import (
+    MemoryRepository,
+    memory_source_eligible,
+    verified_memory_source,
+)
 from app.schemas.memory import CreateMemoryRequest, MemoryItem, MemoryProposal, UpdateMemoryRequest
 
 _REMEMBER = re.compile(r"기억해\s*줘|기억해|\bremember\b|覚えて|记住", re.I)
@@ -106,10 +110,11 @@ async def create_candidate(
             ChatMessage.conversation_id == room_id,
             ChatMessage.request_id == request_id,
             ChatMessage.role == "user",
+            memory_source_eligible(owner),
         )
     )
-    if source is None:
-        raise ValueError("Missing proposal source")
+    if source is None or not await verified_memory_source(session, owner, source):
+        return None
     kind = (
         "owned_product"
         if re.search(r"보유|가지고\s*있|\bi\s+own\b|持っている|我有", text, re.I)
@@ -151,9 +156,12 @@ async def replay_candidate(
             ChatMessage.request_id == request_id,
             ChatMemoryProposal.consumed_at.is_(None),
             ChatMemoryProposal.expires_at > datetime.now(UTC),
+            memory_source_eligible(owner),
         )
     )
     item = result.one_or_none()
+    if item and not await verified_memory_source(session, owner, item[0].source_message_id):
+        return None
     epoch = await repo.owner_epoch(owner)
     generation = await repo.generation(owner, True)
     return (
@@ -252,6 +260,7 @@ class MemoryService:
                         ChatMessage.id == proposal.source_message_id,
                         ChatMessage.conversation_id == proposal.conversation_id,
                         ChatMessage.role == "user",
+                        memory_source_eligible(owner),
                     )
                 )
                 if text is None or not 1 <= len(text) <= 500:

@@ -6,6 +6,7 @@ import json
 import logging
 import re
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from hashlib import sha256
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -31,7 +32,9 @@ from app.schemas.conversation import (
     CreateConversationRequest,
     UpdateConversationStateRequest,
 )
+from app.schemas.input_guard_caution import CautionEvidenceReceipt
 from app.schemas.memory import ConsultationMemory
+from app.schemas.session_input_guard import InputGuardMarker
 from app.services.chat_service import ChatService
 from app.services.consultation_memory import (
     CONSULTATION_MEMORY_LIMIT,
@@ -55,6 +58,24 @@ from app.services.conversation_context import (
     revalidate_request,
     updated_context,
 )
+from app.services.input_guard_caution_consultation import consult_guard_caution
+from app.services.input_guard_caution_replay_service import (
+    check_caution_replay,
+    revalidate_caution_replay,
+)
+from app.services.input_guard_caution_service import caution_model_context
+from app.services.input_guard_qualification_service import (
+    normal_execution_proof,
+    prepare_deadline_failure,
+    processing_failure_receipt,
+    support_only_receipt,
+)
+from app.services.input_guard_response_service import guard_response
+from app.services.input_guard_service import (
+    GuardControlRejected,
+    GuardInspectionDeadline,
+    without_normal_execution,
+)
 from app.services.memory_registry import (
     REGISTRY_VERSION,
     build_value,
@@ -70,6 +91,7 @@ from app.services.memory_service import (
     memory_request_prompt,
     replay_candidate,
 )
+from app.services.persistent_input_guard_service import PersistentInputGuardAdapter
 from app.services.structured_memory_service import enabled as structured_memory_enabled
 from app.services.structured_memory_service import issue_group
 
@@ -201,6 +223,148 @@ class ConversationService:
     def _sessions():
         require_persistence()
         return get_chat_sessionmaker()
+
+    async def _guard_turn(
+        self,
+        owner_id,
+        request,
+        fingerprint,
+        *,
+        parent_deadline,
+        memory_epoch,
+        memory_generation,
+        memory_enabled,
+        raw_context,
+        history,
+    ):
+        guard = self.chat._input_guard
+        caution_capability = partial(
+            self.chat.supports_guard_caution, request.model_copy(deep=True)
+        )
+        adapter = PersistentInputGuardAdapter(
+            self._sessions(),
+            owner_id,
+            request,
+            fingerprint,
+            policy_version=guard.engine.policy_version,
+            question_version=guard.engine.question_version,
+            parent_deadline=parent_deadline,
+            caution_capability=caution_capability,
+        )
+        source = await adapter.prepare()
+        if source.execution_context_unverified:
+            adapter = PersistentInputGuardAdapter(
+                self._sessions(),
+                owner_id,
+                request,
+                fingerprint,
+                policy_version=guard.engine.policy_version,
+                question_version=guard.engine.question_version,
+                parent_deadline=parent_deadline,
+                inspection_only=True,
+                caution_capability=caution_capability,
+            )
+            source = await adapter.prepare()
+        if (
+            source.memory_epoch != memory_epoch
+            or source.memory_generation != memory_generation
+            or json.loads(source.context_json)
+            != read_internal_context(raw_context).model_dump(
+                mode="json",
+                exclude_none=True,
+            )
+            or source.history() != tuple(history)
+        ):
+            raise GuardControlRejected("Prepared consultation source changed before inspection")
+        error, resolution = None, None
+        try:
+            resolution = await guard.inspect(adapter, parent_deadline=parent_deadline)
+        except GuardInspectionDeadline as expired:
+            error = expired
+            try:
+                resolution = await adapter.review_deadline_support(error, candidate=guard.candidate)
+            except GuardControlRejected:
+                receipt = await prepare_deadline_failure(error, parent_deadline=parent_deadline)
+        if resolution is not None:
+            resolution = await guard.recheck_caution(resolution, adapter)
+        if (
+            source.inspection_only
+            and resolution is not None
+            and resolution.normal_execution_allowed
+        ):
+            resolution = without_normal_execution(resolution)
+        if resolution is not None and resolution.normal_execution_allowed:
+            proof = normal_execution_proof(resolution)
+            await adapter.begin_normal_execution(proof)
+            return None, proof, adapter, resolution
+        if resolution is not None:
+            receipt = (
+                support_only_receipt(
+                    resolution,
+                    timed_out_at_ms=(int(datetime.now(UTC).timestamp() * 1000) if error else None),
+                )
+                if resolution.safety_mutation_error
+                else resolution.receipt
+                if resolution.inspection.qualification is not None
+                else processing_failure_receipt(resolution)
+            )
+        safety_json = (
+            resolution.inspection.controls.safety_state_json
+            if resolution
+            else error.inspection.controls.safety_state_json
+        )
+        response = guard_response(
+            receipt,
+            locale=request.locale,
+            safety_json=safety_json,
+            support_obligations=resolution.support_obligations if resolution else (),
+        )
+        turn_id = uuid4()
+        completion = dict(
+            turn_id=turn_id,
+            answer=response.answer,
+            memory_epoch=memory_epoch,
+            memory_generation=memory_generation,
+            memory_enabled=memory_enabled,
+        )
+        if resolution is not None and resolution.safety_mutation_error:
+            await adapter.complete_support_only(resolution, deadline_error=error, **completion)
+        elif error is not None:
+            await adapter.complete_deadline_failure(error, **completion)
+        else:
+            controls = await adapter.validate_control()
+            if (
+                controls.binding != receipt.dispatch.binding
+                or controls.safety_state_json != resolution.inspection.controls.safety_state_json
+                or adapter.dispatch != receipt.dispatch
+            ):
+                raise GuardControlRejected("Terminal source changed before completion")
+            async with asyncio.timeout_at(parent_deadline), self._sessions().begin() as session:
+                written = await ConversationRepository(session).finish_guard_reply(
+                    owner_id,
+                    request.conversation_id,
+                    request.request_id,
+                    turn_id,
+                    1,
+                    request.expected_conversation_version,
+                    receipt,
+                    response.answer,
+                    expected_context_fingerprint=controls.binding.context_fingerprint,
+                    memory_epoch=memory_epoch,
+                    memory_generation=memory_generation,
+                    memory_enabled=memory_enabled,
+                    safety_mutation=resolution.safety_mutation,
+                    safety_batch=resolution.safety_batch,
+                )
+                if not written:
+                    raise ApiError(409, "Request was interrupted", "request_interrupted")
+        response.conversation = ConversationMetadata(
+            id=request.conversation_id,
+            version=request.expected_conversation_version + 1,
+            turn_id=turn_id,
+            persistence_status="stored",
+        )
+        return response, None, adapter, resolution
 
     async def create(self, owner_id: str, body: CreateConversationRequest) -> dict:
         initial_context = None
@@ -357,7 +521,12 @@ class ConversationService:
                             "role": row.role,
                             "text": row.text,
                             "displayPayload": visible_memory_evidence(
-                                row.display_payload, versions
+                                {
+                                    key: value
+                                    for key, value in row.display_payload.items()
+                                    if key != "cautionEvidence"
+                                },
+                                versions,
                             ),
                             "createdAt": row.created_at,
                         }
@@ -408,10 +577,36 @@ class ConversationService:
     ) -> ChatResponse:
         if not turn.response_message_id or turn.committed_version is None or not turn.turn_id:
             raise _unavailable()
+        execution, terminal = None, None
+        try:
+            if (
+                getattr(turn, "guard_contract_version", 0) == 4
+                and (turn.result_payload or {}).get("kind") == "INPUT_GUARD_EXECUTED"
+            ):
+                execution = await repo.get_execution_result(
+                    owner_id,
+                    conversation_id,
+                    turn.request_id,
+                )
+                if execution is None:
+                    raise _unavailable()
+            elif getattr(turn, "guard_contract_version", 0):
+                stored = await repo.get_guard_result(
+                    owner_id,
+                    conversation_id,
+                    turn.request_id,
+                    input_fingerprint=turn.fingerprint,
+                )
+                if stored is None:
+                    raise _unavailable()
+                terminal = stored[0]
+        except (ValueError, TypeError) as exc:
+            raise _unavailable() from exc
         row = await repo.response_message(owner_id, conversation_id, turn.response_message_id)
         if row is None:
             raise _unavailable()
-        payload = row.display_payload
+        payload = dict(row.display_payload)
+        evidence = payload.pop("cautionEvidence", None)
         if "appliedMemories" in payload:
             memory_repo = MemoryRepository(repo.session)
             versions = {}
@@ -422,6 +617,8 @@ class ConversationService:
             payload = visible_memory_evidence(payload, versions)
         try:
             response = restore_response(row.text, payload)
+            if evidence is not None:
+                response._caution_evidence = CautionEvidenceReceipt.model_validate(evidence)
         except ValueError as exc:
             raise _unavailable() from exc
         response.conversation = ConversationMetadata(
@@ -430,10 +627,61 @@ class ConversationService:
             turn_id=turn.turn_id,
             persistence_status="stored",
         )
+        if execution is not None:
+            response.input_guard = InputGuardMarker(
+                decision=execution.decision,
+                context_eligible=True,
+            )
+            if execution.decision == "ALLOW_WITH_CAUTION":
+                try:
+                    check_caution_replay(
+                        response,
+                        execution.binding,
+                        execution.input_text_fingerprint,
+                    )
+                except (ValueError, TypeError) as exc:
+                    raise _unavailable() from exc
+                response._caution_execution = execution
+                return response
+        elif terminal is not None:
+            response.input_guard = InputGuardMarker(
+                decision=terminal.decision,
+                context_eligible=False,
+            )
+            return response
         response.memory_proposal = await replay_candidate(
             repo.session, owner_id, conversation_id, turn.request_id
         )
         return response
+
+    async def _revalidate_cached_caution(self, response, owner_id, conversation_id, request_id):
+        proof = response._caution_execution
+        if proof is None:
+            return response
+        # Source HTTP runs outside a PostgreSQL transaction; then recheck ownership and the turn.
+        await revalidate_caution_replay(response, proof.binding, proof.input_text_fingerprint)
+        async with self._sessions().begin() as session:
+            repo = ConversationRepository(session)
+            if not await repo.ensure_active_owner(owner_id) or not await repo.get(
+                owner_id, conversation_id
+            ):
+                raise _unavailable()
+            turn = await repo.get_turn(owner_id, request_id)
+            if (
+                turn is None
+                or turn.status != "COMMITTED"
+                or turn.conversation_id != conversation_id
+            ):
+                raise _unavailable()
+            current = await self._result(repo, owner_id, conversation_id, turn)
+            if (
+                current._caution_execution != proof
+                or current._caution_evidence != response._caution_evidence
+                or current.answer != response.answer
+                or current.knowledge != response.knowledge
+            ):
+                raise _unavailable()
+            return current
 
     async def answer(self, owner_id: str, principal_key: str, request: ChatRequest) -> ChatResponse:
         room_id, request_id, version = (
@@ -443,6 +691,7 @@ class ConversationService:
         )
         if room_id is None or request_id is None or version is None:
             raise ApiError(400, "Invalid request", "invalid_request")
+        cached_response = None
         fingerprint = self._request_fingerprint(owner_id, request)
         settings = get_settings()
         lease_seconds = max(20.0, settings.llm_timeout_seconds * 2)
@@ -472,7 +721,7 @@ class ConversationService:
                     ):
                         raise ApiError(409, "Request ID conflicts", "request_conflict")
                     if previous.status == "COMMITTED":
-                        return await self._result(repo, owner_id, room_id, previous)
+                        cached_response = await self._result(repo, owner_id, room_id, previous)
                     if previous.status == "IN_PROGRESS" and await repo.expire_turn(
                         owner_id, request_id
                     ):
@@ -617,6 +866,10 @@ class ConversationService:
                                 "Stored context requires revalidation",
                                 "consultation_state_transition_required",
                             ) from exc
+            if cached_response is not None:
+                return await self._revalidate_cached_caution(
+                    cached_response, owner_id, room_id, request_id
+                )
             if status is not None:
                 raise ApiError(
                     409,
@@ -700,9 +953,38 @@ class ConversationService:
         )
         try:
             await check_active()
-            await revalidate_request(self.chat, prepared)
-            with capture_prompt_dependencies() as model_dependencies:
-                response = await self.chat.answer(prepared, principal_key)
+            guard_proof = guard_adapter = guard_resolution = None
+            deadline = None
+            guard = getattr(self.chat, "_input_guard", None)
+            if guard is not None:
+                deadline = asyncio.get_running_loop().time() + min(
+                    lease_seconds, guard.parent_seconds
+                )
+                response, guard_proof, guard_adapter, guard_resolution = await self._guard_turn(
+                    owner_id,
+                    request,
+                    fingerprint,
+                    parent_deadline=deadline,
+                    memory_epoch=memory_epoch,
+                    memory_generation=memory_generation,
+                    memory_enabled=memory_enabled,
+                    raw_context=raw_context,
+                    history=prepared.recent_messages,
+                )
+                if response is not None:
+                    return response
+            async with asyncio.timeout_at(deadline):
+                await revalidate_request(self.chat, prepared)
+                with capture_prompt_dependencies() as model_dependencies:
+                    if guard_proof is None:
+                        response = await self.chat.answer(prepared, principal_key)
+                    elif guard_proof.decision == "ALLOW_WITH_CAUTION":
+                        with caution_model_context(guard_proof, prepared, owner_id):
+                            response = await consult_guard_caution(
+                                prepared, request_id, deadline, guard_adapter.validate_control
+                            )
+                    else:
+                        response = await self.chat._answer_consultation(prepared, principal_key)
             await check_active()
             if structured or owned_look_read or getattr(execution, "semantic_memory_read", False):
                 selected_versions = {
@@ -721,7 +1003,10 @@ class ConversationService:
                     {"memoryId": memory_id, "version": stamp}
                     for memory_id, stamp in dependencies.items()
                 ]
-            explicit_memory = structured and is_explicit_request(request.message)
+            memory_candidates_allowed = guard_proof is None or guard_proof.decision == "ALLOW"
+            explicit_memory = (
+                memory_candidates_allowed and structured and is_explicit_request(request.message)
+            )
             drafts = extract_values(request.message, request.locale) if explicit_memory else []
             previous_source = explicit_memory and refers_to_prior(request.message)
             catalog = getattr(self.chat, "_catalog", None)
@@ -760,8 +1045,10 @@ class ConversationService:
             if structured:
                 if explicit_memory:
                     response.answer = _STRUCTURED_MEMORY_REPLY[request.locale]
-            elif memory_enabled and (
-                prompt := memory_request_prompt(request.message, request.locale)
+            elif (
+                memory_candidates_allowed
+                and memory_enabled
+                and (prompt := memory_request_prompt(request.message, request.locale))
             ):
                 response.answer = prompt
             candidate = response._next_consultation_state
@@ -798,6 +1085,10 @@ class ConversationService:
             display = display_payload(response)
             # Ensure the stored, token-free reply can be replayed before committing it.
             restore_response(response.answer, display)
+            if response._caution_evidence is not None:
+                display["cautionEvidence"] = response._caution_evidence.model_dump(mode="json")
+            if guard_adapter is not None:
+                await guard_adapter.validate_control()
             turn_id = (
                 prepared._server_consultation_state.turn_id if candidate is not None else uuid4()
             )
@@ -821,10 +1112,19 @@ class ConversationService:
                     memory_refs,
                     memory_generation,
                     memory_enabled,
+                    **(
+                        {
+                            "execution_proof": guard_proof,
+                            "expected_context_fingerprint": guard_proof.binding.context_fingerprint,
+                            "safety_mutation": guard_resolution.safety_mutation,
+                        }
+                        if guard_proof is not None
+                        else {}
+                    ),
                 )
                 if not written:
                     raise ApiError(409, "Request was interrupted", "request_interrupted")
-                if structured:
+                if memory_candidates_allowed and structured:
                     proposal_outcome = None
                     if structured_memory_enabled() and (drafts or previous_source):
                         try:
@@ -858,10 +1158,14 @@ class ConversationService:
                         ):
                             raise ApiError(409, "Request was interrupted", "request_interrupted")
                         response.answer = answer
-                elif memory_enabled and not owned_look_read:
+                elif memory_candidates_allowed and memory_enabled and not owned_look_read:
                     response.memory_proposal = await create_candidate(
                         session, owner_id, room_id, request_id, memory_epoch, request.message
                     )
+            if guard_proof is not None:
+                response.input_guard = InputGuardMarker(
+                    decision=guard_proof.decision, context_eligible=True
+                )
             response.conversation = ConversationMetadata(
                 id=room_id, version=version + 1, turn_id=turn_id, persistence_status="stored"
             )
@@ -928,6 +1232,7 @@ class ConversationService:
             raise _unavailable() from exc
 
     async def request_status(self, owner_id: str, conversation_id: UUID, request_id: UUID) -> dict:
+        response = None
         try:
             async with self._sessions().begin() as session:
                 repo = ConversationRepository(session)
@@ -948,10 +1253,14 @@ class ConversationService:
                         )
                     else:
                         response = await self._result(repo, owner_id, conversation_id, turn)
-                        result["response"] = response.model_dump(
-                            mode="json", by_alias=True, exclude_none=True
-                        )
-                return result
+            if response is not None:
+                response = await self._revalidate_cached_caution(
+                    response, owner_id, conversation_id, request_id
+                )
+                result["response"] = response.model_dump(
+                    mode="json", by_alias=True, exclude_none=True
+                )
+            return result
         except (SQLAlchemyError, OSError) as exc:
             raise _unavailable() from exc
 

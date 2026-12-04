@@ -313,8 +313,14 @@ export function ChatProducts({ optionSearch, sourceProducts, products, loading, 
             const proof = evidence?.find((item) => item.productId === product.id);
             const productOptions = optionSearch?.items.filter((item) => item.productId === product.id) ?? [];
             const options = productOptions.filter((item) => item.group !== 'EXCLUDED');
+            const tryOnShadeIds = new Set(productOptions
+              .filter((item) => item.group === 'ELIGIBLE' && item.checks.some((check) =>
+                check.condition === 'ar_option' && check.verdict === 'MATCH'))
+              .map((item) => item.shadeId));
             const validShades = parseId(product.id) === product.id
-              ? product.shades.filter((shade) => parseId(shade.id) === shade.id) : [];
+              ? product.shades.filter((shade) =>
+                parseId(shade.id) === shade.id && (tryOnShadeIds.size === 0 || tryOnShadeIds.has(shade.id)))
+              : [];
             const tryOn = canTryOn(product) && parseId(product.id) === product.id && validShades.length > 0;
             const selectedShade = validShades.find((shade) => shade.id === (controlledShades ?? selectedShades)[product.id]);
             const productCategory = parseCategory(group.source?.zone === 'foundation' && product.id === 'yt-044fc0c5c3441ea932e6' ? 'base' : product.category);

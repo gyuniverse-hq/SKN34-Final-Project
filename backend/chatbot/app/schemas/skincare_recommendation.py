@@ -63,6 +63,7 @@ class SkincareReason(_ResponseModel):
 
 class SkincareMatch(_ResponseModel):
     product: SkincareProduct
+    subcategory: Literal["toner", "essence", "serum", "ampoule", "lotion", "cream"] | None = None
     option_id: str = Field(min_length=1, max_length=128, pattern=r"\S")
     option_name: str
     price_krw: int = Field(alias="priceKRW", strict=True, ge=0)
