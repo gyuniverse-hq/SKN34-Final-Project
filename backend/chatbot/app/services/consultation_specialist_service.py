@@ -1,6 +1,7 @@
 """I-03 compiled reads. No global interpretation, parent lifecycle, session or G7 writer."""
 
 import json
+import re
 import time
 from dataclasses import dataclass, replace
 from functools import partial
@@ -23,7 +24,7 @@ from app.schemas.consultation_execution import (
     SpecialistResult,
 )
 from app.schemas.consultation_parent import ParentTask
-from app.schemas.consultation_request import ProductReference
+from app.schemas.consultation_request import ArOptionRequirement, ProductReference
 from app.schemas.consultation_task import ProductRequirement, TaskInputNeed
 from app.schemas.knowledge import KnowledgeReply
 from app.schemas.owned_look_context import OwnedLookFilters
@@ -142,6 +143,7 @@ def condition_fields_for(capability, operation):
         return (
             _FILTERS
             | {"product_requirement"}
+            | ({"ar_option"} if operation == "search" else set())
             | ({"skin_type", "skin_goals"} if operation == "recommend_profile" else set())
         )
     if capability == "skin":
@@ -264,6 +266,8 @@ def compile_consultation_task_input(execution: ExecutionEnvelope) -> CompiledRea
         raise ContractViolation("unexpected_native_product_context")
     if task.capability == "product":
         allowed = _FILTERS | {"product_requirement"}
+        if task.operation == "search":
+            allowed.add("ar_option")
         if task.operation == "recommend_profile":
             allowed |= {"skin_type", "skin_goals"}
         if required - allowed:
@@ -495,6 +499,76 @@ async def _enriched_option_search(catalog, request):
     )
 
 
+def _swatch_lightness(hex_value):
+    if not re.fullmatch(r"#[0-9a-fA-F]{6}", hex_value):
+        return None
+    rgb = [int(hex_value[i : i + 2], 16) / 255 for i in (1, 3, 5)]
+    linear = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in rgb]
+    return sum(v * weight for v, weight in zip(linear, (0.2126, 0.7152, 0.0722), strict=True))
+
+
+async def _try_on_options(catalog, result, requirement):
+    products = {p.id: p for p in result.products}
+    choices = []
+    for item in result.items:
+        product = products.get(item.product_id)
+        if product is None or item.group != "ELIGIBLE":
+            continue
+        shade = next((shade for shade in product.shades if shade.id == item.shade_id), None)
+        if shade is None or (
+            requirement.color_family is not None and shade.color_family != requirement.color_family
+        ):
+            continue
+        lightness = (
+            _swatch_lightness(shade.hex)
+            if "placeholder" not in (shade.measure_method, shade.color_source)
+            else None
+        )
+        if requirement.prefer_lighter and lightness is None:
+            continue
+        choices.append((item, shade, lightness))
+    if requirement.prefer_lighter:
+        choices.sort(key=lambda entry: entry[2], reverse=True)
+    verified = {}
+    for item, shade, _ in choices[:12]:
+        if item.product_id in verified:
+            continue
+        try:
+            option = await catalog.get_product_option(item.product_id, item.option_id)
+        except UpstreamError:
+            continue
+        if option is None or (option.product_id, option.option_id, option.ar_shade_id) != (
+            item.product_id,
+            item.option_id,
+            shade.id,
+        ):
+            continue
+        reference = f"/api/products/{item.product_id}/options/{item.option_id}"
+        check = OptionCheck(
+            condition="ar_option",
+            verdict="MATCH",
+            reason="registered_try_on_shade",
+            source_ref=reference,
+            source_version=fingerprint((option, shade)),
+        )
+        verified[item.product_id] = (
+            item.model_copy(update={"checks": [*item.checks, check]}),
+            products[item.product_id].model_copy(update={"shades": [shade]}),
+        )
+        if len(verified) == (requirement.limit or 6):
+            break
+    items = [entry[0] for entry in verified.values()]
+    return result.model_copy(
+        update={
+            "items": items,
+            "products": [entry[1] for entry in verified.values()],
+            "excluded_count": 0,
+            "omitted_count": result.omitted_count + len(result.items) - len(items),
+            "status": "PARTIAL",
+        }
+    )
+
+
 async def _dispatch(execution, compiled, runtime, observations):
     task, context = execution.input.task, execution.input.native_context
     request = compiled.request
@@ -558,6 +632,14 @@ async def _dispatch(execution, compiled, runtime, observations):
         raise ReadUnavailable("error", "catalog_unavailable")
     if task.capability == "product":
         product_catalog = catalog
+        ar_option = next(
+            (
+                ArOptionRequirement.model_validate(c.value)
+                for c in task.effective_conditions
+                if c.field == "ar_option"
+            ),
+            None,
+        )
         quality_checks, fact_scope = {}, None
         scoped_profile = task.operation == "recommend_profile" and bool(compiled.products)
         profile_ids = list(dict.fromkeys(p.product_id for p in compiled.products))
@@ -730,6 +812,8 @@ async def _dispatch(execution, compiled, runtime, observations):
                     )
                     if not matches:
                         result = await _enriched_option_search(catalog, value)
+                if ar_option is not None:
+                    result = await _try_on_options(catalog, result, ar_option)
                 if task.unresolved_requirements:
                     items = []
                     for item in result.items:
@@ -771,7 +855,7 @@ async def _dispatch(execution, compiled, runtime, observations):
                 return result
 
             product_catalog = SimpleNamespace(search_options=search_options)
-        return await execute_product_read(
+        reply = await execute_product_read(
             request,
             task.operation,
             compiled.plan,
@@ -781,6 +865,21 @@ async def _dispatch(execution, compiled, runtime, observations):
             skincare=skincare,
             recommendation=task.recommendation_input,
         )
+        if task.operation == "compare" and compiled.filters.price_basis == "catalog_reference":
+            rows, _ = _catalog_rows(observations)
+            compared = [rows[card.id] for card in reply.products if card.id in rows]
+            if len(compared) == 2 and all(
+                p.price_krw > 0 and p.price_evidence != "synthetic-price" for p in compared
+            ):
+                difference = abs(compared[0].price_krw - compared[1].price_krw)
+                line = {
+                    "ko": f"앱 등록 가격 차이는 {difference:,}원입니다.",
+                    "en": f"The catalog reference prices differ by KRW {difference:,}.",
+                    "ja": f"アプリ登録価格の差は{difference:,}ウォンです。",
+                    "zh": f"应用登记价格相差{difference:,}韩元。",
+                }[request.locale]
+                reply.answer = f"{reply.answer}\n\n{line}"
+        return reply
     if task.capability == "style":
         if task.operation in {"search", "compare"}:
             search_catalog = catalog
@@ -1077,7 +1176,7 @@ def _condition_evidence(condition, reference, item, product, recommendations, ex
             if not found:
                 return []
             checks.extend(found)
-    elif field in {"texture", "fragrance_free", "moisturizing"}:
+    elif field in {"texture", "fragrance_free", "moisturizing", "ar_option"}:
         checks = [c for c in item.checks if c.condition == field and c.verdict == "MATCH"]
         if field == "moisturizing" and not checks:
             for supplied, recommendation in recommendations:

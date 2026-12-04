@@ -1789,3 +1789,135 @@ async def test_unified_recipe_moves_from_current_step_in_each_direction(monkeypa
             assert result.status_code == 200, result.text
             style = result.json()["styleContext"]
             assert (style["lookId"], style["currentStep"]) == ("ST-A", expected)
+
+
+@pytest.mark.anyio
+async def test_two_named_prices_reach_catalog_comparison(monkeypatch):
+    names = ("브랜드A 립틴트", "브랜드B 립틴트")
+    basis_quote = "앱 등록 가격"
+    message = f"{names[0]}와 {names[1]}의 {basis_quote} 차이는?"
+    proposal = SemanticProposal(
+        mode="tasks",
+        new_tasks=tuple(
+            TaskProposal(
+                task_id=f"P{i}",
+                capability="product",
+                operation="price",
+                source_quotes=(name, basis_quote),
+                conditions=[
+                    {
+                        "field": "product_requirement",
+                        "action": "set",
+                        "value": {"name_term": name},
+                        "quote": name,
+                    },
+                    {
+                        "field": "price_basis",
+                        "action": "set",
+                        "value": "catalog_reference",
+                        "quote": basis_quote,
+                    },
+                ],
+            )
+            for i, name in enumerate(names, 1)
+        ),
+    )
+    products = {}
+    for i, (name, price) in enumerate(zip(names, (9900, 15200), strict=True), 1):
+        row = product(f"p{i}", price)
+        row.name = row.name_ko = name
+        row.brand = name.split()[0]
+        products[name] = row
+    catalog = AsyncMock()
+    catalog.search_products.side_effect = lambda *, q, **kwargs: [products[q]]
+    catalog.get_product.side_effect = {p.id: p for p in products.values()}.get
+    model = Model(proposal)
+    app = application(monkeypatch, model, catalog)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        reply = await client.post(
+            "/api/chat", headers=GUEST, json={"message": message, "locale": "ko"}
+        )
+    assert reply.status_code == 200, reply.text
+    assert [call.kwargs["q"] for call in catalog.search_products.await_args_list] == list(names)
+    read = json.loads(model.calls[-1][1]["content"])["reads"][0]
+    assert read["operation"] == "compare"
+    assert {(row["id"], row["price_krw"]) for row in read["data"]["catalog_products"]} == {
+        ("p1", 9900),
+        ("p2", 15200),
+    }
+
+
+@pytest.mark.anyio
+async def test_try_on_search_only_cards_with_matching_app_option(monkeypatch):
+    from app.schemas.catalog import CatalogProductOption, CatalogShade
+
+    message = "연한 코랄 립 두 개만 보여줘. 카메라로 발라볼 수 있는 걸로."
+    model = Model(
+        SemanticProposal(
+            mode="tasks",
+            new_tasks=(
+                TaskProposal(
+                    task_id="P1",
+                    capability="product",
+                    operation="search",
+                    source_quotes=(message,),
+                    conditions=[
+                        {"field": "category", "action": "set", "value": "lip", "quote": "립"},
+                        {
+                            "field": "ar_option",
+                            "action": "set",
+                            "value": {"color_family": "coral", "prefer_lighter": True, "limit": 2},
+                            "quote": message,
+                        },
+                    ],
+                ),
+            ),
+        )
+    )
+    result = option_result(("코랄1", "코랄2", "코랄3"))
+    for i, (row, item) in enumerate(zip(result.products, result.items, strict=True), 1):
+        shade = CatalogShade(
+            id=f"coral-{i}",
+            name=f"코랄{i}",
+            hex="#FAA299",
+            color_family="coral",
+            color_source="option_chip",
+            measure_method="estimated",
+        )
+        row.category = "lip"
+        row.shades = [shade, shade.model_copy(update={"id": "other-shade"})]
+        item.shade_id = shade.id
+    catalog = AsyncMock()
+    catalog.search_options.return_value = result
+    catalog.get_product_option.side_effect = [
+        CatalogProductOption(
+            product_id="p1", option_id="sale-1", name="코랄1", ar_shade_id="coral-1"
+        ),
+        CatalogProductOption(
+            product_id="p2", option_id="sale-2", name="코랄2", ar_shade_id="other-shade"
+        ),
+        None,
+    ]
+    app = application(monkeypatch, model, catalog)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        reply = await client.post(
+            "/api/chat", headers=GUEST, json={"message": message, "locale": "ko"}
+        )
+    assert reply.status_code == 200, reply.text
+    assert [call.args for call in catalog.get_product_option.await_args_list] == [
+        ("p1", "sale-1"),
+        ("p2", "sale-2"),
+        ("p3", "sale-3"),
+    ]
+    body = reply.json()
+    assert [card["id"] for card in body["products"]] == ["p1"]
+    items = body["optionSearch"]["items"]
+    assert [(item["productId"], item["shadeId"]) for item in items] == [("p1", "coral-1")]
+    assert any(
+        check["condition"] == "ar_option" and check["verdict"] == "MATCH"
+        for check in items[0]["checks"]
+    )

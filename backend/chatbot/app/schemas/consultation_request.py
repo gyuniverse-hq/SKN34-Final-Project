@@ -56,6 +56,7 @@ ConditionField = Literal[
     "query",
     "skin_type",
     "skin_goals",
+    "ar_option",
 ]
 Text = Annotated[str, Field(min_length=1, max_length=2000, pattern=r"\S")]
 Identifier = Annotated[str, Field(min_length=1, max_length=128, pattern=r"\S")]
@@ -153,6 +154,12 @@ class BoundReference(RequestModel):
     position: Annotated[int, Field(strict=True, ge=1, le=10)] | None = None
 
 
+class ArOptionRequirement(RequestModel):
+    color_family: ColorFamily | None = None
+    prefer_lighter: bool = Field(default=False, strict=True)
+    limit: Annotated[int, Field(strict=True, ge=1, le=6)] | None = None
+
+
 def normalize_condition_value(field: ConditionField, value: JsonValue) -> JsonValue:
     """Use existing native field types and limits; no utterance classification."""
     if value is None:
@@ -169,6 +176,8 @@ def normalize_condition_value(field: ConditionField, value: JsonValue) -> JsonVa
     if field == "skin_goals":
         tool_input = SkincareToolInput.model_validate({"goals": value}, strict=True)
         return tool_input.model_dump(mode="json")["goals"]
+    if field == "ar_option":
+        return ArOptionRequirement.model_validate(value, strict=True).model_dump(mode="json")
     plan = SearchPlan.model_validate({"intent": "search", field: value}, strict=True)
     return plan.model_dump(mode="json")[field]
 

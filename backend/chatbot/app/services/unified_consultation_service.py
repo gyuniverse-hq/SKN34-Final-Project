@@ -25,9 +25,13 @@ from app.schemas.consultation_execution import (
     ValidatedSpecialistResult,
 )
 from app.schemas.consultation_request import (
+    ArOptionRequirement,
     Condition,
     ConditionField,
+    ProductReference,
     RequestEnvelope,
+    ResultSetReference,
+    ResultSnapshot,
     SelectedReference,
     SemanticProposal,
     TaskDelta,
@@ -127,6 +131,15 @@ changes. The server keeps the original task and conditions, resolves actual Cata
 and requests clarification if multiple alternatives remain. Do not invent shade/option IDs
 or answer a different-shade fact without a fresh specialist read.
 Direct answers cannot claim product/option facts, private memory, AR execution or saved state.
+For shopping requests specifically asking for camera try-on options, use a product/search
+task with a required ar_option condition. Its value can include a supported color_family,
+prefer_lighter for a requested light shade, and limit for the requested number of products.
+Ground the condition with the user's quoted request. Do not duplicate a represented color or
+camera condition as a literal product query or unresolved requirement. This is a read-only
+filter for the selling option and its registered shade, never an AR command.
+For a price comparison of two products named in the current message, with no bound product
+references, submit two product/price tasks, one exact quoted product_requirement.name_term
+per task. Give both tasks the same price basis and let the server resolve the two names.
 For price plus volume or other details of one product, use one product/detail task, not
 separate price and detail tasks. An explicit name without a selected reference can be resolved
 by the server: give product_requirement.name_term with the exact full brand-and-product name
@@ -388,6 +401,8 @@ def _condition_value_schemas():
     for name in get_args(ConditionField):
         if name == "product_requirement":
             value_type = ProductRequirement
+        elif name == "ar_option":
+            value_type = ArOptionRequirement
         else:
             native_name = "goals" if name == "skin_goals" else name
             model = SkincareToolInput if name in {"skin_type", "skin_goals"} else SearchPlan
@@ -456,7 +471,7 @@ def _search_non_skincare_profile(proposal):
     return proposal.model_copy(update={"new_tasks": tuple(tasks)}) if changed else proposal
 
 
-def _named_product_target(proposal, packet):
+def _named_product_targets(proposal, packet):
     request = packet.envelope.request
     if (
         packet.resolve_named_product is None
@@ -467,8 +482,8 @@ def _named_product_target(proposal, packet):
         or proposal.product_set_size is not None
         or not 1 <= len(proposal.new_tasks) <= 2
     ):
-        return None
-    names = set()
+        return ()
+    names = []
     for task in proposal.new_tasks:
         if (
             task.capability != "product"
@@ -486,16 +501,76 @@ def _named_product_target(proposal, packet):
                 for c in task.conditions
             )
         ):
-            return None
+            return ()
         matches = [c for c in task.conditions if c.field == "product_requirement"]
         if len(matches) != 1:
-            return None
+            return ()
         c = matches[0]
         value = ProductRequirement.model_validate(c.value)
         if value.name_term != c.quote:
-            return None
-        names.add(c.quote)
-    return next(iter(names)) if len(names) == 1 else None
+            return ()
+        names.append(c.quote)
+    if len(set(names)) == 1:
+        return (names[0],)
+    first, second = proposal.new_tasks
+    if (
+        first.operation == second.operation == "price"
+        and ("product", "compare") in packet.authority.allowed_reads
+        and {c.field: c.value for c in first.conditions if c.field != "product_requirement"}
+        == {c.field: c.value for c in second.conditions if c.field != "product_requirement"}
+    ):
+        return tuple(names)
+    return ()
+
+
+def _named_comparison_clarification(locale):
+    answer = {
+        "ko": (
+            "서로 다른 두 상품을 정확히 확인할 수 없어요. "
+            "비교할 두 상품의 브랜드와 상품명을 알려 주세요."
+        ),
+        "en": "I couldn't verify two distinct products. What are their exact brands and names?",
+        "ja": (
+            "異なる二つの商品を確認できませんでした。 "
+            "比較する商品のブランド名と商品名を教えてください。"
+        ),
+        "zh": "无法确认两件不同的商品。请告诉我需要比较的两个品牌和商品名称。",
+    }[locale]
+    return ChatResponse(answer=answer, products=[], result_type="clarification")
+
+
+def _bind_named_comparison(proposal, envelope, products):
+    first, second = proposal.new_tasks
+    # These two references come from the current Catalog lookup, never from model-supplied IDs.
+    snapshot = ResultSnapshot(
+        snapshot_id=f"named-comparison-{envelope.request.request_id}",
+        revision=1,
+        display_unit="product_card",
+        entities=tuple(ProductReference(product_id=p.product_id) for p in products),
+        source_task_id=first.task_id,
+    )
+    state = envelope.state.model_copy(
+        update={"result_snapshots": (*envelope.state.result_snapshots, snapshot)}
+    )
+    comparison = first.model_copy(
+        update={
+            "operation": "compare",
+            "source_quotes": tuple(dict.fromkeys((*first.source_quotes, *second.source_quotes))),
+            "conditions": tuple(c for c in first.conditions if c.field != "product_requirement"),
+            "references": tuple(
+                ResultSetReference(
+                    snapshot_id=snapshot.snapshot_id,
+                    revision=snapshot.revision,
+                    display_unit=snapshot.display_unit,
+                    position=position,
+                )
+                for position in (1, 2)
+            ),
+        }
+    )
+    return proposal.model_copy(update={"new_tasks": (comparison,)}), RequestEnvelope(
+        envelope.request, state
+    )
 
 
 def _check_product_set_roles(proposal, decision):
@@ -777,7 +852,7 @@ class UnifiedConsultationService:
         if not isinstance(proposal, SemanticProposal):
             raise ContractViolation("unified_semantic_proposal_required")
         proposal = _search_non_skincare_profile(proposal)
-        if allow_name_lookup and _named_product_target(proposal, packet):
+        if allow_name_lookup and _named_product_targets(proposal, packet):
             return proposal
         # Selection resolution has its own guarded reads; never replay that path here.
         if any(c.selection_change is not None for c in proposal.changes) or any(
@@ -1043,10 +1118,24 @@ class UnifiedConsultationService:
             proposal = await self._checked_interpretation(
                 packet, active, allow_name_lookup=pending is None
             )
-            named_target = _named_product_target(proposal, packet) if pending is None else None
+            named_targets = _named_product_targets(proposal, packet) if pending is None else ()
             named_selection = None
-            if named_target is not None:
-                named_selection = await packet.resolve_named_product(named_target)
+            if named_targets:
+                resolved = []
+                for name in named_targets:
+                    resolved.append(await packet.resolve_named_product(name))
+                    await active()
+                if len(named_targets) == 2:
+                    if any(p is None for p in resolved) or (
+                        resolved[0].product_id == resolved[1].product_id
+                    ):
+                        return _named_comparison_clarification(request.locale)
+                    proposal, execution_envelope = _bind_named_comparison(
+                        proposal, execution_envelope, resolved
+                    )
+                else:
+                    named_selection = resolved[0]
+            if len(named_targets) == 1:
                 await active()
                 if named_selection is None:
                     text = {
