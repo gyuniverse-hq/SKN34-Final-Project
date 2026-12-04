@@ -9,9 +9,9 @@ import { skinWebCaptureScript, skinWebHtml } from '@/lib/skinWebHtml';
 import { useI18n } from '@/lib/i18n';
 import type { SkinCameraEvent, SkinWebEvent, SkinWebRun } from '@/types/skin';
 
-function NativeCamera({ onCapture }: { onCapture: (event: SkinCameraEvent) => void }) {
+function NativeCamera({ onCapture, captureRequest }: { onCapture: (event: SkinCameraEvent) => void; captureRequest: number }) {
   const [Camera] = useState(() => getSkinCameraView());
-  return <Camera active style={StyleSheet.absoluteFill} onCaptureState={event => onCapture(event.nativeEvent)} />;
+  return <Camera active captureRequest={captureRequest} style={StyleSheet.absoluteFill} onCaptureState={event => onCapture(event.nativeEvent)} />;
 }
 
 export function SkinCamera({ state, onCapture, webRun, onWebEvent, analyzing = false }: {
@@ -20,6 +20,7 @@ export function SkinCamera({ state, onCapture, webRun, onWebEvent, analyzing = f
 }) {
   const { t } = useI18n();
   const webView = useRef<WebView<unknown>>(null);
+  const [captureRequest, setCaptureRequest] = useState(0);
   const transfer = useRef<AbortController | null>(null);
   useEffect(() => {
     const controller = new AbortController();
@@ -30,8 +31,9 @@ export function SkinCamera({ state, onCapture, webRun, onWebEvent, analyzing = f
     html: skinWebHtml(webRun),
     baseUrl: 'https://localhost/',
   } : undefined, [webRun]);
-  const canCaptureManually = webRun && !webRun.photoBase64 && !analyzing;
-  const captureDisabled = ['loading', 'openingCamera', 'loadingGuide', 'capturing', 'cameraError'].includes(state.guidance);
+  const canCaptureManually = !analyzing && (!webRun || !webRun.photoBase64);
+  const captureDisabled = ['loading', 'openingCamera', 'loadingGuide', 'capturing', 'cameraError'].includes(state.guidance) ||
+    (!webRun && ['noFace', 'multipleFaces'].includes(state.guidance));
   const failed = () => onWebEvent({ type: 'error', code: 'model' });
   return <>
     <View style={analyzing ? styles.hidden : styles.frame}>
@@ -48,9 +50,9 @@ export function SkinCamera({ state, onCapture, webRun, onWebEvent, analyzing = f
             } else onWebEvent(message as SkinWebEvent);
           } catch { failed(); }
         }} onError={failed} onContentProcessDidTerminate={failed} onRenderProcessGone={failed}
-        containerStyle={styles.webView} style={styles.webView} renderError={() => <View style={styles.webView} />} /> : <NativeCamera onCapture={onCapture} />}
+        containerStyle={styles.webView} style={styles.webView} renderError={() => <View style={styles.webView} />} /> : <NativeCamera onCapture={onCapture} captureRequest={captureRequest} />}
       {!analyzing && <View pointerEvents="none" style={StyleSheet.absoluteFill}>
-        <View style={[styles.guide, state.guidance === 'hold' && styles.ready]}>
+        <View style={[styles.guide, !webRun && styles.nativeGuide, state.guidance === 'hold' && styles.ready]}>
           <View style={styles.forehead}><Text style={styles.small}>{t('skin.foreheadLine')}</Text></View>
         </View>
         <View style={styles.caption}>
@@ -61,7 +63,10 @@ export function SkinCamera({ state, onCapture, webRun, onWebEvent, analyzing = f
     </View>
     {!analyzing && <Text style={styles.instructions}>{t('skin.instructions')}</Text>}
     {canCaptureManually && <Button label={t('skin.capture')} icon="camera-outline" disabled={captureDisabled}
-      onPress={() => webView.current?.injectJavaScript(skinWebCaptureScript)} />}
+      onPress={() => {
+        if (webRun) webView.current?.injectJavaScript(skinWebCaptureScript);
+        else setCaptureRequest(value => value + 1);
+      }} />}
   </>;
 }
 
@@ -71,6 +76,7 @@ const styles = StyleSheet.create({
   hidden: { position: 'absolute', width: 1, height: 1, opacity: 0, overflow: 'hidden' },
   // Native camera gate uses these same normalized guide coordinates.
   guide: { position: 'absolute', left: '15%', top: '12%', width: '70%', height: '68%', borderRadius: 240, borderWidth: 3, borderColor: '#fff' },
+  nativeGuide: { left: '20%', top: '16%', width: '60%', height: '60%' },
   ready: { borderColor: '#73e6ab' },
   forehead: { top: '18%', marginHorizontal: '17%', borderTopWidth: 1, borderStyle: 'dashed', borderColor: '#fff' },
   small: { color: '#fff', textAlign: 'center', fontSize: 12, marginTop: 4, textShadowColor: '#000', textShadowRadius: 3 },

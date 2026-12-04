@@ -1,5 +1,5 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { Stack, useFocusEffect, useRouter } from 'expo-router';
+import { Stack, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { useQueryClient } from '@tanstack/react-query';
 import { skinAccessKey, useSkinAccess } from '@/hooks/useSkinAccess';
 import { ApiError } from '@/lib/api';
@@ -29,18 +29,23 @@ export default function SkinAnalysisScreen() {
 function UnavailableSkinAnalysis() {
   const router = useRouter();
   const { t } = useI18n();
+  const { from } = useLocalSearchParams<{ from?: string }>();
   const { profile, loading } = useOwnedSkinProfile();
   useFocusEffect(useCallback(() => {
     if (loading) return;
     if (profile) {
-      router.dismissTo('/skin-recommendations');
+      if (from !== 'recheck') router.dismissTo('/skin-recommendations');
       return;
     }
     notify(t('skinFlow.consent.captureOff'));
     if (router.canGoBack()) router.back();
     else router.replace('/(tabs)');
-  }, [loading, profile, router, t]));
+  }, [from, loading, profile, router, t]));
 
+  if (!loading && profile && from === 'recheck') return <View style={styles.center}>
+    <Text style={styles.body}>{t('skinFlow.consent.captureOff')}</Text>
+    <Button label={t('home.skinViewSavedReport')} onPress={() => router.push('/skin-recommendations')} />
+  </View>;
   return <>
     <Stack.Screen options={{ headerShown: false }} />
     <ActivityIndicator color={theme.colors.rose} />
@@ -149,6 +154,9 @@ function AnalysisSession({ access, guest, needsTermsReview }: {
     } catch { if (focused.current) setPhotoError(true); }
     finally { captureActionPending.current = false; }
   }
+  const { profile, loading: profileLoading } = useOwnedSkinProfile();
+  const reportButton = !profileLoading && profile ? <Button label={t('home.skinViewSavedReport')}
+    variant="secondary" onPress={() => router.push('/skin-recommendations')} /> : null;
   const checkAccess = phase === 'ready' && !needsTermsReview;
   return <SafeAreaView edges={['bottom']} style={styles.screen}>
     <Stack.Screen options={headerOptions} />
@@ -157,9 +165,11 @@ function AnalysisSession({ access, guest, needsTermsReview }: {
     {checkAccess && !access.ready ? <View style={styles.center}>
       {access.error ? <Button label={t('skin.retry')} onPress={() => { void access.retry(); }} />
         : <ActivityIndicator color={theme.colors.rose} />}
+      {reportButton}
     </View> : checkAccess && access.trialUsed && !access.subscribed ? <View style={styles.center}>
       <Text style={styles.body}>{t('skinAccess.used')}</Text>
       <Button label={t('skinAccess.viewMembership')} onPress={() => router.replace('/membership')} />
+      {reportButton}
     </View> : flow.phase === 'ready' ? <ScrollView contentContainerStyle={styles.ready} keyboardShouldPersistTaps="handled">
       <SkinCaptureGuide />
       <Text style={styles.notice}>{t('skin.localNotice')}{'\n'}{t('skinFlow.consent.notMedical')}</Text>
@@ -170,6 +180,7 @@ function AnalysisSession({ access, guest, needsTermsReview }: {
           {skinAnalysisUsesWebView && <Button label={t(guest ? 'skinFlow.consent.choosePhoto' : 'skin.choosePhoto')}
             variant="secondary" onPress={() => { void choosePhoto(); }} />}
         </>}
+        {reportButton}
       </View>
       {skinAnalysisUsesWebView && <Text style={styles.help}>{t('skin.expoHelp')}</Text>}
     </ScrollView> : flow.phase === 'camera' ? null : flow.phase === 'analysis' ? <View style={styles.center}>
