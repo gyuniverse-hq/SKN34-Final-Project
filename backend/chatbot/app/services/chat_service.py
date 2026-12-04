@@ -10,6 +10,7 @@ from typing import Annotated, Protocol
 from uuid import UUID, uuid4
 
 from fastapi import Depends
+from pydantic import ValidationError
 
 from app.clients.catalog_client import CatalogClient, get_catalog_client
 from app.clients.llm_client import LlmClient, get_ar_llm_client, get_llm_client
@@ -32,6 +33,7 @@ from app.schemas.chat import (
     BeautyFilters,
     ChatRequest,
     ChatResponse,
+    ChatSessionState,
     GraphProduct,
     IngredientFilter,
     PendingClarification,
@@ -43,6 +45,7 @@ from app.schemas.supervisor import (
     IngredientPlanCondition,
     IntentDecision,
     ResolvedContext,
+    ScreenContext,
     SearchPlan,
     Sufficiency,
     SupervisorResult,
@@ -122,6 +125,46 @@ _RESTORED_PRICE = re.compile(
     r"(?:\b([1-6])|(첫|두|세|네|다섯|여섯))\s*번(?:째)?\s*(?:제품|상품)\s*(?:의\s*)?(?:가격|얼마)"
 )
 _KOREAN_ORDINALS = ("첫", "두", "세", "네", "다섯", "여섯")
+
+
+def _previous_ingredient_conditions(
+    state: ChatSessionState, product_id: str, shade_id: str
+) -> list[IngredientFilter]:
+    try:
+        previous = ChatResponse.model_validate(state.last_response)
+    except ValidationError:
+        return []
+    conditions = []
+    for result in previous.ingredient_results or []:
+        if (
+            result.product_id != product_id
+            or result.shade_id != shade_id
+            or not result.verified
+            or not result.evidence_id
+            or not result.source_version
+            or not result.option_id
+            or not any(
+                ref.get("productId") == product_id
+                and ref.get("shadeId") == shade_id
+                and ref.get("evidenceId") == result.evidence_id
+                and ref.get("sourceVersion") == result.source_version
+                for ref in state.evidence_refs
+            )
+        ):
+            continue
+        for condition in result.conditions:
+            if (
+                condition.product_id == product_id
+                and condition.shade_id == shade_id
+                and condition.option_id == result.option_id
+                and condition.evidence_id == result.evidence_id
+            ):
+                item = IngredientFilter(
+                    ingredient_name=condition.ingredient_name, operator=condition.operator
+                )
+                if item not in conditions:
+                    conditions.append(item)
+    return conditions if len(conditions) <= 6 else []
 
 
 def _restored_price_ordinal(request: ChatRequest, plan: SearchPlan) -> bool:
@@ -1731,6 +1774,109 @@ class ChatService:
             else await self._interpret_beauty(req, pending=active_pending)
         )
         slots = decision.slots
+        if (
+            g2_enabled
+            and state
+            and ref
+            and not old_pending
+            and slots.shade_reference == "alternate"
+            and slots.intent == "detail"
+            and slots.scope == "previous"
+            and not (
+                slots.shade_name
+                or slots.query
+                or slots.ordinal
+                or slots.selection
+                or slots.compare_ordinals
+                or slots.comparison_names
+                or slots.ingredient_conditions
+                or slots.ingredient_name
+                or slots.unsupported_conditions
+                or direct_comparison(req, slots)
+            )
+        ):
+            selected = state.context.selected_product_id
+            previous_shade = state.context.shade_selections.get(selected) if selected else None
+            same_focus = (
+                selected
+                and selected in state.context.candidate_ids
+                and incoming.chat_context.selected_product_id in (None, selected)
+                and incoming.chat_context.shade_selections.get(selected) in (None, previous_shade)
+                and (
+                    req.screen_context is None
+                    or (
+                        req.screen_context.product_id in (None, selected)
+                        and req.screen_context.shade_id in (None, previous_shade)
+                    )
+                )
+            )
+            conditions = (
+                _previous_ingredient_conditions(state, selected, previous_shade)
+                if same_focus and previous_shade
+                else []
+            )
+            try:
+                product = await self._catalog.get_product(selected) if conditions else None
+            except UpstreamError as exc:
+                raise ApiError(502, "Catalog validation failed", "upstream_error") from exc
+            choices = (
+                [shade for shade in product.shades if shade.id != previous_shade]
+                if product
+                and product.id == selected
+                and any(shade.id == previous_shade for shade in product.shades)
+                else []
+            )
+            if len(choices) == 1:
+                req.chat_context.selected_option_id = None
+                req.screen_context = ScreenContext(
+                    screen_id="product-detail", product_id=selected, shade_id=choices[0].id
+                )
+                slots.ingredient_lookup = True
+                slots.ingredient_conditions = [
+                    IngredientPlanCondition(ingredient_name=c.ingredient_name, operator=c.operator)
+                    for c in conditions
+                ]
+                decision.intent = "ingredient"
+            else:
+                if not choices:
+                    return ChatResponse(
+                        answer="성분을 다시 확인할 상품과 호수를 알려 주세요.",
+                        products=[],
+                        chat_context=state.context.model_copy(update={"session": ref}),
+                        result_type="clarification",
+                        session_status="unchanged",
+                    )
+                question = PendingClarification(
+                    id=uuid4(),
+                    missing_slot="shade",
+                    product_id=selected,
+                    result_set_id=state.result_set_id,
+                    created_request_id=request_id,
+                    created_state_version=state.state_version + 1,
+                    expires_at=state.expires_at,
+                    ingredient_conditions=conditions,
+                )
+                reply = ChatResponse(
+                    answer="확인할 다른 호수를 골라 주세요. "
+                    + ", ".join(s.name for s in choices[:6]),
+                    products=[],
+                    chat_context=state.context.model_copy(deep=True),
+                    result_type="clarification",
+                    pending_clarification=question,
+                )
+                return await self._store_session_reply(
+                    req,
+                    owner,
+                    repo,
+                    state,
+                    ref,
+                    reply,
+                    request_id,
+                    fingerprint,
+                    conversation_id,
+                    next_pending=question,
+                    renewed=False,
+                )
         if (
             req.recent_messages
             and ref is None

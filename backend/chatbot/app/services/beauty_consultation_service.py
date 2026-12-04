@@ -200,6 +200,10 @@ When lookProfile is provided, use it as context only. Set query to a product or 
 explicitly named by the user, using the user's exact wording. Never use a look title,
 style description or an inferred brand as query.
 shadeName: explicitly requested shade label only; never invent IDs or select a shade.
+For a follow-up asking to repeat the previous check for another shade of the same product,
+use detail, scope previous, shadeReference "alternate", with no shadeName or guessed
+ingredient conditions. A new product, an explicit shade label, a general question about
+colors, or a request changing the check is not this reference.
 compareOrdinals: exactly two explicitly referenced candidate numbers (1..6) for comparison.
 comparisonNames: exactly two product names explicitly written in the current request,
 copied as separate exact spans. Use intent detail and scope catalog, omit query, even for

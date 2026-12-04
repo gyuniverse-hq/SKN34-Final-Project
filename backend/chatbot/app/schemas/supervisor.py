@@ -88,6 +88,9 @@ class SearchPlan(SupervisorModel):
     persist_ingredient_conditions: bool = Field(default=False, strict=True)
     ingredient_conditions: list[IngredientPlanCondition] = Field(default_factory=list, max_length=6)
     shade_name: str | None = Field(default=None, min_length=1, max_length=128)
+    shade_reference: Literal["alternate"] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     compare_ordinals: list[int] = Field(default_factory=list, max_length=2)
     comparison_names: list[Annotated[str, Field(min_length=2, max_length=80)]] = Field(
         default_factory=list, max_length=2, exclude_if=lambda v: not v
