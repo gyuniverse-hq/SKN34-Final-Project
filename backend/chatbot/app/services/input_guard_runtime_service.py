@@ -35,12 +35,16 @@ def runtime_signature(settings):
         raise ValueError("Invalid Input Guard activation flag")
     if not enabled:
         return (False,)
+    adverse_status_receipt = getattr(settings, "input_guard_adverse_status_receipt_enabled", False)
+    if type(adverse_status_receipt) is not bool:
+        raise ValueError("Invalid adverse status receipt activation flag")
     return (
         True,
         getattr(settings, "input_guard_api_key", None),
         getattr(settings, "input_guard_provider_timeout_seconds", None),
         getattr(settings, "input_guard_inspection_seconds", None),
         getattr(settings, "input_guard_parent_seconds", None),
+        adverse_status_receipt,
     )
 
 
@@ -73,7 +77,7 @@ async def build_input_guard_gateway() -> InputGuardGateway | None:
         signature = runtime_signature(get_settings())
         if signature == (False,):
             return None
-        _, secret, provider, inspection, parent = signature
+        _, secret, provider, inspection, parent, adverse_status_receipt = signature
         if (
             secret is None
             or not len(secret)
@@ -90,7 +94,13 @@ async def build_input_guard_gateway() -> InputGuardGateway | None:
             raise ValueError("Input Guard parent must fit existing session retention")
         main, candidate = _contracts()
         client = create_input_guard_client(timeout_seconds=provider)
-        engine = InputGuardService(client, main, policy_version=POLICY_VERSION, contract_version=3)
+        engine = InputGuardService(
+            client,
+            main,
+            policy_version=POLICY_VERSION,
+            contract_version=3,
+            adverse_status_receipt_enabled=adverse_status_receipt,
+        )
         return InputGuardGateway(
             engine,
             candidate,

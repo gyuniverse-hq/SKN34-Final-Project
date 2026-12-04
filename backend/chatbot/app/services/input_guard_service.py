@@ -164,6 +164,7 @@ class GuardInspection:
     qualification: QualificationEvidence | None = None
     current_text_fingerprint: str | None = None
     dispatch: GuardDispatch | None = None
+    adverse_status_receipt_enabled: bool = False
 
     @property
     def questions(self) -> tuple[GuardQuestionResult, ...]:
@@ -523,7 +524,8 @@ def resolve_guard(
         raw = inspection.controls.safety_state_json
         answers = {q.name: q.choice for q in inspection.questions if q.status == "ANSWERED"}
         hint = (
-            inspection.qualification is not None
+            inspection.adverse_status_receipt_enabled
+            and inspection.qualification is not None
             and inspection.providers_complete
             and inspection.controls.context_verified
             and effective_hold
@@ -646,10 +648,12 @@ class InputGuardService:
         *,
         policy_version: str,
         contract_version: int = 1,
+        adverse_status_receipt_enabled: bool = False,
     ):
         self.client = client
         self._questions = validate_questions(questions, contract_version=contract_version)
         self.contract_version = contract_version
+        self.adverse_status_receipt_enabled = adverse_status_receipt_enabled
         self.question_version = sha256(
             json.dumps(
                 self._questions,
@@ -818,6 +822,7 @@ class InputGuardService:
             (perf_counter() - started) * 1000,
             self.contract_version,
             current_text_fingerprint=sha256(current_text.encode()).hexdigest(),
+            adverse_status_receipt_enabled=self.adverse_status_receipt_enabled,
         )
         review = None
         if reviewer is not None:

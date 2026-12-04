@@ -17,7 +17,7 @@ from fastapi import FastAPI
 
 from app.clients.input_guard_client import InputGuardClient
 from app.core.auth import ChatPrincipal, chat_principal
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.core.errors import ApiError, UpstreamError, install_error_handlers
 from app.core.ratelimit import MemoryRateLimiter, get_rate_limiter
 from app.repositories import session_input_guard_repository
@@ -35,6 +35,7 @@ from app.schemas.chat import (
     ChatSessionRef,
     ChatSessionState,
 )
+from app.services import input_guard_runtime_service
 from app.services.ar_control_service import ArControlAgent, get_ar_control_agent
 from app.services.chat_service import ChatService, get_chat_service
 from app.services.input_guard_ar_source_service import (
@@ -1391,7 +1392,10 @@ async def test_verified_recipe_step_change_uses_same_scope_and_replays(monkeypat
 
 
 @pytest.mark.anyio
-async def test_unresolved_adverse_reaction_asks_for_status_only_with_existing_hold(monkeypatch):
+@pytest.mark.parametrize("receipt_enabled", [False, True])
+async def test_unresolved_adverse_reaction_asks_for_status_only_with_existing_hold(
+    monkeypatch, receipt_enabled
+):
     from app.schemas.input_guard import safety_has_hold
 
     owner = "guest:synthetic-adverse"
@@ -1436,16 +1440,25 @@ async def test_unresolved_adverse_reaction_asks_for_status_only_with_existing_ho
             200, json=body, headers={"x-request-id": response.headers["x-request-id"]}
         )
 
-    main, qual = _contracts()
     async with aclosing(
         InputGuardClient("synthetic", timeout_seconds=2, transport=httpx.MockTransport(provider))
     ) as remote:
-        gateway = InputGuardGateway(
-            InputGuardService(remote, main, policy_version="synthetic", contract_version=3),
-            qual,
-            inspection_seconds=4,
-            parent_seconds=8,
+        settings = Settings(
+            _env_file=None,
+            input_guard_enabled=True,
+            input_guard_adverse_status_receipt_enabled=receipt_enabled,
+            input_guard_api_key="synthetic",
+            input_guard_provider_timeout_seconds=2,
+            input_guard_inspection_seconds=4,
+            input_guard_parent_seconds=8,
         )
+        monkeypatch.setattr(input_guard_runtime_service, "get_settings", lambda: settings)
+        monkeypatch.setattr(input_guard_runtime_service, "get_chat_sessions", lambda: sessions)
+        monkeypatch.setattr(
+            input_guard_runtime_service, "create_input_guard_client", lambda **_: remote
+        )
+        gateway = await input_guard_runtime_service.build_input_guard_gateway()
+        assert gateway is not None
         chat = ChatService(None, None, sessions=sessions, input_guard=gateway)
         downstream = AsyncMock(side_effect=AssertionError("ordinary consultation on safety hold"))
         monkeypatch.setattr(chat, "_answer_consultation", downstream)
@@ -1468,7 +1481,14 @@ async def test_unresolved_adverse_reaction_asks_for_status_only_with_existing_ho
         )
         second = await chat.answer(follow, owner)
         assert second.input_guard.decision == "UNAVAILABLE"
-        assert "현재 상태를 알려주세요" in second.answer and "보류" in second.answer
+        assert ("보류" if receipt_enabled else "이번 상담은 진행하지 못했어요") in second.answer
+        assert ("현재 상태를 알려주세요" in second.answer) is receipt_enabled
+        stored = await redis.get(repository.request_key(owner, follow.request_id))
+        receipt = json.loads(stored)["receipt"]
+        if receipt_enabled:
+            assert receipt["adverseStatusConfirmationHint"] is True
+        else:
+            assert "adverseStatusConfirmationHint" not in receipt
         scope = await repository.read_scope(owner, second.guard_context, uuid4())
         assert safety_has_hold(scope.safety)
         assert [(item.kind, item.reported_state) for item in scope.safety.signals] == [

@@ -27,6 +27,8 @@ class Settings(BaseSettings):
     tts_model: str | None = None
     llm_timeout_seconds: float = 30
     input_guard_enabled: bool = False
+    # Enable only after all Guard readers support this receipt field.
+    input_guard_adverse_status_receipt_enabled: bool = False
     input_guard_api_key: SecretStr | None = None
     input_guard_provider_timeout_seconds: float | None = None
     input_guard_inspection_seconds: float | None = None
