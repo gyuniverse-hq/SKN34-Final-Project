@@ -42,6 +42,7 @@ async function finishTestUtterance() {
   await act(async () => { jest.advanceTimersByTime(1300); });
 }
 jest.mock('expo-audio', () => ({
+  getRecordingPermissionsAsync: async () => ({ granted: false, canAskAgain: true }),
   requestRecordingPermissionsAsync: async () => ({ granted: true }),
   setAudioModeAsync: async () => {},
   RecordingPresets: { HIGH_QUALITY: { ios: {}, android: {} } },

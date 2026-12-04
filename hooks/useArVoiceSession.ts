@@ -1,3 +1,4 @@
+import { getArMicrophonePermission } from '@/lib/arMicrophonePermission';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiPostOwned, subscribeArIdentityChange, type ArRequestOwner } from '@/lib/api';
 import type { TranslationKey } from '@/lib/i18n';
@@ -12,7 +13,7 @@ type Phase = 'idle' | 'preparing' | 'recording' | 'thinking' | 'speaking';
 
 export function useArVoiceSession(active: boolean, screen: ControlScreen,
   send: (text: string, signal: AbortSignal, call: VoiceToolCall) => Promise<string | undefined>,
-  store = useMakeupStore) {
+  store = useMakeupStore, onPermissionPrompt?: (open: boolean) => void) {
   const [phase, setPhase] = useState<Phase>('idle');
   const [notice, setNotice] = useState<TranslationKey | null>(null);
   const [mounted, setMounted] = useState(false);
@@ -34,8 +35,7 @@ export function useArVoiceSession(active: boolean, screen: ControlScreen,
     session.current = run;
     setNotice(null); setPhase('preparing');
     try {
-      const { requestRecordingPermissionsAsync } = require('expo-audio') as typeof import('expo-audio');
-      const permission = await requestRecordingPermissionsAsync();
+      const permission = await getArMicrophonePermission(onPermissionPrompt);
       if (session.current !== run) return;
       if (!permission.granted) { stop(); setNotice('ar.voice.permission'); return; }
       setMounted(true);
