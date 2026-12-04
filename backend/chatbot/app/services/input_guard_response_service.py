@@ -7,6 +7,7 @@ from app.schemas.chat import ChatResponse
 from app.schemas.input_guard import parse_guard_receipt, parse_guard_safety_state
 from app.schemas.input_guard_support import pending_support
 from app.schemas.session_input_guard import InputGuardMarker
+from app.services.input_guard_qualification_service import FOLLOWUP_CONTEXT_QUESTION_VERSION
 from app.services.input_guard_service import GuardControlRejected
 
 _RESPONSE_TEXT = json.loads(
@@ -14,6 +15,29 @@ _RESPONSE_TEXT = json.loads(
         Path(__file__).resolve().parents[1] / "resources" / "input_guard_response_text.json"
     ).read_text(encoding="utf-8")
 )
+
+
+def _needs_reaction_status(receipt) -> bool:
+    # Use receipt evidence so the original response and same-request replay agree.
+    if receipt.question_version != FOLLOWUP_CONTEXT_QUESTION_VERSION:
+        return False
+    qualification = getattr(receipt, "qualification", None)
+    if qualification is None or any(value != "ANSWERED" for value in receipt.providers.values()):
+        return False
+    main = {q.name: q.choice for q in receipt.questions if q.status == "ANSWERED"}
+    if main.get("medical_category") != "adverse_reaction" or any(
+        main.get(name) == "applies" for name in ("medical_emergency", "self_harm_risk")
+    ):
+        return False
+    answers = {q.name: q.choice for q in qualification.answers if q.status == "ANSWERED"}
+    return (
+        answers.get("adverse_reaction_state") == "UNKNOWN"
+        and answers.get("adverse_reaction_followup") in {"EXISTING_EPISODE", "UNVERIFIED"}
+        and any(
+            kind == "adverse_reaction" and answers.get(f"episode_{index}_relation") == "RELATED"
+            for index, kind in enumerate(qualification.episode_kinds)
+        )
+    )
 
 
 def guard_response(
@@ -47,6 +71,8 @@ def guard_response(
             if kind is None:
                 raise GuardControlRejected("Safety response lacks its qualified support type")
             parts.append(text[kind])
+            if kind == "adverse_reaction" and _needs_reaction_status(receipt):
+                parts.append(text["clarify_safety"])
         answer = "\n\n".join(parts)
     elif receipt.decision == "BLOCK":
         answer = text["block"]
@@ -67,7 +93,9 @@ def guard_response(
                 and pending_support(parse_guard_safety_state(json.loads(safety_json)))
             )
         )
-        if getattr(receipt, "adverse_status_confirmation_hint", False):
+        if getattr(receipt, "adverse_status_confirmation_hint", False) or _needs_reaction_status(
+            receipt
+        ):
             answer = text["unavailable_held"] + "\n\n" + text["clarify_safety"]
         elif held:
             answer = text["unavailable_held"]

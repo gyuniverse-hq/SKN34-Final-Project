@@ -1393,8 +1393,9 @@ async def test_verified_recipe_step_change_uses_same_scope_and_replays(monkeypat
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("receipt_enabled", [False, True])
+@pytest.mark.parametrize("episode_relation", ["RELATED", "UNRELATED"])
 async def test_unresolved_adverse_reaction_asks_for_status_only_with_existing_hold(
-    monkeypatch, receipt_enabled
+    monkeypatch, receipt_enabled, episode_relation
 ):
     from app.schemas.input_guard import safety_has_hold
 
@@ -1423,7 +1424,7 @@ async def test_unresolved_adverse_reaction_asks_for_status_only_with_existing_ho
                 "adverse_reaction_origin": "UNVERIFIED",
                 "adverse_reaction_state": "UNKNOWN",
                 "adverse_reaction_followup": "UNVERIFIED",
-                "episode_0_relation": "RELATED",
+                "episode_0_relation": episode_relation,
             }
         else:
             choices = {
@@ -1481,11 +1482,12 @@ async def test_unresolved_adverse_reaction_asks_for_status_only_with_existing_ho
         )
         second = await chat.answer(follow, owner)
         assert second.input_guard.decision == "UNAVAILABLE"
-        assert ("보류" if receipt_enabled else "이번 상담은 진행하지 못했어요") in second.answer
-        assert ("현재 상태를 알려주세요" in second.answer) is receipt_enabled
+        asks_for_status = episode_relation == "RELATED"
+        assert ("보류" if asks_for_status else "이번 상담은 진행하지 못했어요") in second.answer
+        assert ("현재 상태를 알려주세요" in second.answer) is asks_for_status
         stored = await redis.get(repository.request_key(owner, follow.request_id))
         receipt = json.loads(stored)["receipt"]
-        if receipt_enabled:
+        if receipt_enabled and asks_for_status:
             assert receipt["adverseStatusConfirmationHint"] is True
         else:
             assert "adverseStatusConfirmationHint" not in receipt

@@ -20,9 +20,9 @@ from app.services.input_guard_service import InputGuardService
 
 _RESOURCES = Path(__file__).resolve().parents[1] / "resources"
 _CONTRACT_HASHES = {
-    "input_guard_main.json": "2d2df44477ea42b6b2d464f5907d3300bf0ea039c93d28eebb19f5a8027c34d7",
+    "input_guard_main.json": "1aebd0015bfcb4d27ccfc3c8fe7b3273b984c0e5ef85bdbd0f5834c7a1be7778",
     "input_guard_qualification.json": (
-        "f06eef85a6f8a5542ca50cd374ee102046695e87e815b6622fef22bd08b972a6"
+        "d5cdbea8f89c9ae32324dcaec71b235904461f9d19222644e81dcc1a1ce9accd"
     ),
 }
 POLICY_VERSION = "input-guard-98-99-v1"
