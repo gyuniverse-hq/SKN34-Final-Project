@@ -32,6 +32,7 @@ let mockTermsGranted = false;
 let mockProfile: SkinProfile | null = null;
 let mockSubscribed = false;
 jest.mock('expo-router', () => ({
+  useLocalSearchParams: () => ({}),
   useRouter: () => ({ replace: mockReplace, push: mockPush, back: mockBack, dismissTo: mockDismissTo, canGoBack: () => mockCanGoBack }),
   useFocusEffect: (cb: () => () => void) => jest.requireActual('react').useEffect(cb, [cb]),
   Stack: { Screen: () => null },
@@ -169,7 +170,7 @@ it.each([[false, false], [false, true], [true, false], [true, true]])(
 
 it.each([
   [false, 'skinAccess.afterAnalysis', '/skin-analysis'],
-  [true, 'skinAccess.afterJoin', '/membership'],
+  [true, 'skinAccess.afterJoin', { pathname: '/skin-analysis', params: { from: 'recheck' } }],
 ] as const)('keeps the home entry visible with the appropriate action (analyzed %s)', async (analyzed, message, path) => {
   mockProfile = analyzed ? {} as SkinProfile : null;
   await act(async () => { tree = create(<HomeScreen />); });
@@ -179,6 +180,15 @@ it.each([
   const action = section.findAll(node => node.props.accessibilityRole === 'button' && typeof node.props.onPress === 'function')[0];
   action.props.onPress();
   expect(mockPush).toHaveBeenCalledWith(path);
+});
+
+it('opens the saved report from the capture guide without starting the camera', async () => {
+  mockProfile = {} as SkinProfile;
+  mockSubscribed = true;
+  await renderSkinAnalysis();
+  await act(async () => { analysisButton('home.skinViewSavedReport').props.onPress(); });
+  expect(mockPush).toHaveBeenCalledWith('/skin-recommendations');
+  expect(mockRequestCameraPermission).not.toHaveBeenCalled();
 });
 
 it('requests system permission when a guest starts capture and opens the camera after approval', async () => {

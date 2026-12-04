@@ -87,13 +87,13 @@ export default function HomeScreen() {
           <SkinMatchSection
             title={skinMatch.visible && skinTypeLabel ? t('home.skinMatchTitle', { type: skinTypeLabel }) : t('skinAccess.homeTitle')}
             actionLabel={skinMatch.checking || skinMatch.failed ? undefined :
-              t(skinMatch.visible ? 'home.skinReanalyze' : skinMatch.needsSubscription ? 'skinAccess.viewMembership' : 'skinAccess.analyze')}
+              t(skinMatch.hasReport ? 'home.skinReanalyze' : skinMatch.needsSubscription ? 'skinAccess.viewMembership' : 'skinAccess.analyze')}
             availability={skinMatch.visible ? undefined : t(skinMatch.needsSubscription ? 'skinAccess.afterJoin' : 'skinAccess.afterAnalysis')}
             products={skinMatch.products.data?.slice(0, 8)}
             loading={skinMatch.checking || (skinMatch.visible && skinMatch.products.isPending)}
             error={skinMatch.failed || (skinMatch.visible && skinMatch.products.isError)}
             emptyMessage={t('home.skinMatchEmpty')}
-            onAction={() => router.push(skinMatch.needsSubscription ? '/membership' : '/skin-analysis')}
+            onAction={() => router.push(skinMatch.hasReport ? { pathname: '/skin-analysis', params: { from: 'recheck' } } : skinMatch.needsSubscription ? '/membership' : '/skin-analysis')}
             onRetry={() => skinMatch.failed ? skinMatch.retry() : skinMatch.products.refetch()}
             onPressProduct={openProduct} />
           <Text style={styles.disclaimer}>{t('home.disclaimer')}</Text>
