@@ -52,6 +52,7 @@ export function createSkinWebRun(): SkinWebRun {
 
 export interface SkinCameraProps extends ViewProps {
   active: boolean;
+  captureRequest: number;
   onCaptureState: (event: { nativeEvent: SkinCameraEvent }) => void;
 }
 

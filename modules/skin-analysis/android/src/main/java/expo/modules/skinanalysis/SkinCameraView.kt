@@ -31,6 +31,8 @@ class SkinCameraView(context: Context, appContext: AppContext) : ExpoView(contex
   private var detector: com.google.mlkit.vision.face.FaceDetector? = null
   private var active = false
   private var captured = false
+  private var lastCaptureRequest = 0
+  private var guidance = "loading"
   private val gate = CaptureGate()
   private var openedAt = 0L
 
@@ -48,6 +50,7 @@ class SkinCameraView(context: Context, appContext: AppContext) : ExpoView(contex
   override fun onDetachedFromWindow() { stop(); super.onDetachedFromWindow() }
 
   private fun emit(guidance: String, progress: Double = 0.0, id: String? = null) {
+    this.guidance = guidance
     onCaptureState(mapOf("guidance" to guidance, "progress" to progress, "captureId" to id))
   }
 
@@ -92,6 +95,14 @@ class SkinCameraView(context: Context, appContext: AppContext) : ExpoView(contex
     val readiness = gate.update(positions, SystemClock.elapsedRealtime())
     emit(readiness.guidance, readiness.progress)
     if (readiness.progress >= 1.0) capture()
+  }
+
+  fun requestCapture(request: Int) {
+    if (request <= lastCaptureRequest) return
+    lastCaptureRequest = request
+    if (active && !captured && guidance in setOf("hold", "distance", "center", "forehead", "straight")) {
+      capture()
+    }
   }
 
   private fun capture() {
