@@ -20,6 +20,10 @@ from app.schemas.payment import (
     ConfirmPaymentRequest,
     CreateOrderRequest,
     CreateOrderResponse,
+    OrderHistoryDetail,
+    OrderHistoryItem,
+    OrderHistoryLine,
+    OrderHistoryPage,
     OrderStatus,
     PaymentResult,
     PublicCheckout,
@@ -45,6 +49,7 @@ class OrderStore(Protocol):
         cart_recommendation_events: list[list[UUID]] | None = None,
     ) -> None: ...
     async def get(self, order_id: str, *, lock: bool = False) -> OrderRow | None: ...
+    async def list_for_user(self, user_id: str, *, limit: int, offset: int) -> list[OrderRow]: ...
     async def mark_paid(
         self, order: OrderRow, payment_key: str, *, ar_terms: str | None, skincare_feedback: bool
     ) -> None: ...
@@ -172,6 +177,57 @@ class PaymentService:
             order_name=order.order_name,
             amount=order.amount_krw,
             checkout_token=token,
+        )
+
+    @staticmethod
+    def _history_item(order: OrderRow) -> OrderHistoryItem:
+        return OrderHistoryItem(
+            orderId=order.id,
+            orderName=order.order_name,
+            amountKRW=order.amount_krw,
+            status=order.status,
+            createdAt=order.created_at,
+            paidAt=order.paid_at,
+        )
+
+    async def history(self, user_id: str, limit: int, offset: int) -> OrderHistoryPage:
+        orders = await self._orders.list_for_user(user_id, limit=limit + 1, offset=offset)
+        return OrderHistoryPage(
+            orders=[self._history_item(order) for order in orders[:limit]],
+            hasMore=len(orders) > limit,
+        )
+
+    async def history_detail(self, user_id: str, order_id: str) -> OrderHistoryDetail:
+        order = await self._orders.get(order_id)
+        if (
+            order is None
+            or order.user_id != user_id
+            or (
+                order.status not in {"paid", "preparing", "shipped", "delivered"}
+                and order.paid_at is None
+            )
+        ):
+            raise ApiError(404, "Order was not found", "not_found")
+        lines = []
+        for line in order.lines:
+            product = await self._catalog.get_product(line.product_id)
+            shade = (
+                next((shade for shade in product.shades if shade.id == line.shade_id), None)
+                if product
+                else None
+            )
+            lines.append(
+                OrderHistoryLine(
+                    productId=line.product_id,
+                    productName=(product.name_ko or product.name) if product else line.product_id,
+                    shadeId=line.shade_id,
+                    shadeName=shade.name if shade else line.shade_id,
+                    quantity=line.quantity,
+                    unitPriceKRW=line.unit_price_krw,
+                )
+            )
+        return OrderHistoryDetail(
+            **self._history_item(order).model_dump(by_alias=True), lines=lines
         )
 
     async def order_status(self, user_id: str, order_id: str) -> OrderStatus:

@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, selectinload
@@ -65,6 +65,22 @@ class OrderRepository:
         if lock:
             query = query.with_for_update().execution_options(populate_existing=True)
         return await self._session.scalar(query)
+
+    async def list_for_user(self, user_id: str, *, limit: int, offset: int) -> list[OrderRow]:
+        query = (
+            select(OrderRow)
+            .where(
+                OrderRow.user_id == user_id,
+                or_(
+                    OrderRow.status.in_(("paid", "preparing", "shipped", "delivered")),
+                    OrderRow.paid_at.is_not(None),
+                ),
+            )
+            .order_by(OrderRow.created_at.desc().nullslast(), OrderRow.id.desc())
+            .offset(offset)
+            .limit(limit)
+        )
+        return list((await self._session.scalars(query)).all())
 
     async def _attach_cart_recommendation_sources(self, order, visit_id, cart_events, terms):
         visit = CartRecommendationVisitRow
