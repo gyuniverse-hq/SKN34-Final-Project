@@ -256,6 +256,89 @@ async def test_option_usage_never_reranks_existing_profile_results(setup, monkey
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "scope,requires_memory", [("previous", False), ("catalog", False), ("previous", True)]
+)
+async def test_scoped_moisturizing_followup_preserves_unverified_requirements(
+    setup, monkeypatch, scope, requires_memory
+):
+    from app.schemas.chat import NativeProductRead
+    from app.schemas.supervisor import SearchPlan
+    from app.services.beauty_consultation_service import execute_beauty
+
+    service, _, _ = setup
+    first = await service.answer(request(), "user:a")
+    prior = first.chat_context
+    prior.scope_ids.append("outside-the-prior-candidates")
+    message = "그중 보습에 좋은 것만 골라줘" if scope == "previous" else "새로 보습 제품을 찾아줘"
+    followup = request(prior, message)
+    followup._previous_displayed_product_ids = tuple(prior.candidate_ids)
+    followup._native_product_read = NativeProductRead(
+        operation="search",
+        requires_memory=requires_memory,
+        unsupported_requirements=("Personal suitability remains unverified.",),
+    )
+    plan = SearchPlan(intent="refine", scope=scope, moisturizing=True)
+    catalog = service._catalog
+    search = catalog.search_options
+
+    async def search_without_moisturizing_evidence(payload):
+        data = (await search(payload)).model_dump(mode="json", by_alias=True)
+        data["items"][0]["checks"].append(
+            {"condition": "moisturizing", "verdict": "UNKNOWN", "reason": "unsupported_claim"}
+        )
+        return OptionSearchResponse.model_validate(data)
+
+    monkeypatch.setattr(catalog, "search_options", search_without_moisturizing_evidence)
+    if scope != "previous" or requires_memory:
+        with pytest.raises(ApiError) as error:
+            await execute_beauty(followup, plan, catalog)
+        assert error.value.code == "consultation_state_transition_required"
+        assert len(catalog.calls) == 1
+        return
+
+    result = await execute_beauty(followup, plan, catalog)
+    assert len(catalog.calls) == 2
+    query = catalog.calls[-1]
+    assert query.product_ids == prior.candidate_ids and query.option_scope == prior.option_scope
+    assert query.moisturizing
+    assert [item.group for item in result.option_search.items] == ["REFERENCE_ONLY"]
+    assert "보습이 확인된 제품은 없어요" in result.answer
+    assert "확인하지 못한 조건은 그대로" in result.answer
+    assert result._native_product_read == followup._native_product_read
+
+
+@pytest.mark.anyio
+async def test_session_checks_supported_moisturizing_with_unverified_plan_conditions(setup):
+    from app.schemas.chat import NativeProductRead
+
+    service, redis, repo = setup
+    first = await service.answer(request(), "user:a")
+    prior = first.chat_context
+    state = await repo.load("user:a", prior.session)
+    state.native_product_read = NativeProductRead(
+        operation="search",
+        unsupported_requirements=("Personal suitability remains unverified.",),
+    )
+    await redis.set(repo.key(prior.session.session_id), state.model_dump_json(), ex=600, nx=False)
+    service._llm.plan = {
+        "intent": "refine",
+        "scope": "previous",
+        "moisturizing": True,
+        "unsupportedConditions": ["Personal suitability remains unverified."],
+    }
+
+    result = await service.answer(request(prior, "그중 보습에 좋은 것만 골라줘"), "user:a")
+
+    assert len(service._catalog.calls) == 2
+    query = service._catalog.calls[-1]
+    assert query.product_ids == prior.candidate_ids and query.moisturizing
+    assert query.unsupported_conditions == ["Personal suitability remains unverified."]
+    assert result.option_search.items[0].group == "REFERENCE_ONLY"
+    assert "확인하지 못한 조건은 그대로" in result.answer
+
+
+@pytest.mark.anyio
 async def test_failure_does_not_commit_and_foreign_owner_cannot_search(setup):
     service, redis, _ = setup
     first = await service.answer(request(), "user:a")

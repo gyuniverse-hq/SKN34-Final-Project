@@ -62,6 +62,7 @@ from app.services.beauty_consultation_service import (
     _resolve_product_reference,
     _shade_label,
     abandons_ingredient_goal,
+    can_check_prior_moisturizing,
     direct_comparison,
     execute_beauty,
     interpret_beauty,
@@ -1937,7 +1938,7 @@ class ChatService:
                 ),
             )
         unsupported = g2_enabled and not general_only and _unsupported_g2_change(req.message, slots)
-        if unsupported:
+        if unsupported and not can_check_prior_moisturizing(req, slots):
             slots = decision.slots = SearchPlan(intent="general")
             model_turn = G1ModelTurn(
                 slots,

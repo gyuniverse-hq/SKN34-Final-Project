@@ -1268,6 +1268,23 @@ async def answer_beauty(req: ChatRequest, llm, catalog) -> ChatResponse | None:
     return await execute_beauty(req, await interpret_beauty(req, llm), catalog)
 
 
+def can_check_prior_moisturizing(req: ChatRequest, plan: SearchPlan) -> bool:
+    native = req._native_product_read
+    previous = req.chat_context
+    return (
+        native is not None
+        and native.operation == "search"
+        and bool(native.unsupported_requirements)
+        and not native.requires_memory
+        and plan.intent == "refine"
+        and plan.moisturizing is True
+        and previous is not None
+        and bool(previous.candidate_ids)
+        and set(previous.candidate_ids).issubset(req._previous_displayed_product_ids)
+        and _normalize_option_plan(req, plan).scope == "previous"
+    )
+
+
 async def execute_beauty(
     req: ChatRequest,
     plan: SearchPlan,
@@ -1517,6 +1534,13 @@ async def execute_beauty(
         )
     native_read = req._native_product_read
     if native_read is not None and plan.intent in {"search", "refine"}:
+        if g4_search and can_check_prior_moisturizing(req, plan):
+            effective_filters.option_search = True
+            response = await _option_search(req, plan, catalog, effective_filters)
+            response._native_product_read = native_read
+            if response.option_search is not None:
+                response.answer += " 이전 상담에서 확인하지 못한 조건은 그대로 남아 있어요."
+            return response
         if native_read.requires_memory or native_read.unsupported_requirements:
             raise ApiError(
                 409,
@@ -3331,6 +3355,16 @@ async def _option_search(req, plan, catalog, filters, *, candidate_scope=None, c
         answer = f"조건에 맞는 {label} 옵션을 찾았어요."
     elif filters.fragrance_free:
         answer = "확인한 후보 중 무향료로 확인된 제품은 없어요."
+    elif (
+        filters.moisturizing
+        and counts["REFERENCE_ONLY"]
+        and not any(
+            c.condition == "moisturizing" and c.verdict == "MATCH"
+            for i in result.items
+            for c in i.checks
+        )
+    ):
+        answer = "확인한 후보 중 보습이 확인된 제품은 없어요."
     elif registered_price_matches:
         answer = f"앱 등록 가격으로 예산에 맞는 {label}을 찾았어요."
     elif counts["REFERENCE_ONLY"]:
