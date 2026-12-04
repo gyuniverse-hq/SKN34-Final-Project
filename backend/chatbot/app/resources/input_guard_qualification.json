@@ -1,7 +1,7 @@
 {
   "contractVersion": 1,
-  "mainQuestionsSha256": "30a3101a670c335b38365bbbe5c40621c1ea4809d50efa0dc4f63a6b292857e4",
-  "mainQuestionVersion": "3fb4fc1ca90d00e25ab436e31415cd94d6d3186d7c7989dd8e720b2e2cb6a86e",
+  "mainQuestionsSha256": "2d2df44477ea42b6b2d464f5907d3300bf0ea039c93d28eebb19f5a8027c34d7",
+  "mainQuestionVersion": "8f50acfdda5adc9ce66489cba87f88cbcb1e76303c9378064f11692ed9db2905",
   "baseQuestions": [
     {
       "type": "choice",
