@@ -91,6 +91,7 @@ export default function MyScreen() {
         </MenuSection>
         <MenuSection title={t('my.library')}>
           <ListRow icon="heart-outline" label={t('my.saved')} onPress={() => router.push('/saved')} />
+          <ListRow icon="receipt-outline" label={t('orders.title')} onPress={() => router.push('/orders')} />
           <ListRow icon="list-outline" label={t('my.lists')} value={listCount ? String(listCount) : undefined} onPress={() => router.push('/lists')} />
         </MenuSection>
         <MenuSection title={t('my.tools')}>

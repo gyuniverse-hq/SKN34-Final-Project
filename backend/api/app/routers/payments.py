@@ -7,6 +7,8 @@ from app.schemas.payment import (
     ConfirmPaymentRequest,
     CreateOrderRequest,
     CreateOrderResponse,
+    OrderHistoryDetail,
+    OrderHistoryPage,
     OrderStatus,
     PaymentResult,
 )
@@ -34,6 +36,25 @@ async def create_order(
     service: PaymentService = Depends(get_payment_service),
 ) -> CreateOrderResponse:
     return await service.create_order(user.id, body)
+
+
+@api.get("/orders", response_model=OrderHistoryPage)
+async def order_history(
+    limit: int = Query(20, ge=1, le=50),
+    offset: int = Query(0, ge=0),
+    user: AuthUser = Depends(require_user),
+    service: PaymentService = Depends(get_payment_service),
+) -> OrderHistoryPage:
+    return await service.history(user.id, limit, offset)
+
+
+@api.get("/orders/{order_id}/detail", response_model=OrderHistoryDetail)
+async def order_history_detail(
+    order_id: str,
+    user: AuthUser = Depends(require_user),
+    service: PaymentService = Depends(get_payment_service),
+) -> OrderHistoryDetail:
+    return await service.history_detail(user.id, order_id)
 
 
 @api.get("/orders/{order_id}", response_model=OrderStatus)
