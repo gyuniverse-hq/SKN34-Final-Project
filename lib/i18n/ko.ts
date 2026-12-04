@@ -1088,7 +1088,10 @@ export const ko: Dictionary = {
   'signup.submit': '가입하기',
   'signup.haveAccount': '이미 계정이 있나요? 로그인',
   'signup.verifyTitle': '이메일을 확인해 주세요',
-  'signup.verifyBody': '{email}(으)로 보낸 코드를 입력해 주세요.',
+  'signup.verifyBody': '{email}로 전송된 인증 링크를 눌러 이메일을 인증한 뒤 로그인해 주세요.',
+  'signup.goToLogin': '로그인으로 이동',
+  'signup.resendEmail': '인증 메일 다시 받기',
+  'signup.emailResent': '인증 메일을 다시 보냈어요.',
 
   'reset.title': '비밀번호 재설정',
   'reset.body': '이메일을 입력하면 인증 코드를 보내 드려요.',

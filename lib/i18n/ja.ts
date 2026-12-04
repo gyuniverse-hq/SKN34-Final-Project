@@ -1088,7 +1088,10 @@ export const ja: Dictionary = {
   'signup.submit': '登録する',
   'signup.haveAccount': 'アカウントをお持ちですか？ログイン',
   'signup.verifyTitle': 'メールを確認してください',
-  'signup.verifyBody': '{email} に送信したコードを入力してください。',
+  'signup.verifyBody': '{email} に送信された認証リンクを開き、ログインしてください。',
+  'signup.goToLogin': 'ログインへ',
+  'signup.resendEmail': '認証メールを再送信',
+  'signup.emailResent': '認証メールを再送信しました。',
 
   'reset.title': 'パスワードの再設定',
   'reset.body': 'メールアドレスを入力すると認証コードをお送りします。',

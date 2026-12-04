@@ -11,14 +11,11 @@ import {
   isValidEmail,
   MIN_PASSWORD_LENGTH,
   newPasswordError,
-  resendSignupCode,
+  resendSignupEmail,
   signUpWithEmail,
-  verifySignupCode,
 } from '@/lib/auth';
 import { useI18n } from '@/lib/i18n';
 import { checkoutHref, loginHref, parseCheckoutSelection, parseLoginReturnTo } from '@/lib/routes';
-
-const MIN_CODE_LENGTH = 6;
 
 export default function SignupScreen() {
   const router = useRouter();
@@ -31,7 +28,6 @@ export default function SignupScreen() {
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
   const [consent, setConsent] = useState(NO_CONSENT);
-  const [code, setCode] = useState('');
   const [step, setStep] = useState<'form' | 'verify' | 'consent'>(params.verify && params.email ? 'verify' : 'form');
   const [verifiedUserId, setVerifiedUserId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -84,16 +80,10 @@ export default function SignupScreen() {
     });
   };
 
-  const submitCode = () =>
-    run(async () => {
-      const userId = await verifySignupCode(address, code.trim());
-      await finish(userId);
-    });
-
   const resend = () =>
     run(async () => {
-      await resendSignupCode(address);
-      setInfo(t('auth.codeResent'));
+      await resendSignupEmail(address);
+      setInfo(t('signup.emailResent'));
     });
 
   if (step === 'consent') {
@@ -109,19 +99,10 @@ export default function SignupScreen() {
     return (
       <AuthScreen title={t('signup.verifyTitle')} subtitle={t('signup.verifyBody', { email: address })}>
         <View style={authStyles.form}>
-          <AuthInput
-            value={code}
-            onChangeText={(v) => setCode(v.replace(/\D/g, ''))}
-            placeholder={t('auth.code')}
-            keyboardType="number-pad"
-            autoComplete="one-time-code"
-            textContentType="oneTimeCode"
-            maxLength={10}
-          />
           <FormMessage tone="error" text={error} />
           <FormMessage tone="info" text={info} />
-          <Button label={t('auth.verify')} onPress={submitCode} loading={busy} disabled={code.length < MIN_CODE_LENGTH} />
-          <Button label={t('auth.resendCode')} variant="ghost" onPress={resend} disabled={busy} />
+          <Button label={t('signup.goToLogin')} onPress={() => router.replace(loginHref(returnTo, selection))} disabled={busy} />
+          <Button label={t('signup.resendEmail')} variant="ghost" onPress={resend} disabled={busy} />
         </View>
       </AuthScreen>
     );

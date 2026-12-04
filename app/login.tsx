@@ -7,7 +7,7 @@ import {
   authErrorCode,
   authErrorMessageKey,
   isAuthConfigured,
-  resendSignupCode,
+  resendSignupEmail,
   signInWithEmail,
   signInWithGoogle,
 } from '@/lib/auth';
@@ -43,7 +43,7 @@ export default function LoginScreen() {
       finishLogin();
     } catch (e) {
       if (authErrorCode(e) === 'email_not_confirmed') {
-        await resendSignupCode(address).catch(() => {});
+        await resendSignupEmail(address).catch(() => {});
         router.replace(signupHref({ returnTo: destination, verifyEmail: address, selection }));
         return;
       }

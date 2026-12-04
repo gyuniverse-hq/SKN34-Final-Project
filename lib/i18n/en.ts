@@ -1047,7 +1047,10 @@ export const en = {
   'signup.submit': 'Sign up',
   'signup.haveAccount': 'Already have an account? Log in',
   'signup.verifyTitle': 'Check your email',
-  'signup.verifyBody': 'Enter the code we sent to {email}.',
+  'signup.verifyBody': 'Open the verification link sent to {email}, then sign in.',
+  'signup.goToLogin': 'Go to sign in',
+  'signup.resendEmail': 'Resend verification email',
+  'signup.emailResent': 'We sent another verification email.',
 
   'reset.title': 'Reset password',
   'reset.body': 'Enter your email and we will send you a code.',
