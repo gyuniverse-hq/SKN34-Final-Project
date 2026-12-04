@@ -305,6 +305,13 @@ class RecentChatMessage(ArModel):
         return self
 
 
+class IngredientClarificationDraft(ArModel):
+    """Server-validated input for a shade question before the session version is allocated."""
+
+    product_id: ArIdentifier
+    ingredient_conditions: list[IngredientFilter] = Field(min_length=1, max_length=6)
+
+
 class PendingClarification(ArModel):
     id: UUID
     missing_slot: Literal["product", "shade"]
@@ -694,6 +701,7 @@ class ChatIngredientResult(CatalogIngredients):
 
 
 class ChatResponse(ApiModel):
+    _ingredient_clarification_draft: IngredientClarificationDraft | None = PrivateAttr(default=None)
     _caution_evidence: object | None = PrivateAttr(default=None)
     _caution_execution: object | None = PrivateAttr(default=None)
     guard_context: SessionGuardRef | None = Field(default=None, exclude_if=lambda v: v is None)

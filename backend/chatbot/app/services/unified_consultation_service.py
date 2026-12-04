@@ -12,7 +12,13 @@ from pydantic import TypeAdapter, ValidationError
 from app.core.config import get_settings
 from app.core.errors import ApiError
 from app.core.request_budget import BudgetExceeded, BudgetSnapshot, RequestBudget
-from app.schemas.chat import BeautyFilters, ChatRequest, ChatResponse, NativeProductRead
+from app.schemas.chat import (
+    BeautyFilters,
+    ChatRequest,
+    ChatResponse,
+    IngredientClarificationDraft,
+    NativeProductRead,
+)
 from app.schemas.consultation_execution import (
     ExecutionAuthority,
     MemorySelection,
@@ -26,6 +32,7 @@ from app.schemas.consultation_request import (
     SemanticProposal,
     TaskDelta,
     UnresolvedRequirement,
+    ValidatedTaskSpec,
     normalize_condition_value,
 )
 from app.schemas.consultation_task import ConsultationTaskRequest, ProductRequirement, TaskBinding
@@ -1539,6 +1546,42 @@ class UnifiedConsultationService:
                             unsupported_requirements=tuple(
                                 r.text for r in product_task.unresolved_requirements
                             ),
+                        )
+            if (
+                request._g7_execution is None
+                and pending is None
+                and len(tasks) == len(results) == 1
+            ):
+                record = next(iter(results.values())).result
+                if record.capability == "product" and record.operation == "ingredient_check":
+                    spec = ValidatedTaskSpec.model_validate(record.inputs["task"])
+                    references = [
+                        ref.entity.product_id
+                        for ref in spec.references
+                        if ref.entity.kind == "product"
+                    ]
+                    missing = [
+                        r.product_id
+                        for r in response.ingredient_results or ()
+                        if r.reason == "shade_required" and r.shade_id is None
+                    ]
+                    conditions = next(
+                        (
+                            c.value
+                            for c in spec.effective_conditions
+                            if c.field == "ingredient_conditions"
+                        ),
+                        None,
+                    )
+                    if (
+                        len(missing) == 1
+                        and references == missing
+                        and conditions
+                        and response.chat_context is not None
+                        and response.chat_context.selected_product_id == missing[0]
+                    ):
+                        response._ingredient_clarification_draft = IngredientClarificationDraft(
+                            product_id=missing[0], ingredient_conditions=conditions
                         )
             self._event(packet, "complete", outcome="executed")
             return retain_state(response, decision, tuple(results.values()))

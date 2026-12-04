@@ -1823,6 +1823,121 @@ async def test_protected_routes_keep_existing_owner_without_entering_unified(
     legacy.assert_awaited_once()
 
 
+@pytest.mark.parametrize("storage_failure", [False, True])
+async def test_first_shade_requirement_commits_and_replays_guarded_question(
+    monkeypatch, storage_failure
+):
+    from contextlib import aclosing
+
+    import httpx
+
+    from app.clients.input_guard_client import InputGuardClient
+    from app.repositories.chat_session_repository import ChatSessionRepository
+    from app.repositories.session_input_guard_repository import SessionInputGuardRepository
+    from app.services.input_guard_gateway_service import InputGuardGateway
+    from app.services.input_guard_runtime_service import _contracts
+    from app.services.input_guard_service import InputGuardService
+    from tests.test_chat_sessions import RedisDouble
+    from tests.test_input_guard_unified_wiring import GuardPipeline, scripted_provider
+
+    redis = RedisDouble()
+    monkeypatch.setattr(redis, "pipeline", lambda transaction=True: GuardPipeline(redis))
+    sessions = ChatSessionRepository(redis)
+    if storage_failure:
+        monkeypatch.setattr(
+            sessions,
+            "prepare_commit",
+            AsyncMock(
+                side_effect=ApiError(503, "Synthetic storage failure", "chat_session_unavailable")
+            ),
+        )
+    context = BeautyContext(
+        issued_at=1,
+        filters=BeautyFilters(),
+        candidate_ids=["a"],
+        scope_ids=["a"],
+        selected_product_id="a",
+    )
+    catalog = AsyncMock()
+    catalog.get_product.return_value = product("a", 12000)
+    model = SemanticModel(
+        proposed(
+            task(
+                "product",
+                "ingredient_check",
+                "T1",
+                references=(ref(),),
+                conditions=(
+                    condition(
+                        "ingredient_conditions",
+                        [{"ingredient_name": "향료", "operator": "includes"}],
+                    ),
+                ),
+            )
+        )
+    )
+    connected_service, _, _ = connected(
+        model,
+        sessions=sessions,
+        runtime=SpecialistRuntime(catalog=catalog),
+        state=CanonicalRequestState(**selected_product("a")),
+        contexts={"T1": NativeReadContext(product=context)},
+    )
+    events = []
+    main, auxiliary = _contracts()
+    transport = httpx.MockTransport(scripted_provider(events))
+    async with aclosing(
+        InputGuardClient("synthetic", timeout_seconds=3, transport=transport)
+    ) as provider:
+        gateway = InputGuardGateway(
+            InputGuardService(provider, main, policy_version="synthetic", contract_version=3),
+            auxiliary,
+            inspection_seconds=5,
+            parent_seconds=10,
+        )
+        service = ChatService(
+            None,
+            None,
+            catalog=catalog,
+            sessions=sessions,
+            unified=connected_service._unified,
+            input_guard=gateway,
+        )
+        guard_ref = await SessionInputGuardRepository(redis).create_scope(OWNER)
+        initial = request(
+            request_type="beauty_consultation",
+            guard_context=guard_ref,
+            screen_context={"screenId": "product-detail", "productId": "a"},
+        )
+        if storage_failure:
+            with pytest.raises(ApiError) as failed:
+                await service.answer(initial, OWNER)
+            assert failed.value.code == "chat_session_unavailable"
+            with pytest.raises(ApiError) as replay:
+                await service.answer(initial, OWNER)
+            assert replay.value.code == "guard_request_in_progress"
+        else:
+            response = await service.answer(initial, OWNER)
+            assert response.input_guard.decision == "ALLOW"
+            assert response.ingredient_results[0].reason == "shade_required"
+            pending = response.pending_clarification
+            assert pending is not None
+            stored = await sessions.load(OWNER, response.chat_context.session)
+            assert stored.pending_clarification == pending
+            assert pending.created_request_id == initial.request_id
+            assert pending.result_set_id == stored.result_set_id
+            assert pending.created_state_version == stored.state_version
+            assert pending.expires_at == stored.expires_at
+            assert pending.product_id == "a" and pending.missing_slot == "shade"
+            assert [(c.ingredient_name, c.operator) for c in pending.ingredient_conditions] == [
+                ("향료", "includes")
+            ]
+            assert await service.answer(initial, OWNER) == response
+        assert events == ["main", "moderation", "qualification"]
+        assert len(model.calls) == 1
+        catalog.get_ingredients.assert_not_awaited()
+
+
 async def test_u_s04_01_pending_question_survives_topic_change_and_resumes_exactly(monkeypatch):
     monkeypatch.setattr(get_settings(), "g1_supervisor_enabled", True)
     monkeypatch.setattr("app.services.chat_service.legacy_owner_access", access)

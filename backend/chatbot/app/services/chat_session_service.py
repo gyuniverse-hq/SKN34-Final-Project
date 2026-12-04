@@ -14,7 +14,13 @@ from app.repositories.session_input_guard_repository import (
     SessionGuardReservation,
     SessionInputGuardRepository,
 )
-from app.schemas.chat import ChatRequest, ChatResponse, ChatSessionRef, ChatSessionState
+from app.schemas.chat import (
+    ChatRequest,
+    ChatResponse,
+    ChatSessionRef,
+    ChatSessionState,
+    PendingClarification,
+)
 from app.schemas.session_input_guard import InputGuardMarker, SessionGuardNormalCommit
 from app.schemas.supervisor import ConditionCheck
 from app.services.beauty_consultation_service import TEXT
@@ -193,6 +199,20 @@ async def store_session_reply(
         state_version=state.state_version + 1 if state else 1,
         expires_at=created + repo.ttl_seconds if renewed else state.expires_at,
     )
+    draft = response._ingredient_clarification_draft
+    response._ingredient_clarification_draft = None
+    if draft is not None and next_pending is None and ctx.selected_product_id == draft.product_id:
+        next_pending = PendingClarification(
+            id=uuid4(),
+            missing_slot="shade",
+            product_id=draft.product_id,
+            result_set_id=session_ref.result_set_id,
+            created_request_id=request_id,
+            created_state_version=session_ref.state_version,
+            expires_at=session_ref.expires_at,
+            ingredient_conditions=draft.ingredient_conditions,
+        )
+        response.pending_clarification = next_pending
     ctx.session = session_ref
     response.session_status = "stored"
     canonical = ctx.model_copy(deep=True, update={"session": None})
