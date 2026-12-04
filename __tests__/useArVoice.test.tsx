@@ -31,6 +31,7 @@ jest.mock('expo-file-system', () => ({ Paths: { cache: 'file:///cache' }, File: 
   async arrayBuffer() { return new ArrayBuffer(8); }
 } }));
 jest.mock('expo-audio', () => ({
+  getRecordingPermissionsAsync: async () => ({ granted: false, canAskAgain: true }),
   requestRecordingPermissionsAsync: () => mockPermission(),
   setAudioModeAsync: async () => {},
   createAudioPlayer: () => ({

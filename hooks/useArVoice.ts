@@ -1,3 +1,4 @@
+import { getArMicrophonePermission } from '@/lib/arMicrophonePermission';
 import { useEffect, useRef, useState } from 'react';
 import { Platform } from 'react-native';
 import { uuid } from 'expo';
@@ -188,6 +189,7 @@ export function useArVoice(
   active: boolean,
   onTranscript: (text: string, signal: AbortSignal, onPainted?: () => void) => Promise<string | undefined>,
   getKeywords: () => readonly string[],
+  onPermissionPrompt?: (open: boolean) => void,
 ) {
   const { language } = useI18n();
   const available = Platform.OS === 'ios' || Platform.OS === 'android';
@@ -281,7 +283,7 @@ export function useArVoice(
       const audio: Audio = require('expo-audio');
       await stopSpeech();
       if (signal.aborted) return;
-      const permission = await audio.requestRecordingPermissionsAsync();
+      const permission = await getArMicrophonePermission(onPermissionPrompt);
       if (signal.aborted) return;
       if (!permission.granted) { setNotice('ar.voice.permission'); return; }
       while (!signal.aborted) {

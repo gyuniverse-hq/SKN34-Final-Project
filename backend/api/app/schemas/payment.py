@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
@@ -55,3 +56,30 @@ class PublicCheckout(BaseModel):
     order_name: str
     amount: int
     checkout_token: str
+
+
+class OrderHistoryLine(BaseModel):
+    product_id: str = Field(alias="productId")
+    product_name: str = Field(alias="productName")
+    shade_id: str | None = Field(alias="shadeId")
+    shade_name: str | None = Field(alias="shadeName")
+    quantity: int
+    unit_price_krw: int = Field(alias="unitPriceKRW")
+
+
+class OrderHistoryItem(BaseModel):
+    order_id: str = Field(alias="orderId")
+    order_name: str = Field(alias="orderName")
+    amount_krw: int = Field(alias="amountKRW")
+    status: str
+    created_at: datetime | None = Field(alias="createdAt")
+    paid_at: datetime | None = Field(alias="paidAt")
+
+
+class OrderHistoryPage(BaseModel):
+    orders: list[OrderHistoryItem]
+    has_more: bool = Field(alias="hasMore")
+
+
+class OrderHistoryDetail(OrderHistoryItem):
+    lines: list[OrderHistoryLine]

@@ -140,6 +140,7 @@ const BLUSH_INTENSITY_MIN = 0.15;
 
 function useCameraActive(store: typeof useMakeupStore) {
   const [focused, setFocused] = useState(false);
+  const [permissionPrompt, setPermissionPrompt] = useState(false);
   const [appState, setAppState] = useState(AppState.currentState);
   useFocusEffect(
     useCallback(() => {
@@ -159,7 +160,7 @@ function useCameraActive(store: typeof useMakeupStore) {
     return () => sub.remove();
   }, []);
   // The iOS microphone permission sheet briefly sets the app to inactive.
-  return { cameraActive: focused && appState === 'active', voiceActive: focused && appState !== 'background' };
+  return { cameraActive: focused && appState === 'active', voiceActive: focused && (permissionPrompt || appState !== 'background'), setPermissionPrompt };
 }
 
 /** `/ar?productId&shadeId&compare=1`: opened from home, a look, or a product ("Try in AR"). */
@@ -189,7 +190,7 @@ function ArTryOn({ routeProductId, routeShadeId, fromVideo, lookMode, comparePar
   const cameraConsent = cameraChoice.member ? cameraChoice.granted : guestCameraConsent;
   const setCameraConsent = useSettingsStore((s) => s.setCameraConsent);
   const [permission, requestPermission] = useCameraPermissions();
-  const { cameraActive, voiceActive } = useCameraActive(useArMakeupStore);
+  const { cameraActive, voiceActive, setPermissionPrompt } = useCameraActive(useArMakeupStore);
   const routeSelection = useArRouteSelection(routeProductId, routeShadeId);
   const routeZone = routeSelection.product.data?.makeupZone ?? undefined;
   const [status, setStatus] = useState<ArStatus>('loading');
@@ -1043,12 +1044,12 @@ function ArTryOn({ routeProductId, routeShadeId, fromVideo, lookMode, comparePar
     const recommendationPalette = conversationContent?.kind === 'recommendations' ? recentRecommendations?.items : undefined;
     return arVoiceKeywords(tryOnProducts, recommendationPalette ?? controlSwatches, recommendationPalette ? 0 : center,
       [zoneSelection, careSelection, ...Object.values(selections)]);
-  });
+  }, setPermissionPrompt);
   const integratedVoice = useArVoiceSession(voiceEnabled && useIntegratedVoice && recordedVoice.available, control, (text, signal, call) => {
     // The development-only audio comparison session sends a tool call without a user transcript.
     setHasTranscript(false);
     return arCommand.send(text, signal, call);
-  }, useArMakeupStore);
+  }, useArMakeupStore, setPermissionPrompt);
   const voice = useIntegratedVoice ? { ...recordedVoice, ...integratedVoice } : recordedVoice;
   const keyboardVisible = __DEV__ && (testKeyboard || !voice.available);
   const inConversation = voice.phase !== 'idle';

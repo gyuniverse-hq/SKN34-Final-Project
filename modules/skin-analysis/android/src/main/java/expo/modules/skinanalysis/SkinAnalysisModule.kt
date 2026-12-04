@@ -39,6 +39,7 @@ class SkinAnalysisModule : Module() {
     View(SkinCameraView::class) {
       Events("onCaptureState")
       Prop("active") { view: SkinCameraView, active: Boolean -> view.setActive(active) }
+      Prop("captureRequest") { view: SkinCameraView, request: Int -> view.requestCapture(request) }
     }
     AsyncFunction("cancelAsync") { SkinWork.cancel() }
     AsyncFunction("analyzeAsync") { captureId: String, promise: Promise ->

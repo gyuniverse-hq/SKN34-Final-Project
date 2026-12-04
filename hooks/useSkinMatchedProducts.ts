@@ -13,5 +13,5 @@ export function useSkinMatchedProducts() {
   const checking = loading || (profile !== null && !access.ready && !access.error);
   const needsSubscription = !access.subscribed && (profile !== null || access.trialUsed);
   const retry = () => { reload(); void access.retry(); };
-  return { visible, checking, failed: loadFailed || (profile !== null && access.error), needsSubscription, concerns, products, retry };
+  return { hasReport: !loading && !loadFailed && profile !== null, visible, checking, failed: loadFailed || (profile !== null && access.error), needsSubscription, concerns, products, retry };
 }

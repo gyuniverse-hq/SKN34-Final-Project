@@ -93,3 +93,54 @@ def test_fulfillment_keeps_mobile_payment_success_contract(stored_status):
     response = TestClient(app).get("/api/payments/orders/order-1")
     assert response.status_code == 200
     assert response.json() == {"orderId": "order-1", "status": "paid"}
+
+
+def test_order_history_is_scoped_to_owner_and_hides_payment_credentials():
+    from datetime import UTC, datetime
+
+    now = datetime.now(UTC)
+    order = SimpleNamespace(
+        id="order-1",
+        user_id="owner",
+        order_name="Lip",
+        amount_krw=12900,
+        status="paid",
+        created_at=now,
+        paid_at=now,
+        payment_key="sensitive-key",
+        lines=[SimpleNamespace(product_id="p1", shade_id="s1", quantity=2, unit_price_krw=6450)],
+    )
+
+    class Orders:
+        async def list_for_user(self, user_id, *, limit, offset):
+            return [order] if user_id == "owner" and offset == 0 else []
+
+        async def get(self, order_id):
+            return order if order_id == order.id else None
+
+    class Catalog:
+        async def get_product(self, product_id):
+            return SimpleNamespace(
+                name_ko="립", name="Lip", shades=[SimpleNamespace(id="s1", name="핑크")]
+            )
+
+    app = create_app()
+    app.dependency_overrides[get_payment_service] = lambda: PaymentService(
+        Orders(), Catalog(), None, None
+    )
+    app.dependency_overrides[require_user] = lambda: AuthUser(id="owner", email=None)
+    client = TestClient(app)
+    listing = client.get("/api/payments/orders").json()
+    assert [item["orderId"] for item in listing["orders"]] == ["order-1"]
+    detail = client.get("/api/payments/orders/order-1/detail")
+    assert detail.status_code == 200
+    assert detail.json()["lines"][0]["shadeName"] == "핑크"
+    assert detail.json()["lines"][0]["quantity"] == 2
+    assert "sensitive-key" not in detail.text
+    app.dependency_overrides[require_user] = lambda: AuthUser(id="other", email=None)
+    assert client.get("/api/payments/orders").json()["orders"] == []
+    assert client.get("/api/payments/orders/order-1/detail").status_code == 404
+    app.dependency_overrides[require_user] = lambda: AuthUser(id="owner", email=None)
+    order.status = "pending"
+    order.paid_at = None
+    assert client.get("/api/payments/orders/order-1/detail").status_code == 404
