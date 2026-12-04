@@ -91,7 +91,7 @@ jest.mock('@/lib/queries', () => ({
 jest.mock('@/lib/api', () => ({ apiPostOwned: jest.fn(), subscribeArIdentityChange: () => () => {} }));
 import { apiPostOwned } from '@/lib/api';
 import { useRouter } from 'expo-router';
-import { Alert, AppState, StyleSheet, Text, TextInput, type ViewStyle } from 'react-native';
+import { Alert, AppState, BackHandler, StyleSheet, Text, TextInput, type ViewStyle } from 'react-native';
 const post = jest.mocked(apiPostOwned);
 let screen: renderer.ReactTestRenderer;
 let serial = 0;
@@ -157,6 +157,30 @@ beforeEach(async () => {
   await act(async () => { face().props.onStatus('tracking'); });
 });
 afterEach(async () => { await act(async () => { screen.unmount(); }); });
+
+it('closes the wheel itself on system back and allows it to reopen', async () => {
+  const handlers: Parameters<typeof BackHandler.addEventListener>[1][] = [];
+  const addListener = jest.spyOn(BackHandler, 'addEventListener').mockImplementation((_event, handler) => {
+    handlers.push(handler);
+    return { remove: () => { const index = handlers.indexOf(handler); if (index >= 0) handlers.splice(index, 1); } };
+  });
+  try {
+    await act(async () => { screen.unmount(); screen = renderer.create(<ArTryOnScreen />); });
+    const hub = () => screen.root.findByProps({ accessibilityLabel: 'ar.arc.zones' });
+    await act(async () => { hub().props.onAccessibilityAction(); });
+    expect(hub().props.accessibilityState.expanded).toBe(true);
+    await act(async () => {
+      for (const handler of [...handlers].reverse()) if (handler({ type: 'hardwareBackPress', timeStamp: 0 })) break;
+      await new Promise(resolve => setTimeout(resolve, 300));
+    });
+    expect(hub().props.accessibilityState.expanded).toBe(false);
+    expect(screen.root.findAllByProps({ testID: 'ar-zone-fan' })).toHaveLength(0);
+    await act(async () => { hub().props.onAccessibilityAction(); });
+    expect(hub().props.accessibilityState.expanded).toBe(true);
+  } finally {
+    addListener.mockRestore();
+  }
+});
 
 it.each([0, 1, 50, 100])('keeps real catalog selection while proposing and rendering %s percent', async (percent) => {
   const before = useMakeupStore.getState().makeup.lip!;

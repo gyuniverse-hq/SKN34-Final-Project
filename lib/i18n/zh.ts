@@ -1087,7 +1087,10 @@ export const zh: Dictionary = {
   'signup.submit': '注册',
   'signup.haveAccount': '已有账号？登录',
   'signup.verifyTitle': '请查收邮件',
-  'signup.verifyBody': '请输入发送到 {email} 的验证码。',
+  'signup.verifyBody': '请点击发送至 {email} 的验证链接，完成验证后登录。',
+  'signup.goToLogin': '前往登录',
+  'signup.resendEmail': '重新发送验证邮件',
+  'signup.emailResent': '验证邮件已重新发送。',
 
   'reset.title': '重置密码',
   'reset.body': '输入邮箱后，我们会向你发送验证码。',

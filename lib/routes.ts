@@ -192,7 +192,7 @@ export function loginHref(returnTo?: LoginReturnTo, selection?: CheckoutSelectio
   return { pathname: '/login', params: compact({ returnTo, ...(returnTo === 'checkout' ? selection : undefined) }) } as Href;
 }
 
-/** `verifyEmail` opens the code step for an account that signed up but never confirmed. */
+/** `verifyEmail` opens the email confirmation step for an account that signed up but never confirmed. */
 export function signupHref(options: { returnTo?: LoginReturnTo; verifyEmail?: string; selection?: CheckoutSelection } = {}): Href {
   return {
     pathname: '/signup',
