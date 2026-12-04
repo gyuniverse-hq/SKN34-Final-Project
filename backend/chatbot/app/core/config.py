@@ -26,6 +26,13 @@ class Settings(BaseSettings):
     stt_model: str | None = None
     tts_model: str | None = None
     llm_timeout_seconds: float = 30
+    input_guard_enabled: bool = False
+    # Enable only after all Guard readers support this receipt field.
+    input_guard_adverse_status_receipt_enabled: bool = False
+    input_guard_api_key: SecretStr | None = None
+    input_guard_provider_timeout_seconds: float | None = None
+    input_guard_inspection_seconds: float | None = None
+    input_guard_parent_seconds: float | None = None
     langfuse_public_key: str | None = None
     langfuse_secret_key: SecretStr | None = None
     langfuse_base_url: str = "https://cloud.langfuse.com"

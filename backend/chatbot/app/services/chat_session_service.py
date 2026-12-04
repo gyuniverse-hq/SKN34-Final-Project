@@ -10,9 +10,22 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from app.core.config import get_settings
 from app.core.errors import ApiError
 from app.repositories.owner_deletion_repository import legacy_owner_access
-from app.schemas.chat import ChatRequest, ChatResponse, ChatSessionRef, ChatSessionState
+from app.repositories.session_input_guard_repository import (
+    SessionGuardReservation,
+    SessionInputGuardRepository,
+)
+from app.schemas.chat import (
+    ChatRequest,
+    ChatResponse,
+    ChatSessionRef,
+    ChatSessionState,
+    PendingClarification,
+)
+from app.schemas.session_input_guard import InputGuardMarker, SessionGuardNormalCommit
 from app.schemas.supervisor import ConditionCheck
 from app.services.beauty_consultation_service import TEXT
+from app.services.chat_session_preflight_service import ChatSessionPreflight
+from app.services.session_input_guard_service import session_source_policy_fingerprint
 
 
 @dataclass(frozen=True)
@@ -48,8 +61,9 @@ async def load_session_scope(
         raise ApiError(401, "Chat principal required", "chat_session_owner_required")
     owner_id = owner.removeprefix("user:") if owner.startswith("user:") else None
     ref = incoming.chat_context.session if incoming.chat_context else None
+    original = incoming._input_guard_original or incoming
     fingerprint = sha256(
-        json.dumps(incoming.model_dump(mode="json"), sort_keys=True, separators=(",", ":")).encode()
+        json.dumps(original.model_dump(mode="json"), sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
     request_id = incoming.request_id or uuid5(
         NAMESPACE_URL, f"{owner}:{ref.session_id if ref else 'bootstrap'}:{fingerprint}"
@@ -113,6 +127,10 @@ async def load_session_scope(
                     "consultation_state_transition_required",
                 )
             if state.last_request_id == request_id:
+                if incoming._input_guard_pending is not None:
+                    raise ApiError(
+                        409, "Guard replay requires its receipt", "guard_request_conflict"
+                    )
                 if state.last_fingerprint != fingerprint:
                     raise ApiError(409, "Request ID content changed", "chat_request_conflict")
                 return LoadedSession(
@@ -131,6 +149,22 @@ async def load_session_scope(
                 if state.native_product_read
                 else None
             )
+    commit = incoming._input_guard_pending
+    if commit is not None:
+        source = ChatSessionPreflight(
+            owner,
+            conversation_id,
+            request_id,
+            fingerprint,
+            ref,
+            state,
+            load_error,
+        )
+        if (
+            not isinstance(commit, SessionGuardNormalCommit)
+            or commit.session_source_fingerprint != source.snapshot_fingerprint
+        ):
+            raise ApiError(409, "Guard session source changed", "guard_request_conflict")
     return LoadedSession(state, ref, request_id, fingerprint, conversation_id, load_error)
 
 
@@ -165,6 +199,20 @@ async def store_session_reply(
         state_version=state.state_version + 1 if state else 1,
         expires_at=created + repo.ttl_seconds if renewed else state.expires_at,
     )
+    draft = response._ingredient_clarification_draft
+    response._ingredient_clarification_draft = None
+    if draft is not None and next_pending is None and ctx.selected_product_id == draft.product_id:
+        next_pending = PendingClarification(
+            id=uuid4(),
+            missing_slot="shade",
+            product_id=draft.product_id,
+            result_set_id=session_ref.result_set_id,
+            created_request_id=request_id,
+            created_state_version=session_ref.state_version,
+            expires_at=session_ref.expires_at,
+            ingredient_conditions=draft.ingredient_conditions,
+        )
+        response.pending_clarification = next_pending
     ctx.session = session_ref
     response.session_status = "stored"
     canonical = ctx.model_copy(deep=True, update={"session": None})
@@ -206,6 +254,32 @@ async def store_session_reply(
         last_supervisor=response.supervisor,
         last_tool_result=response.tool_result,
     )
+    commit = req._input_guard_pending
+    if commit is not None:
+        if (
+            not isinstance(commit, SessionGuardNormalCommit)
+            or commit.action != "ALLOW"
+            or commit.source_policy_fingerprint != session_source_policy_fingerprint()
+        ):
+            raise ApiError(409, "Guard source changed", "guard_request_conflict")
+        async with owner_access(owner_id, conversation_id=conversation_id):
+            completed = await SessionInputGuardRepository(
+                repo.client,
+                repo.ttl_seconds,
+            ).complete_normal(
+                SessionGuardReservation(commit.reference, commit.request),
+                repo,
+                snapshot,
+                state.state_version if state else None,
+                action=commit.action,
+                contract_version=commit.contract_version,
+                expected_safety_fingerprint=commit.safety_fingerprint,
+                safety_mutation=commit.safety_mutation,
+                execution=commit.execution,
+            )
+        response.guard_context = completed.reference
+        response.input_guard = InputGuardMarker(decision=commit.action, context_eligible=True)
+        return response
     try:
         async with owner_access(owner_id, conversation_id=conversation_id):
             await repo.commit(snapshot, state.state_version if state else None)

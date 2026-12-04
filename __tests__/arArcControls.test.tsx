@@ -267,6 +267,22 @@ describe('category wheel', () => {
     await act(async () => { jest.advanceTimersByTime(400); });
     expect(select).toHaveBeenCalledTimes(1);
   });
+  it('uses the hub page position after layout moves before selecting a sector', async () => {
+    const select = jest.fn();
+    let hubPageY = 468;
+    let screen!: renderer.ReactTestRenderer;
+    await act(async () => {
+      screen = renderer.create(<ArZoneWheel {...props} onSelect={select} />);
+    });
+    const hub = screen.root.findByProps({ accessibilityLabel: 'areas' });
+    hub.instance.measure = (callback: (...args: number[]) => void) => callback(0, 0, 64, 64, 168, hubPageY);
+    await act(async () => { hub.props.onResponderGrant(event(200, 500)); hub.props.onResponderRelease(event(200, 500)); });
+    hubPageY = 502;
+    const fan = screen.root.findByProps({ testID: 'ar-zone-fan' });
+    await act(async () => { fan.props.onResponderGrant(event(160, 450)); fan.props.onResponderRelease(event(160, 450)); });
+    expect(select).toHaveBeenCalledWith('blush');
+    await act(async () => { screen.unmount(); });
+  });
   it('selects the hovered sector on hold-drag-release and cancels interrupted gestures', async () => {
     const select = jest.fn();
     let screen!: renderer.ReactTestRenderer;
@@ -287,6 +303,7 @@ describe('category wheel', () => {
     let screen!: renderer.ReactTestRenderer;
     await act(async () => { screen = renderer.create(<ArZoneWheel {...props} onSelect={select} onOpenChange={expanded} />); });
     const hub = () => screen.root.findByProps({ accessibilityLabel: 'areas' });
+    hub().instance.measure = (callback: (...args: number[]) => void) => callback(0, 0, 64, 64, 168, 468);
     await act(async () => { hub().props.onResponderGrant(event(200, 500)); hub().props.onResponderRelease(event(200, 500)); });
     expect(expanded).toHaveBeenLastCalledWith(true);
     const fan = screen.root.findByProps({ testID: 'ar-zone-fan' });

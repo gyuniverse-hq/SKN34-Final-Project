@@ -27,7 +27,7 @@ const mockMemorySettingsRefresh = jest.fn();
 const mockMemoryConfirm = jest.fn();
 const mockMemoryUpdate = jest.fn();
 const mockMemoryRemove = jest.fn();
-const mockUseChat = jest.fn(() => ({ mutateAsync: mockMutateAsync, isPending: false }));
+const mockUseChat = jest.fn(() => ({ mutateAsync: mockMutateAsync, isPending: false, guardEnabled: false }));
 const mockProductsByIds = jest.fn();
 const mockPush = jest.fn();
 const mockRefetch = jest.fn();
@@ -114,7 +114,7 @@ beforeEach(async () => {
   mockMemoryConfirm.mockReset();
   mockMemoryUpdate.mockReset();
   mockMemoryRemove.mockReset();
-  mockUseChat.mockReturnValue({ mutateAsync: mockMutateAsync, isPending: false });
+  mockUseChat.mockReturnValue({ mutateAsync: mockMutateAsync, isPending: false, guardEnabled: false });
   mockProductsByIds.mockReset().mockReturnValue({ data: [], isPending: false, isError: false, refetch: mockRefetch });
   mockPush.mockReset();
   mockRefetch.mockReset();
@@ -124,6 +124,65 @@ beforeEach(async () => {
   mockScreenFocused = false;
   mockLanguage = 'ko';
   mockDictionary = undefined;
+});
+
+it('pins a preissued Guard reference to the screen retry snapshot before the first response is lost', async () => {
+  mockUseChat.mockReturnValue({ mutateAsync: mockMutateAsync, isPending: false, guardEnabled: true });
+  const ref = { sessionId: 'guard-scope', sessionToken: 's'.repeat(40), version: 0,
+    expiresAt: Math.floor(Date.now()/1000)+300 };
+  mockMutateAsync.mockImplementationOnce(async (args) => {
+    expect(args.onGuardContext(ref)).toBe(true);
+    throw new ApiError('lost response', 0, 'network');
+  }).mockResolvedValueOnce({ answer: '재전송 안전 안내', products: [], guardContext: { ...ref, version: 1 },
+    inputGuard: { decision: 'SAFETY_GUIDE', contextEligible: false } });
+  const view = await renderScreen();
+  await act(async () => view.root.findByType(TextInput).props.onChangeText('합성 질문'));
+  await act(async () => view.root.findByProps({ accessibilityLabel: 'chat.ui.send' }).props.onPress());
+  await act(async () => buttonWithText(view.root, 'chat.ui.retry').props.onPress());
+  const [first, retry] = mockMutateAsync.mock.calls.map(([args]) => args);
+  expect(first.guardContext).toBeUndefined();
+  expect(retry.guardContext).toEqual(ref);
+  expect(retry.requestId).toBe(first.requestId);
+  await act(async () => view.unmount());
+});
+
+it('sends a Guard replacement while the prior answer is pending and discards the cancelled turn', async () => {
+  mockUseChat.mockReturnValue({ mutateAsync: mockMutateAsync, isPending: false, guardEnabled: true });
+  const ref = { sessionId: 'guard-scope', sessionToken: 's'.repeat(40), version: 0,
+    expiresAt: Math.floor(Date.now() / 1000) + 300 };
+  const replaceRequest = jest.spyOn(chatApi, 'apiRequestGuardReplacement')
+    .mockResolvedValue({ status: 'pending' });
+  let cancel!: (error: ApiError) => void;
+  mockMutateAsync.mockImplementationOnce(async (args) => {
+    expect(args.onGuardContext(ref)).toBe(true);
+    return new Promise((_, reject) => { cancel = reject; });
+  }).mockResolvedValueOnce({ answer: '치크 추천 결과', products: [], guardContext: { ...ref, version: 1 },
+    inputGuard: { decision: 'ALLOW', contextEligible: true } });
+  const view = await renderScreen();
+  const input = () => view.root.findByType(TextInput);
+  const send = () => view.root.findByProps({ accessibilityLabel: 'chat.ui.send' }).props.onPress();
+  await act(async () => input().props.onChangeText('립 제품 추천해줘'));
+  await act(async () => send());
+  expect(input().props.editable).toBe(true);
+  await act(async () => input().props.onChangeText('아니, 치크로 바꿔줘'));
+  await act(async () => send());
+  const [first] = mockMutateAsync.mock.calls;
+  expect(replaceRequest).toHaveBeenCalledWith(first[0].requestId, expect.any(String), ref, null);
+  expect(mockMutateAsync).toHaveBeenCalledTimes(1);
+  await act(async () => cancel(new ApiError('cancelled', 503, 'consultation_cancelled')));
+  expect(mockMutateAsync).toHaveBeenCalledTimes(2);
+  const second = mockMutateAsync.mock.calls[1][0];
+  expect(second).toMatchObject({
+    message: '아니, 치크로 바꿔줘', guardContext: ref,
+    guardReplacement: { previousRequestId: first[0].requestId, previousText: '립 제품 추천해줘' },
+  });
+  expect(second.requestId).not.toBe(first[0].requestId);
+  expect(second.requestId).toBe(replaceRequest.mock.calls[0][1]);
+  const output = JSON.stringify(view.toJSON());
+  expect(output).toContain('치크 추천 결과');
+  expect(output).not.toContain('립 제품 추천해줘');
+  await act(async () => view.unmount());
+  replaceRequest.mockRestore();
 });
 
 it('shows the server memory candidate and saves it only after confirmation', async () => {
@@ -1026,6 +1085,31 @@ describe('server session recovery', () => {
     await send(view, '첫 번째 상품 다시 확인');
     expect(mockMutateAsync.mock.calls[2][0].chatContext.session).toEqual(context.session);
     expect(mockMutateAsync.mock.calls[2][0].clarificationId).toBeUndefined();
+    await act(async () => view.unmount());
+  });
+
+  it('keeps a guarded recommendation after an unprocessed condition change', async () => {
+    mockUseChat.mockReturnValue({ mutateAsync: mockMutateAsync, isPending: false, guardEnabled: true });
+    const guard = { sessionId: 'guard-scope', sessionToken: 's'.repeat(40), version: 1, expiresAt: 9999999999 };
+    mockMutateAsync.mockResolvedValueOnce({
+      answer: '이전 후보', products: [], chatContext: context, guardContext: guard,
+      inputGuard: { decision: 'ALLOW', contextEligible: true },
+    }).mockRejectedValueOnce(new ApiError('Conditions require revalidation', 409, 'consultation_state_transition_required'))
+      .mockResolvedValueOnce({
+        answer: '조건을 다시 확인했어요', products: [], guardContext: { ...guard, version: 2 },
+        inputGuard: { decision: 'ALLOW', contextEligible: true },
+      });
+    const view = await renderScreen();
+    await send(view, '파운데이션 추천해줘');
+    await send(view, '그중 보습에 좋은 것만 골라줘');
+    expect(texts(view)).toContain('chat.session.conditionsConflict');
+    expect(texts(view)).not.toContain('chat.ui.retry');
+    await send(view, '그중 가격이 낮은 걸 골라줘');
+    const next = mockMutateAsync.mock.calls[2][0];
+    expect(next.chatContext.session).toEqual(context.session);
+    expect(next.chatContext.candidateIds).toEqual(context.candidateIds);
+    expect(next.guardContext).toEqual(guard);
+    expect(next.requestId).not.toBe(mockMutateAsync.mock.calls[1][0].requestId);
     await act(async () => view.unmount());
   });
 

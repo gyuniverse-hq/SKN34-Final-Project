@@ -121,6 +121,224 @@ async def test_model_tool_session_replay_and_authoritative_option_scope(setup):
 
 
 @pytest.mark.anyio
+async def test_ascending_price_uses_only_previous_verified_options(setup, monkeypatch):
+    import time
+
+    from app.schemas.catalog import IngredientSelection, OptionPrice
+    from app.schemas.chat import BeautyContext, BeautyFilters
+    from app.schemas.supervisor import SearchPlan
+    from app.services.beauty_consultation_service import execute_beauty
+
+    service, _, _ = setup
+    catalog = service._catalog
+    fixture = await catalog.search_options(OptionSearchRequest(category="lip", maxPriceKRW=10000))
+    item = fixture.items[0]
+    labels = ("high", "unpriced", "low")
+    items = [
+        item.model_copy(
+            update={
+                "product_id": pid,
+                "option_id": f"option-{pid}",
+                "group": "ELIGIBLE",
+                "checks": [item.checks[0]],
+                "price": OptionPrice(
+                    requested_basis="collected_snapshot",
+                    observed_basis="collected_snapshot",
+                    amountKRW=amount,
+                    observed_at="2026-11-01T00:00:00Z",
+                    checked_at="2026-11-17T00:00:00Z",
+                    source_ref="test://catalog",
+                    source_version="sample",
+                )
+                if amount is not None
+                else None,
+            }
+        )
+        for pid, amount in zip(labels, (15000, None, 8000), strict=True)
+    ]
+    products = [fixture.products[0].model_copy(update={"id": pid}) for pid in labels]
+    refs = [
+        IngredientSelection(product_id=i.product_id, shade_id=i.shade_id, option_id=i.option_id)
+        for i in items
+    ]
+    prior = BeautyContext(
+        issued_at=int(time.time()),
+        filters=BeautyFilters(category="lip", option_search=True, price_basis="collected_snapshot"),
+        candidate_ids=list(labels),
+        option_scope=refs,
+    )
+
+    async def search_options(query):
+        assert query.option_scope == refs
+        assert query.include_option_prices and query.max_price_krw is None
+        assert query.price_basis == prior.filters.price_basis
+        return fixture.model_copy(update={"items": items, "products": products})
+
+    monkeypatch.setattr(catalog, "search_options", search_options)
+    answer = await execute_beauty(
+        request(message="가격 낮은 순으로 보여줘").model_copy(update={"chat_context": prior}),
+        SearchPlan(intent="detail", scope="previous", selection="price_ascending"),
+        catalog,
+    )
+    assert [p.id for p in answer.products] == ["low", "high", "unpriced"]
+    assert answer.chat_context.candidate_ids == ["low", "high", "unpriced"]
+    assert answer.chat_context.filters == prior.filters
+    assert "가격순 비교에서 제외" in answer.answer
+
+
+@pytest.mark.anyio
+async def test_option_usage_preserves_the_prior_scope_and_states_evidence_limits(setup):
+    from app.schemas.catalog import IngredientSelection
+
+    service, redis, repo = setup
+    first = await service.answer(request(message="현재 만원 이하 립 옵션 찾아줘"), "user:a")
+    prior = first.chat_context
+    original_state = await repo.load("user:a", prior.session)
+    original_state.context.candidate_ids.append("b")
+    original_state.context.option_scope.append(
+        IngredientSelection(product_id="b", shade_id="b-03", option_id="reference-option")
+    )
+    await redis.set(
+        repo.key(prior.session.session_id), original_state.model_dump_json(), ex=600, nx=False
+    )
+    service._llm.plan = {"intent": "detail", "scope": "previous", "selection": "option_usage"}
+    next_request = request(prior, "지성이 쓰기엔 유분감이 강해?")
+    answer = await service.answer(next_request, "user:a")
+
+    query = service._catalog.calls[-1]
+    assert len(service._catalog.calls) == 2
+    assert query.product_ids == prior.candidate_ids and query.option_scope == prior.option_scope
+    assert query.max_price_krw == prior.filters.max_price_krw
+    assert query.price_basis == prior.filters.price_basis
+    assert not query.include_option_prices and query.texture is None
+    assert answer.chat_context.filters == prior.filters
+    assert [p.id for p in answer.products] == prior.candidate_ids
+    assert answer.chat_context.candidate_ids == original_state.context.candidate_ids
+    assert "유분감이나 사용감을 판단하기 어려워요" in answer.answer
+    assert answer.chat_context.session.result_set_id == prior.session.result_set_id
+    assert answer.chat_context.session.state_version == prior.session.state_version + 1
+    stored = await repo.load("user:a", answer.chat_context.session)
+    assert stored.context.option_scope == original_state.context.option_scope
+    assert (await service.answer(next_request, "user:a")).model_dump() == answer.model_dump()
+    assert len(service._catalog.calls) == 2
+
+
+@pytest.mark.anyio
+async def test_option_usage_never_reranks_existing_profile_results(setup, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.schemas.supervisor import SearchPlan
+    from app.services.beauty_consultation_service import execute_beauty
+    from tests.test_chat_session_service import profile_read
+
+    service, _, _ = setup
+    first = await service.answer(request(), "user:a")
+    prior = first.chat_context
+    followup = request(prior, "지성이 쓰기엔 유분감이 강해?")
+    followup._native_product_read = profile_read(requires_memory=True)
+    followup._previous_displayed_product_ids = tuple(p.id for p in first.products)
+    ranked = AsyncMock(side_effect=AssertionError("Read-only question must not rerank options"))
+    monkeypatch.setattr(
+        "app.services.beauty_consultation_service._recommend_with_skin_type", ranked
+    )
+    answer = await execute_beauty(
+        followup,
+        SearchPlan(intent="detail", scope="previous", selection="option_usage"),
+        service._catalog,
+    )
+
+    assert len(service._catalog.calls) == 2
+    query = service._catalog.calls[-1]
+    assert query.option_scope == prior.option_scope and query.query == prior.filters.query
+    assert answer.chat_context.candidate_ids == prior.candidate_ids
+    assert "사용감을 판단하기 어려워요" in answer.answer
+    ranked.assert_not_awaited()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "scope,requires_memory", [("previous", False), ("catalog", False), ("previous", True)]
+)
+async def test_scoped_moisturizing_followup_preserves_unverified_requirements(
+    setup, monkeypatch, scope, requires_memory
+):
+    from app.schemas.chat import NativeProductRead
+    from app.schemas.supervisor import SearchPlan
+    from app.services.beauty_consultation_service import execute_beauty
+
+    service, _, _ = setup
+    first = await service.answer(request(), "user:a")
+    prior = first.chat_context
+    prior.scope_ids.append("outside-the-prior-candidates")
+    message = "그중 보습에 좋은 것만 골라줘" if scope == "previous" else "새로 보습 제품을 찾아줘"
+    followup = request(prior, message)
+    followup._previous_displayed_product_ids = tuple(prior.candidate_ids)
+    followup._native_product_read = NativeProductRead(
+        operation="search",
+        requires_memory=requires_memory,
+        unsupported_requirements=("Personal suitability remains unverified.",),
+    )
+    plan = SearchPlan(intent="refine", scope=scope, moisturizing=True)
+    catalog = service._catalog
+    search = catalog.search_options
+
+    async def search_without_moisturizing_evidence(payload):
+        data = (await search(payload)).model_dump(mode="json", by_alias=True)
+        data["items"][0]["checks"].append(
+            {"condition": "moisturizing", "verdict": "UNKNOWN", "reason": "unsupported_claim"}
+        )
+        return OptionSearchResponse.model_validate(data)
+
+    monkeypatch.setattr(catalog, "search_options", search_without_moisturizing_evidence)
+    if scope != "previous" or requires_memory:
+        with pytest.raises(ApiError) as error:
+            await execute_beauty(followup, plan, catalog)
+        assert error.value.code == "consultation_state_transition_required"
+        assert len(catalog.calls) == 1
+        return
+
+    result = await execute_beauty(followup, plan, catalog)
+    assert len(catalog.calls) == 2
+    query = catalog.calls[-1]
+    assert query.product_ids == prior.candidate_ids and query.option_scope == prior.option_scope
+    assert query.moisturizing
+    assert [item.group for item in result.option_search.items] == ["REFERENCE_ONLY"]
+    assert "보습이 확인된 제품은 없어요" in result.answer
+    assert "확인하지 못한 조건은 그대로" in result.answer
+    assert result._native_product_read == followup._native_product_read
+
+
+@pytest.mark.anyio
+async def test_session_checks_supported_moisturizing_with_unverified_plan_conditions(setup):
+    from app.schemas.chat import NativeProductRead
+
+    service, redis, repo = setup
+    first = await service.answer(request(), "user:a")
+    prior = first.chat_context
+    state = await repo.load("user:a", prior.session)
+    state.native_product_read = NativeProductRead(
+        operation="search",
+        unsupported_requirements=("Personal suitability remains unverified.",),
+    )
+    await redis.set(repo.key(prior.session.session_id), state.model_dump_json(), ex=600, nx=False)
+    service._llm.plan = {
+        "intent": "refine",
+        "scope": "previous",
+        "moisturizing": True,
+        "unsupportedConditions": ["Personal suitability remains unverified."],
+    }
+
+    result = await service.answer(request(prior, "그중 보습에 좋은 것만 골라줘"), "user:a")
+
+    assert len(service._catalog.calls) == 2
+    query = service._catalog.calls[-1]
+    assert query.product_ids == prior.candidate_ids and query.moisturizing
+    assert query.unsupported_conditions == ["Personal suitability remains unverified."]
+    assert result.option_search.items[0].group == "REFERENCE_ONLY"
+    assert "확인하지 못한 조건은 그대로" in result.answer
+
+
+@pytest.mark.anyio
 async def test_failure_does_not_commit_and_foreign_owner_cannot_search(setup):
     service, redis, _ = setup
     first = await service.answer(request(), "user:a")
@@ -267,32 +485,48 @@ async def test_catalog_http_valid_result_has_no_raw_ingredient_text(monkeypatch)
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("missing_proof", [False, True])
-async def test_presence_proof_is_retained_and_missing_proof_rejected(monkeypatch, missing_proof):
+@pytest.mark.parametrize(
+    ("operator", "reason", "verdict"),
+    [
+        ("includes", "ingredient_present", "MATCH"),
+        ("includes", "ingredient_absent_registered_list", "NOT_MATCH"),
+        ("excludes", "ingredient_absent_registered_list", "MATCH"),
+    ],
+)
+@pytest.mark.parametrize("mutation", [None, "missing_proof", "reversed_verdict"])
+async def test_ingredient_proof_and_verdict_are_verified(
+    monkeypatch, operator, reason, verdict, mutation
+):
     req = OptionSearchRequest(
         category="lip",
         maxPriceKRW=10000,
-        ingredient_conditions=[{"ingredient_name": "Panthenol", "operator": "includes"}],
+        ingredient_conditions=[{"ingredient_name": "Panthenol", "operator": operator}],
     )
     payload = (await OptionCatalog().search_options(req)).model_dump(mode="json", by_alias=True)
-    payload["items"][0]["checks"].append(
-        {
-            "condition": "ingredient",
-            "ingredientName": "Panthenol",
-            "operator": "includes",
-            "verdict": "MATCH",
-            "reason": "ingredient_present",
-            "evidenceId": "synthetic-proof",
-            "sourceVersion": "synthetic-v1",
-            "sourceRef": "fixture://only",
-            "observedAt": "2026-11-01T00:00:00Z",
-            "reviewStatus": "verified",
-            "ingredientCoverage": "partial",
-            "normalizationStatus": "unverified",
-        }
-    )
-    if missing_proof:
-        payload["items"][0]["checks"][-1].pop("sourceRef")
+    check = {
+        "condition": "ingredient",
+        "ingredientName": "Panthenol",
+        "operator": operator,
+        "verdict": verdict,
+        "reason": reason,
+        "evidenceId": "synthetic-proof",
+        "sourceVersion": "synthetic-v1",
+        "sourceRef": "fixture://only",
+        "observedAt": "2026-11-01T00:00:00Z",
+        "reviewStatus": "verified",
+        "ingredientCoverage": "partial",
+        "normalizationStatus": "unverified",
+    }
+    if mutation == "missing_proof":
+        check.pop("sourceRef")
+    if mutation == "reversed_verdict":
+        check["verdict"] = "NOT_MATCH" if verdict == "MATCH" else "MATCH"
+    item = payload["items"][0]
+    item["checks"].append(check)
+    if check["verdict"] == "NOT_MATCH":
+        item["group"] = "EXCLUDED"
+        payload["products"] = []
+        payload["excludedCount"] = 1
     original = httpx.AsyncClient
     monkeypatch.setattr(
         httpx,
@@ -302,13 +536,21 @@ async def test_presence_proof_is_retained_and_missing_proof_rejected(monkeypatch
         ),
     )
     client = CatalogClient("http://catalog.test")
-    if missing_proof:
-        with pytest.raises(UpstreamError):
+    if mutation:
+        with pytest.raises(UpstreamError) as error:
             await client.search_options(req)
+        expected = {
+            "missing_proof": "Missing ingredient review or observation",
+            "reversed_verdict": "Ingredient predicate mismatch",
+        }
+        assert str(error.value.__cause__) == expected[mutation]
     else:
         result = await client.search_options(req)
-        assert result.items[0].checks[-1].ingredient_coverage == "partial"
-        assert result.items[0].checks[-1].observed_at is not None
+        proven = result.items[0].checks[-1]
+        assert proven.reason == reason
+        assert proven.verdict == verdict
+        assert proven.ingredient_coverage == "partial"
+        assert proven.observed_at is not None
 
 
 @pytest.mark.anyio

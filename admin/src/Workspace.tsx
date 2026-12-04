@@ -6,6 +6,7 @@ const Orders = lazy(() => import("./pages/Commerce").then(({ Orders }) => ({ def
 const Products = lazy(() => import("./pages/Commerce").then(({ Products }) => ({ default: Products })));
 const AuditLog = lazy(() => import("./pages/Commerce").then(({ AuditLog }) => ({ default: AuditLog })));
 const Evaluations = lazy(() => import("./pages/Evaluations").then(({ Evaluations }) => ({ default: Evaluations })));
+const SkinEvaluations = lazy(() => import("./pages/SkinEvaluations"));
 const Recommendations = lazy(() => import("./pages/Ops").then(({ OpsRecommendationsPage }) => ({ default: OpsRecommendationsPage })));
 const Chatbot = lazy(() => import("./pages/Ops").then(({ OpsChatbotPage }) => ({ default: OpsChatbotPage })));
 const System = lazy(() => import("./pages/Ops").then(({ OpsSystemPage }) => ({ default: OpsSystemPage })));
@@ -17,7 +18,7 @@ const LookCatalog = lazy(() => import("./pages/LookCatalog"));
 const navigation = [
   { label: "운영 홈", links: [["", "대시보드"]] },
   { label: "쇼핑 운영", links: [["orders", "주문 관리"], ["products", "상품 관리"]] },
-  { label: "품질 관리", links: [["evaluations", "AR 평가"]] },
+  { label: "품질 관리", links: [["evaluations", "AR 평가"], ["ops/skin-evaluations", "피부 분석 모델 평가"]] },
   { label: "운영 상태", links: [["ops/recommendations", "추천 집계"], ["ops/chatbot", "챗봇 운영"], ["ops/system", "시스템"]] },
 ];
 
@@ -93,6 +94,7 @@ export function AdminWorkspace({ staff, basePath = "", shopPath, onSignOut }: {
               <Route path="orders/*" element={<Orders staff={staff} />} />
               <Route path="products/*" element={<Products staff={staff} />} />
               <Route path="evaluations" element={<Evaluations canScore={staff.role === "admin"} />} />
+              <Route path="ops/skin-evaluations" element={<SkinEvaluations />} />
               <Route path="ops/recommendations" element={<Recommendations />} />
               <Route path="ops/chatbot" element={<Chatbot />} />
               <Route path="ops/system" element={<System />} />

@@ -12,7 +12,7 @@ from app.schemas.consultation_execution import ExecutionAuthority, ExecutionScop
 from app.schemas.consultation_request import CanonicalRequestState, RequestEnvelope, SelectionChange
 from app.schemas.style_recipe import StyleContext
 from app.schemas.supervisor import ScreenContext
-from app.services.beauty_consultation_service import _match_comparison_shade
+from app.services.beauty_consultation_service import _match_comparison_shade, _shade_label
 from app.services.consultation_execution_contract import bound_product_references
 from app.services.consultation_read_boundary import bind_request_scope
 from app.services.consultation_request_contract import ContractViolation
@@ -137,6 +137,29 @@ def requires_legacy_context(request) -> bool:
     )
 
 
+async def validate_catalog_product_selection(read, product_id, option_id, shade_id):
+    product = await read("get_product", product_id)
+    if product is None or product.id != product_id:
+        raise ApiError(409, "Selected product changed", "conversation_needs_revalidation")
+    if shade_id and not any(shade.id == shade_id for shade in product.shades):
+        raise ApiError(409, "Selected shade changed", "conversation_needs_revalidation")
+    if option_id:
+        option = await read("get_product_option", product_id, option_id)
+        if (
+            option is None
+            or (option.product_id, option.option_id) != (product_id, option_id)
+            or shade_id is not None
+            and option.ar_shade_id != shade_id
+        ):
+            raise ApiError(409, "Selected option changed", "conversation_needs_revalidation")
+
+
+async def validate_catalog_look_selection(read, kind, look_id):
+    look = await read("get_style_look", kind, look_id)
+    if look is None or look.id != look_id:
+        raise ApiError(409, "Selected look changed", "conversation_needs_revalidation")
+
+
 class UnifiedRequestPreparation:
     def __init__(self, runtime: SpecialistRuntime, settings: Settings):
         self._runtime, self._settings = runtime, settings
@@ -191,12 +214,17 @@ class UnifiedRequestPreparation:
             if request._g7_execution is not None:
                 await request._g7_execution.check_active()
 
-        async def catalog_read(method, *args):
+        async def catalog_read(method, *args, **kwargs):
             if runtime.catalog is None:
                 raise ApiError(503, "Catalog is unavailable", "catalog_unavailable")
             try:
                 return await metered_request_call(
-                    budget, active, "prepare_selection", getattr(runtime.catalog, method), args, {}
+                    budget,
+                    active,
+                    "prepare_selection",
+                    getattr(runtime.catalog, method),
+                    args,
+                    kwargs,
                 )
             except UpstreamError as exc:
                 raise ApiError(503, "Catalog is unavailable", "catalog_unavailable") from exc
@@ -205,23 +233,25 @@ class UnifiedRequestPreparation:
             identity = ("product", product_id, option_id, shade_id)
             if identity in validated:
                 return
-            product = await catalog_read("get_product", product_id)
-            if product is None or product.id != product_id:
-                raise ApiError(409, "Selected product changed", "conversation_needs_revalidation")
-            if shade_id and not any(shade.id == shade_id for shade in product.shades):
-                raise ApiError(409, "Selected shade changed", "conversation_needs_revalidation")
-            if option_id:
-                option = await catalog_read("get_product_option", product_id, option_id)
-                if (
-                    option is None
-                    or (option.product_id, option.option_id) != (product_id, option_id)
-                    or shade_id is not None
-                    and option.ar_shade_id != shade_id
-                ):
-                    raise ApiError(
-                        409, "Selected option changed", "conversation_needs_revalidation"
-                    )
+            await validate_catalog_product_selection(catalog_read, product_id, option_id, shade_id)
             validated.add(identity)
+
+        async def resolve_named_product(name):
+            rows = await catalog_read("search_products", q=name)
+            target = " ".join(_shade_label(name).split())
+            matches = set()
+            for row in rows:
+                brand = _shade_label(row.brand)
+                if not brand or brand not in target:
+                    continue
+                labels = (row.name, row.name_ko, f"{row.brand} {row.name_ko}")
+                if any(target in " ".join(_shade_label(label).split()) for label in labels):
+                    matches.add(row.id)
+            if len(matches) != 1:
+                return None
+            product_id = next(iter(matches))
+            await validate_product(product_id, None, None)
+            return ScreenContext(product_id=product_id)
 
         async def validate_read(read, shared_budget):
             if shared_budget is not budget:
@@ -281,9 +311,7 @@ class UnifiedRequestPreparation:
             identity = ("look", kind, look_id)
             if identity in validated:
                 return
-            look = await catalog_read("get_style_look", kind, look_id)
-            if look is None or look.id != look_id:
-                raise ApiError(409, "Selected look changed", "conversation_needs_revalidation")
+            await validate_catalog_look_selection(catalog_read, kind, look_id)
             validated.add(identity)
 
         # Legacy state without explicit conditions/order still requires a supported transition.
@@ -413,6 +441,7 @@ class UnifiedRequestPreparation:
         return replace(
             packet,
             resolve_selection=resolve_selection,
+            resolve_named_product=resolve_named_product,
             style_context=style_context,
             owned_context=request._owned_look_context.model_copy(deep=True)
             if server is not None and request._owned_look_context is not None

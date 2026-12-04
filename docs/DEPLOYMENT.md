@@ -433,6 +433,16 @@ kubectl -n vishue create job --from=cronjob/vishue-sync-graph sync-now   # 그�
 - API와 챗봇에 같은 `CHATBOT_OPS_TOKEN`을 설정하면 관리자 화면에서 최근 24시간의 `/api/chat` 요청 수, 5xx 비율, 평균 지연을 확인할 수 있습니다. 챗봇이 Redis에 분 단위 카운터를 저장하며 현재 Redis 보관 정책을 따릅니다. 운영 Helm에서는 각 서비스의 기존 서버 전용 Secret에 같은 값을 넣습니다. 토큰은 브라우저에 전달되지 않습니다.
 - 로컬 검증 요청은 챗봇에 서버 전용 토큰을 `X-Vishue-Ops-Smoke` 헤더로 보내 분리합니다. 화면은 일반 요청과 검증 요청을 따로 보여 주고, Langfuse에는 검증 표시를 남깁니다. G1 오프라인 스모크는 `backend/chatbot`에서 `uv run pytest tests/test_g1_evaluation.py`로 실행합니다. [G1 평가 가이드](ai-alignment/04_llm_stage4_evaluation/G1_4-2_평가_정답_합격기준_검토안.md)
 
+### Input Guard 운영 활성화
+
+운영 후보는 Helm의 `INPUT_GUARD_ENABLED=true`와 EAS production 프로필의 `EXPO_PUBLIC_INPUT_GUARD_ENABLED=true`를 함께 사용합니다. 로컬 Compose와 Expo의 기본 비교 구성은 OFF입니다. ON 검증은 두 설정을 모두 `true`로 맞춘 뒤 앱을 다시 시작합니다.
+
+- 챗봇 전용 `vishue/production/chatbot` Secret의 `INPUT_GUARD_API_KEY`와 Redis 연결을 준비합니다. 기존 ExternalSecret이 이 키를 가져옵니다. 키는 앱이나 ConfigMap에 넣지 않습니다. ON 설정에 키나 Redis가 없으면 챗봇 준비가 실패합니다.
+- ON과 OFF를 각각 같은 이미지 리비전에서 확인합니다. 게스트 문맥 발급, 정상 상담, 안전 안내, AR 텍스트 및 전사 결과, 명령 확인과 후속 답변을 운영과 같은 경로에서 확인합니다. 기존 설치 앱이 `/api/chat/guard-context`를 호출하지 못하면 서버 ON 상태에서 비영속 상담을 시작할 수 없습니다. 운영 전환 전에 지원할 앱 버전과 갱신 방식을 정하고 해당 버전의 상담을 확인합니다.
+- 영속 상담을 활성화한 환경은 챗봇 DB를 Alembic head로 올리고 Checkpoint 초기화까지 마친 뒤 검증합니다. 이 가드레일 설정이 G7 영속 상담을 활성화하지는 않습니다.
+- 모델 제공자 15초, 가드레일 검사 28초, 전체 처리 75초로 설정합니다. 상담 게이트웨이는 85초, 앱은 90초까지 기다립니다.
+- 비상 복구는 호환되는 앱 구성과 서버의 `INPUT_GUARD_ENABLED=false`를 짝지어 수행합니다. OFF 서버는 새 Guard 문맥을 발급하지 않으므로 ON 앱을 그대로 둔 복구는 게스트 상담을 중단시킵니다. 전환 후 일반 상담과 AR 경로를 다시 확인합니다.
+
 ### 통합 Supervisor 기본 경로
 
 Compose와 Helm의 기본 배포 설정은 `UNIFIED_CONSULTATION_ENABLED=true`로 일반 상담을 통합 Supervisor에 연결합니다. 서버 코드의 플래그 기본값은 닫힌 상태로 유지하므로, 직접 실행·Render에서도 `.env.example`에 있는 서버 설정을 명시해야 합니다. 앱의 `EXPO_PUBLIC_API_BASE_URL`은 접속 주소만 바꾸며 서버 경로를 활성화하거나 코드를 배포하지 않습니다.

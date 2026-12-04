@@ -1,7 +1,15 @@
 from typing import Annotated, Literal, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StringConstraints, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    StrictBool,
+    StringConstraints,
+    model_validator,
+)
 from pydantic.alias_generators import to_camel
 
 from app.core.config import get_settings
@@ -43,6 +51,12 @@ from app.schemas.owned_look_context import (
     OwnedLookOutcome,
 )
 from app.schemas.product_style_consultation import ProductStyleContext
+from app.schemas.session_input_guard import (
+    InputGuardMarker,
+    SessionGuardArRef,
+    SessionGuardRef,
+    SessionGuardReplacementInput,
+)
 from app.schemas.skincare_recommendation import SkincareToolInput
 from app.schemas.style_recipe import (
     StyleCandidate,
@@ -291,6 +305,13 @@ class RecentChatMessage(ArModel):
         return self
 
 
+class IngredientClarificationDraft(ArModel):
+    """Server-validated input for a shade question before the session version is allocated."""
+
+    product_id: ArIdentifier
+    ingredient_conditions: list[IngredientFilter] = Field(min_length=1, max_length=6)
+
+
 class PendingClarification(ArModel):
     id: UUID
     missing_slot: Literal["product", "shade"]
@@ -303,6 +324,16 @@ class PendingClarification(ArModel):
 
 
 class ChatRequest(ApiModel):
+    _input_guard_commit: object | None = PrivateAttr(default=None)
+    _input_guard_pending: object | None = PrivateAttr(default=None)
+    _input_guard_original: object | None = PrivateAttr(default=None)
+    _guard_ar_adjustment: "ArAdjustmentSnapshot | None" = PrivateAttr(default=None)
+    guard_context: SessionGuardRef | None = Field(default=None, exclude_if=lambda v: v is None)
+    guard_safety_only: StrictBool = Field(default=False, exclude_if=lambda value: not value)
+    guard_replacement: SessionGuardReplacementInput | None = Field(
+        default=None, repr=False, exclude_if=lambda value: value is None
+    )
+    _verified_replacement_text: str | None = PrivateAttr(default=None)
     _native_product_read: NativeProductRead | None = PrivateAttr(default=None)
     _comparison_question: ParentQuestion | None = PrivateAttr(default=None)
     _comparison_followup: bool = PrivateAttr(default=False)
@@ -320,6 +351,7 @@ class ChatRequest(ApiModel):
     _product_style_context: ProductStyleContext | None = PrivateAttr(default=None)
     structured_memory: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
     _server_history: bool = PrivateAttr(default=False)
+    _previous_displayed_product_ids: tuple[str, ...] = PrivateAttr(default=())
     _historical_product_ids: tuple[str, ...] = PrivateAttr(default=())
     _compound_context: CompoundContext | None = PrivateAttr(default=None)
     _owned_look_context: OwnedLookContext | None = PrivateAttr(default=None)
@@ -373,6 +405,10 @@ class ChatRequest(ApiModel):
     expected_conversation_version: Annotated[int, Field(strict=True, ge=0, le=2**53 - 1)] | None = (
         None
     )
+    ar_source: SessionGuardArRef | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
     ar_context: ArContext | None = None
     screen_context: ScreenContext | None = None
     style_context: StyleContext | None = None
@@ -386,6 +422,7 @@ class ChatRequest(ApiModel):
         request_type = data.get("requestType", data.get("request_type", "chat"))
         g2_enabled = data.get("locale", "en") == "ko" and get_settings().g1_supervisor_enabled
         style_search = data.get("styleSearch", data.get("style_search")) is True
+        guarded = data.get("guardContext", data.get("guard_context")) is not None
         if (
             not g2_enabled or request_type not in {"chat", "beauty_consultation"}
         ) and not style_search:
@@ -397,13 +434,17 @@ class ChatRequest(ApiModel):
             ):
                 ignored.update({"recentMessages", "recent_messages"})
             data = {k: v for k, v in data.items() if k not in ignored}
-        if data.get("generalMakeup", data.get("general_makeup")) is True and not g2_enabled:
+        if (
+            data.get("generalMakeup", data.get("general_makeup")) is True
+            and not g2_enabled
+            and not guarded
+        ):
             # The app used to omit context for these requests; preserve that OFF contract.
             data = {k: v for k, v in data.items() if k not in {"chatContext", "chat_context"}}
         session_chat = request_type in {"chat", "knowledge_consultation"} and g2_enabled
-        if request_type != "beauty_consultation" and not session_chat:
+        if request_type != "beauty_consultation" and not session_chat and not guarded:
             data = {k: v for k, v in data.items() if k not in {"chatContext", "chat_context"}}
-        if isinstance(data, dict) and request_type in {"chat", "knowledge_consultation"}:
+        if request_type in {"chat", "knowledge_consultation"} and not guarded:
             ar_fields = {"requestId", "request_id", "arContext", "ar_context"}
             if session_chat or data.get("conversationId", data.get("conversation_id")) is not None:
                 ar_fields = {"arContext", "ar_context"}
@@ -412,6 +453,44 @@ class ChatRequest(ApiModel):
 
     @model_validator(mode="after")
     def validate_ar_request(self) -> Self:
+        if self.guard_replacement is not None and (
+            self.guard_context is None
+            or self.request_id is None
+            or self.request_id == self.guard_replacement.previous_request_id
+            or self.conversation_id is not None
+            or self.request_type == "ar_command"
+            or self.guard_safety_only
+            or self.ar_context is not None
+            or self.ar_source is not None
+        ):
+            raise ValueError("Replacement text requires a separate nonpersistent Guard request")
+        if self.guard_safety_only and (
+            self.guard_context is None
+            or self.request_id is None
+            or self.request_type != "chat"
+            or self.conversation_id is not None
+            or self.ar_context is not None
+            or self.ar_source is not None
+            or self.chat_context is not None
+            or self.screen_context is not None
+            or self.style_context is not None
+            or self.recent_messages
+            or self.structured_memory
+            or self.style_search
+            or self.previous_style_candidates
+            or self.previous_style_selection
+            or self.style_conditions
+            or self.style_compare
+            or self.clarification_id is not None
+        ):
+            raise ValueError("Safety-only requests require a minimal Guard session")
+        if self.ar_source is not None and (
+            self.guard_context is None
+            or self.ar_context is None
+            or self.request_id is None
+            or self.conversation_id is not None
+        ):
+            raise ValueError("AR sources require a nonpersistent Guard request and context")
         if self.conversation_id is not None:
             if self.request_type == "ar_command":
                 raise ValueError("AR commands do not support persistent conversations")
@@ -554,6 +633,11 @@ class ArAdjustmentSnapshot(ArIntensityChange):
 
 
 class ArAckRequest(ArModel):
+    guard_context: SessionGuardRef | None = Field(
+        default=None,
+        repr=False,
+        exclude_if=lambda value: value is None,
+    )
     request_id: UUID
     command_id: UUID
     session_id: UUID
@@ -561,8 +645,33 @@ class ArAckRequest(ArModel):
     actual_state_version: ArVersion | None = None
     intensity_change: ArIntensityChange | None = None
 
+    def validates_intensity_change(self, proposal: ArActionProposal) -> bool:
+        delta = self.intensity_change
+        if delta is None:
+            return True
+        if (
+            not isinstance(proposal, ArControlProposal)
+            or self.status != "APPLIED"
+            or proposal.session_id != self.session_id
+            or self.actual_state_version is None
+            or self.actual_state_version <= proposal.expected_state_version
+            or delta.after == delta.before
+        ):
+            return False
+        direction = "down" if delta.after < delta.before else "up"
+        choices = {
+            f"adjust_intensity/{delta.zone}/{direction}",
+            f"set_intensity/{delta.zone}/absolute",
+        }
+        if direction == "down":
+            choices.add(f"set_intensity/{delta.zone}/half")
+        return proposal.choice in choices
+
 
 class ArControlFeedback(ArModel):
+    guard_context: SessionGuardRef | None = Field(
+        default=None, repr=False, exclude_if=lambda value: value is None
+    )
     request_id: UUID
     command_id: UUID
     locale: Locale
@@ -592,6 +701,11 @@ class ChatIngredientResult(CatalogIngredients):
 
 
 class ChatResponse(ApiModel):
+    _ingredient_clarification_draft: IngredientClarificationDraft | None = PrivateAttr(default=None)
+    _caution_evidence: object | None = PrivateAttr(default=None)
+    _caution_execution: object | None = PrivateAttr(default=None)
+    guard_context: SessionGuardRef | None = Field(default=None, exclude_if=lambda v: v is None)
+    input_guard: InputGuardMarker | None = Field(default=None, exclude_if=lambda v: v is None)
     _native_product_read: NativeProductRead | None = PrivateAttr(default=None)
     _specialist_read_result: tuple[ConsultationTaskResult, str] | None = PrivateAttr(default=None)
     _next_consultation_state: object | None = PrivateAttr(default=None)

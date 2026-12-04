@@ -205,6 +205,54 @@ async def test_required_native_recommendation_never_falls_back_to_generic_search
         )
 
 
+async def test_profile_type_refinement_keeps_the_previous_option_scope(monkeypatch):
+    import time
+
+    from app.core.config import get_settings
+    from app.schemas.catalog import IngredientSelection
+    from app.services import beauty_consultation_service as beauty
+    from app.services.chat_service import _unsupported_g2_change
+
+    monkeypatch.setattr(get_settings(), "g1_supervisor_enabled", True)
+    retained = IngredientSelection(product_id="shown", option_id="shown-option")
+    request = ChatRequest(message="그중 토너 타입 제품은?", locale="ko")
+    request.chat_context = BeautyContext(
+        issued_at=int(time.time()),
+        filters=BeautyFilters(category="skincare", option_search=True),
+        candidate_ids=["shown"],
+        option_scope=[retained, IngredientSelection(product_id="not-shown", option_id="other")],
+    )
+    request._native_product_read = profile_read().model_copy(update={"product_requirement": None})
+    llm = AsyncMock(configured=True)
+    llm.complete.return_value = (
+        '{"intent":"refine","scope":"previous","product_requirement":'
+        '{"operation":"set","kind":"toner","quote":"토너"}}'
+    )
+    plan = await beauty.interpret_beauty(request, llm)
+    assert beauty.PRODUCT_REQUIREMENT_PROMPT in llm.complete.await_args.args[0][0]["content"]
+    assert not _unsupported_g2_change(request.message, plan)
+    recommend = AsyncMock(return_value=response())
+    monkeypatch.setattr(beauty, "_recommend_with_skin_type", recommend)
+    await beauty.execute_beauty(request, plan, AsyncMock(), skincare=AsyncMock())
+    assert request._product_requirement.kind == "toner"
+    assert recommend.await_args.kwargs["candidate_references"] == [retained]
+
+
+async def test_skincare_option_followup_exposes_the_product_kind_field():
+    request = ChatRequest(message="그중 토너 타입 제품은?", locale="ko")
+    request.chat_context = BeautyContext(
+        issued_at=1,
+        filters=BeautyFilters(category="skincare", option_search=True),
+        candidate_ids=["shown"],
+    )
+    from app.services import beauty_consultation_service as beauty
+
+    llm = AsyncMock(configured=True)
+    llm.complete.return_value = '{"intent":"refine","scope":"previous"}'
+    await beauty.interpret_beauty(request, llm)
+    assert beauty.PRODUCT_REQUIREMENT_PROMPT in llm.complete.await_args.args[0][0]["content"]
+
+
 @pytest.mark.parametrize("request_type", ["chat", "beauty_consultation", "style_consultation"])
 async def test_unified_product_reply_stores_native_context_independent_of_ui_hint(
     request_type,

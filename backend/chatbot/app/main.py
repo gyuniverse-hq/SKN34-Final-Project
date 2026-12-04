@@ -1,5 +1,5 @@
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -21,17 +21,27 @@ from app.routers import (
 )
 from app.services.chat_observability import shutdown_chat_observability
 from app.services.chat_ops_service import ChatOpsMiddleware
+from app.services.input_guard_runtime_service import build_input_guard_gateway, runtime_signature
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-    try:
-        yield
-    finally:
-        await shutdown_chat_observability()
-        await close_driver()
-        await close_redis()
-        await dispose_chat_engine()
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    app.state.input_guard_initialized = True
+    app.state.input_guard_signature = runtime_signature(get_settings())
+    app.state.input_guard_gateway = None
+    async with AsyncExitStack() as stack:
+        stack.push_async_callback(dispose_chat_engine)
+        stack.push_async_callback(close_redis)
+        stack.push_async_callback(close_driver)
+        stack.push_async_callback(shutdown_chat_observability)
+        gateway = await build_input_guard_gateway()
+        if gateway is not None:
+            stack.push_async_callback(gateway.engine.client.aclose)
+        app.state.input_guard_gateway = gateway
+        try:
+            yield
+        finally:
+            app.state.input_guard_gateway = None
 
 
 def create_app() -> FastAPI:

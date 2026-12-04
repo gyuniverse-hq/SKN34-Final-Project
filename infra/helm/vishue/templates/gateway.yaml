@@ -47,6 +47,10 @@ spec:
   rules:
     - matches:
         - path: { type: PathPrefix, value: /api/chat }
+      {{- with .Values.gateway.chatRequestTimeout }}
+      timeouts:
+        request: {{ . | quote }}
+      {{- end }}
       backendRefs:
         - { name: {{ $fullname }}-chatbot, port: 8000 }
     - matches:

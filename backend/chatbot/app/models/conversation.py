@@ -37,6 +37,10 @@ class ChatOwnerStatus(Base):
 class ChatConversation(Base):
     __tablename__ = "chat_conversations"
     __table_args__ = (
+        CheckConstraint(
+            "jsonb_typeof(guard_state_json) = 'object'",
+            name="chat_conversations_guard_state_object",
+        ),
         Index(
             "chat_conversations_owner_updated_idx",
             "owner_id",
@@ -50,6 +54,7 @@ class ChatConversation(Base):
     thread_id: Mapped[UUID] = mapped_column(Uuid, unique=True)
     subject_json: Mapped[dict] = mapped_column(JSONB)
     context_json: Mapped[dict] = mapped_column(JSONB, server_default=sql_text("'{}'::jsonb"))
+    guard_state_json: Mapped[dict] = mapped_column(JSONB, server_default=sql_text("'{}'::jsonb"))
     schema_version: Mapped[int] = mapped_column(Integer, server_default="1")
     conversation_version: Mapped[int] = mapped_column(BigInteger, server_default="0")
     accepted_checkpoint_id: Mapped[str | None] = mapped_column(Text)
@@ -82,6 +87,21 @@ class ChatMessage(Base):
 class ChatTurn(Base):
     __tablename__ = "chat_turns"
     __table_args__ = (
+        CheckConstraint(
+            "guard_contract_version >= 0",
+            name="chat_turns_guard_version_nonnegative",
+        ),
+        CheckConstraint(
+            "guard_contract_version = 0 OR operation = 'chat'",
+            name="chat_turns_guard_chat_operation",
+        ),
+        CheckConstraint(
+            "guard_contract_version = 0 OR status <> 'COMMITTED' OR COALESCE("
+            "jsonb_typeof(result_payload) = 'object' "
+            "AND result_payload->>'kind' IN ('INPUT_GUARD_TERMINAL', 'INPUT_GUARD_EXECUTED') "
+            "AND result_payload->'contractVersion' = to_jsonb(guard_contract_version), FALSE)",
+            name="chat_turns_guard_committed_receipt",
+        ),
         CheckConstraint("status IN ('IN_PROGRESS', 'COMMITTED', 'FAILED', 'INTERRUPTED')"),
         CheckConstraint(
             "operation IN ('chat', 'state_update', 'conversation_create', "
@@ -121,6 +141,7 @@ class ChatTurn(Base):
     result_resource_id: Mapped[UUID | None] = mapped_column(Uuid)
     result_version: Mapped[int | None] = mapped_column(BigInteger)
     result_payload: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    guard_contract_version: Mapped[int] = mapped_column(Integer, server_default="0")
     turn_id: Mapped[UUID | None] = mapped_column(Uuid)
     response_message_id: Mapped[UUID | None] = mapped_column(Uuid)
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

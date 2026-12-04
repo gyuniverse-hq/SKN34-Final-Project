@@ -64,6 +64,13 @@ export function ArZoneWheel<T extends WheelItem>({ directionLabel, zones, select
   const held = useRef(false);
   const origin = useRef({ x: 0, y: 0 });
   const clearTimer = () => { if (timer.current) clearTimeout(timer.current); timer.current = null; };
+  const measureOrigin = (done?: () => void) => {
+    if (!hub.current) { done?.(); return; }
+    hub.current.measure((_x, _y, width, height, pageX, pageY) => {
+      if (width && height) origin.current = { x: pageX + width / 2, y: pageY + height / 2 };
+      done?.();
+    });
+  };
 
   const changeOpen = useCallback((next: boolean) => {
     animation.current?.stop();
@@ -130,9 +137,20 @@ export function ArZoneWheel<T extends WheelItem>({ directionLabel, zones, select
       {visible ? (
         <View testID="ar-zone-fan" pointerEvents={open ? 'box-none' : 'none'} style={StyleSheet.absoluteFill} accessibilityViewIsModal
           onStartShouldSetResponderCapture={(event) => !!targetAt(event)}
-          onResponderGrant={(event) => setHover(targetAt(event))}
+          onResponderGrant={(event) => {
+            const { pageX, pageY } = event.nativeEvent;
+            measureOrigin(() => {
+              setHover(targetAt({ nativeEvent: { pageX, pageY } } as GestureResponderEvent));
+            });
+          }}
           onResponderMove={(event) => setHover(targetAt(event))}
-          onResponderRelease={(event) => { const target = targetAt(event); if (target) choose(target); else changeOpen(false); }}
+          onResponderRelease={(event) => {
+            const { pageX, pageY } = event.nativeEvent;
+            measureOrigin(() => {
+              const target = targetAt({ nativeEvent: { pageX, pageY } } as GestureResponderEvent);
+              if (target) choose(target); else changeOpen(false);
+            });
+          }}
           onResponderTerminate={() => setHover(null)}>
           <Pressable style={StyleSheet.absoluteFill} accessibilityRole="button" accessibilityLabel={closeLabel} onPress={() => changeOpen(false)} />
           <Animated.View style={[styles.fan, {
@@ -167,10 +185,11 @@ export function ArZoneWheel<T extends WheelItem>({ directionLabel, zones, select
       <View ref={hub} accessible focusable accessibilityRole="button" accessibilityLabel={openLabel} accessibilityHint={hint}
         accessibilityState={{ expanded: open }} accessibilityActions={[{ name: 'activate', label: openLabel }]}
         onAccessibilityAction={() => changeOpen(!open)}
+        onLayout={() => measureOrigin()}
         onStartShouldSetResponder={() => true}
         onResponderGrant={(event) => {
           origin.current = { x: event.nativeEvent.pageX, y: event.nativeEvent.pageY };
-          hub.current?.measureInWindow((x, y, w, h) => { if (w && h) origin.current = { x: x + w / 2, y: y + h / 2 }; });
+          measureOrigin();
           held.current = open;
           clearTimer();
           if (!open) timer.current = setTimeout(() => { held.current = true; changeOpen(true); }, 350);

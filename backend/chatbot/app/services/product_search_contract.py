@@ -67,10 +67,12 @@ def resolve_requirement(previous, change, message, *, required=False):
     return previous, True
 
 
-def inspect_candidates(products, requirement):
+def inspect_candidates(products, requirement, *, catalog_kinds=None):
     accepted, unknown, evidence = [], 0, {}
+    catalog_kinds = catalog_kinds or {}
     for product in products:
-        kind = catalog_kind(product) if requirement.kind else None
+        recorded = catalog_kinds.get(product.id)
+        kind = (recorded or catalog_kind(product)) if requirement.kind else None
         name = re.sub(
             r"\[[^\]]*(?:증정|gift)[^\]]*\]", "", product.name_ko or product.name, flags=re.I
         )
@@ -91,7 +93,11 @@ def inspect_candidates(products, requirement):
                 "verdict": verdict,
                 "kind": kind,
                 **({"nameTerm": requirement.name_term} if requirement.name_term else {}),
-                "source": "catalog_product_name",
+                "source": (
+                    "catalog_skincare_subcategory"
+                    if requirement.kind and recorded
+                    else "catalog_product_name"
+                ),
                 "name": product.name_ko or product.name,
             }
         elif verdict == "unknown":
@@ -119,13 +125,16 @@ def missing_assessment(requirement):
     )
 
 
-def assess_options(result, requirement):
+def assess_options(result, requirement, *, catalog_kinds=None):
     """Combine Catalog option verdicts with the same conservative product-kind evidence."""
     from app.schemas.catalog import OptionCheck
     from app.services.consultation_task_adapter import fingerprint
 
     requirement = requirement or ProductRequirement()
-    accepted, assessment, evidence = inspect_candidates(result.products, requirement)
+    catalog_kinds = catalog_kinds or {}
+    accepted, assessment, evidence = inspect_candidates(
+        result.products, requirement, catalog_kinds=catalog_kinds
+    )
     by_id = {p.id: p for p in result.products}
     allowed = {p.id for p in accepted}
     items = []
@@ -152,7 +161,9 @@ def assess_options(result, requirement):
             and item.product_id not in allowed
         ):
             product = by_id[item.product_id]
-            known = bool(requirement.name_term) or catalog_kind(product) is not None
+            known = bool(
+                requirement.name_term or catalog_kinds.get(product.id) or catalog_kind(product)
+            )
             group = "EXCLUDED" if known else "REFERENCE_ONLY"
             if item.group == "EXCLUDED":
                 group = "EXCLUDED"

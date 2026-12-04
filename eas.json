@@ -24,7 +24,8 @@
     },
     "production": {
       "environment": "production",
-      "autoIncrement": true
+      "autoIncrement": true,
+      "env": { "EXPO_PUBLIC_INPUT_GUARD_ENABLED": "true" }
     }
   },
   "submit": {

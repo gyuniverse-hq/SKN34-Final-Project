@@ -341,6 +341,7 @@ def _recommend_hybrid_unfiltered(
             product=option.product,
             option_id=option.option_id,
             option_name=option.option_name,
+            subcategory=option.subcategory,
             priceKRW=option.price_krw,
             reasons=[
                 ConcernReason(

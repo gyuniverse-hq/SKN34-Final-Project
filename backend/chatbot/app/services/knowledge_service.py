@@ -6,7 +6,8 @@ import logging
 import re
 from dataclasses import dataclass
 from functools import lru_cache
-from time import perf_counter
+from hashlib import sha256
+from time import perf_counter, time
 
 import httpx
 import tiktoken
@@ -16,6 +17,11 @@ from app.clients.knowledge_client import KnowledgeClient
 from app.clients.openai_responses_client import MODEL, OpenAIResponses
 from app.core.config import get_settings
 from app.core.errors import ApiError, UpstreamError
+from app.core.model_instruction_context import (
+    current_model_policy,
+    model_scope_matches_text,
+    record_verified_model_answer,
+)
 from app.core.observability import trace_chat_step
 from app.schemas.consultation_answer import KnowledgeCoverage, RequirementCoverage
 from app.schemas.knowledge import (
@@ -27,6 +33,13 @@ from app.schemas.knowledge import (
     KnowledgeReply,
     KnowledgeStatus,
     Location,
+)
+from app.services.input_guard_caution_service import (
+    CAUTION_MISSING,
+    CAUTION_POLICY,
+    CautionSourceApproval,
+    caution_knowledge_fingerprint,
+    reviewed_caution_sources,
 )
 
 logger = logging.getLogger(__name__)
@@ -562,9 +575,15 @@ class Consultation:
 
 
 class KnowledgeService:
-    def __init__(self, retrieval: KnowledgeClient, model: OpenAIResponses):
+    def __init__(self, retrieval: KnowledgeClient, model: OpenAIResponses, *, caution_sources=None):
+        self._uses_reviewed_sources = caution_sources is None
+        if caution_sources is None:
+            caution_sources = reviewed_caution_sources()
+        if any(type(source) is not CautionSourceApproval for source in caution_sources):
+            raise ValueError("Caution sources require server review records")
         self.retrieval = retrieval
         self.model = model
+        self.caution_sources = tuple(caution_sources)
 
     @trace_chat_step("knowledge.consult", prompt_version=PROMPT_VERSION)
     async def consult(
@@ -572,8 +591,17 @@ class KnowledgeService:
     ):
         start = perf_counter()
         trace = {"model": MODEL, "promptVersion": PROMPT_VERSION, "contextVersion": CONTEXT_VERSION}
+        caution = current_model_policy() == CAUTION_POLICY
         try:
             async with asyncio.timeout(CONSULTATION_TIMEOUT_SECONDS):
+                if caution and not model_scope_matches_text(sha256(question.encode()).hexdigest()):
+                    raise ValueError("Caution question differs from the verified request")
+                if caution and not any(s.expires_at > time() for s in self.caution_sources):
+                    trace["cautionSources"] = "not_configured_or_expired"
+                    return Consultation(
+                        KnowledgeReply(status="insufficient_evidence", limitations=CAUTION_MISSING),
+                        trace,
+                    )
                 question_input = {"question": question}
                 search_question = question
                 followup_instructions = (
@@ -597,6 +625,12 @@ class KnowledgeService:
                             pass
                         search_question += "\n" + search_context[:remaining]
                 hits = await self.retrieval.search(search_question, strategy)
+                if caution:
+                    hits.candidates = [
+                        c
+                        for c in hits.candidates
+                        if any(s.matches(c) for s in self.caution_sources)
+                    ]
                 trace["search"] = {
                     "count": len(hits.candidates),
                     "embeddingMs": hits.embedding_ms,
@@ -710,6 +744,55 @@ class KnowledgeService:
                     finalStatus=reply.status,
                     keptClaims=len(reply.claims),
                 )
+                if caution:
+                    # Detector reasons are diagnostics, not independently grounded answer claims.
+                    reply = reply.model_copy(update={"findings": []})
+                if caution and reply.claims:
+                    # Re-read original versions/rights after generation; do not rely on old quotes.
+                    current = await self.retrieval.context(locations)
+                    _, fresh, _ = pack(evidence, locations, current, hits.candidates)
+                    approvals = [
+                        s for s in self.caution_sources if any(s.matches(e) for e in reply.evidence)
+                    ]
+                    if fresh != citable or not all(
+                        any(s.matches(e) for s in approvals) for e in reply.evidence
+                    ):
+                        raise ValueError("Caution source changed before completion")
+                    rendered = Consultation(reply, {}).answer
+                    from app.schemas.input_guard_caution import CautionSourceProof
+
+                    source_proofs = []
+                    for item in reply.evidence:
+                        approval = next(s for s in approvals if s.matches(item))
+                        source_proofs.append(
+                            CautionSourceProof(
+                                evidence_id=item.id,
+                                location=Location(
+                                    document_id=item.document_id,
+                                    extraction_id=approval.extraction_id,
+                                    source_version=item.source_version,
+                                    block_order=item.block_order,
+                                    chunk_id=item.chunk_id,
+                                    start_utf16=item.start_utf16,
+                                    end_utf16=item.end_utf16,
+                                ),
+                                approval_fingerprint=approval.fingerprint(),
+                                expires_at=float(approval.expires_at),
+                            ).model_dump(mode="json")
+                        )
+                    record_verified_model_answer(
+                        rendered,
+                        caution_knowledge_fingerprint(reply),
+                        min(s.expires_at for s in approvals),
+                        lambda: all(
+                            s in self.caution_sources
+                            and s.expires_at > time()
+                            and (not self._uses_reviewed_sources or s in reviewed_caution_sources())
+                            for s in approvals
+                        ),
+                        input_text_fingerprint=sha256(question.encode()).hexdigest(),
+                        sources_json=json.dumps(source_proofs),
+                    )
                 return Consultation(reply, trace)
         except (TimeoutError, UpstreamError, ValueError, KeyError, TypeError) as exc:
             trace["error"] = type(exc).__name__

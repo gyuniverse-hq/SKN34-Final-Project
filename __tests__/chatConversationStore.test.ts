@@ -16,6 +16,81 @@ beforeEach(() => {
   store().activate('account-A');
 });
 
+test('bootstrap reference is pinned immutably to the original retry snapshot and cannot cross owners', () => {
+  const id = store().open({ type: 'general' })!;
+  const room = store().conversations[id].conversation;
+  const snapshot = request(room);
+  const ticket = store().beginRequest(room, snapshot)!;
+  const reference = { sessionId: 'guard', sessionToken: 's'.repeat(40), version: 0,
+    expiresAt: Math.floor(Date.now()/1000)+300 };
+  expect(store().bindGuardContext(ticket, reference)).toBe(true);
+  const updated = store().conversations[id].conversation;
+  expect(updated.snapshots.get(ticket.messageId)?.args.guardContext).toEqual(reference);
+  expect(snapshot.args.guardContext).toBeUndefined();
+  expect(updated.guardContext).toEqual(reference);
+  store().activate('another-owner');
+  expect(store().bindGuardContext(ticket, reference)).toBe(false);
+  expect(store().conversations).toEqual({});
+});
+
+test('Guard terminal keeps domain state and display text but excludes both turns from model history', () => {
+  const id = store().open({ type: 'look', kind: 'video', lookId: 'guard-look' })!;
+  const target = store().conversations[id].conversation;
+  const seed = store().beginRequest(target, request(target, '정상 상품 요청'))!;
+  const context: BeautyChatContext = {
+    version: 1, issuedAt: 1000, candidateIds: ['kept-product'], scopeIds: ['kept-product'],
+    selectedProductId: 'kept-product',
+    filters: { category: 'lip', maxPriceKRW: 20000, fragranceFree: false, moisturizing: true, query: '' },
+  };
+  store().completeRequest(seed, { answer: '정상 상품 결과', products: [], chatContext: context }, '정상 상품 요청');
+  const ticket = store().beginRequest(target, request(target, 'DISPLAY_ONLY_INPUT'))!;
+  const before = store().conversations[id].conversation;
+  const guardContext = { sessionId: 'guard-session', sessionToken: 's'.repeat(40), version: 1,
+    expiresAt: Math.floor(Date.now() / 1000) + 300 };
+  store().completeRequest(ticket, { answer: '안전 안내', products: [], guardContext,
+    inputGuard: { decision: 'SAFETY_GUIDE', contextEligible: false } }, 'DISPLAY_ONLY_INPUT');
+  const after = store().conversations[id];
+  expect(after.conversation.styleContext).toEqual(before.styleContext);
+  expect(after.conversation.styleConditions).toEqual(before.styleConditions);
+  expect(after.conversation.beautyContext).toEqual(before.beautyContext);
+  expect(after.conversation.selection).toEqual(before.selection);
+  expect(after.conversation.guardContext).toEqual(guardContext);
+  expect(after.messages.slice(-2).map((m) => m.text)).toEqual(['DISPLAY_ONLY_INPUT', '안전 안내']);
+  expect(recentChatMessages(after.messages, target.ownerKey, target.generation).map((m) => m.text))
+    .toEqual(['정상 상품 요청', '정상 상품 결과']);
+  expect(recentStyleMessages(after.messages, target.ownerKey, target.generation)).toEqual([]);
+  expect(after.view.pending).toBe(false);
+});
+
+test('Guard failure preserves scope and domain state until an explicit new room is opened', () => {
+  const id = store().open({ type: 'look', kind: 'video', lookId: 'guard-look' })!;
+  const target = store().conversations[id].conversation;
+  const ticket = store().beginRequest(target, request(target))!;
+  store().failRequest(ticket, 'chat.guard.restart', true, false, false, true);
+  const failed = store().conversations[id];
+  expect(failed.conversation.guardUnavailable).toBe(true);
+  expect(failed.conversation.styleContext).toEqual(target.styleContext);
+  expect(failed.conversation.generation).toBe(target.generation);
+  expect(store().beginRequest(failed.conversation, request(failed.conversation))).toBeUndefined();
+  const freshId = store().open({ type: 'look', kind: 'video', lookId: 'guard-look' }, true)!;
+  expect(freshId).not.toBe(id);
+  expect(store().conversations[freshId].conversation.guardContext).toBeUndefined();
+  expect(store().conversations[freshId].conversation.guardUnavailable).toBe(false);
+});
+
+test('expired Guard context never silently becomes a fresh request', () => {
+  const id = store().open({ type: 'general' })!;
+  const target = store().conversations[id].conversation;
+  const ticket = store().beginRequest(target, request(target))!;
+  store().completeRequest(ticket, { answer: '확인', products: [],
+    guardContext: { sessionId: 'old-guard', sessionToken: 's'.repeat(40), version: 1, expiresAt: 1 } }, 'question');
+  const expired = store().conversations[id].conversation;
+  expect(store().beginRequest(expired, request(expired))).toBeUndefined();
+  const after = store().conversations[id].conversation;
+  expect(after.guardContext?.sessionId).toBe('old-guard');
+  expect(after.notice).toBe('chat.guard.restart');
+});
+
 test('keeps namespaced subjects separate and resumes earlier IDs without deleting newer records', () => {
   const general = store().open({ type: 'general' })!;
   const look = store().open({ type: 'look', kind: 'video', lookId: 'same-id' })!;

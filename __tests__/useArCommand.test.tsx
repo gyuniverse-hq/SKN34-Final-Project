@@ -24,7 +24,7 @@ let hook: ReturnType<typeof useArCommand>;
 let view: ReactTestRenderer;
 const initialOptions = { active: true, enabled: true, activeZone: 'lip' as const, locale: 'ko' as const, rendererId: 'renderer-1' };
 
-function Harness(props: typeof initialOptions & { visibleZones?: MakeupZone[] | null; control?: ControlScreen }) {
+function Harness(props: typeof initialOptions & { visibleZones?: MakeupZone[] | null; control?: ControlScreen; guardEnabled?: boolean }) {
   const result = useArCommand(props);
   useLayoutEffect(() => { hook = result; });
   return null;
@@ -600,4 +600,91 @@ it('retries a lost ACK without sending the command or rendering again', async ()
   expect(mockedPost.mock.calls.filter(([path]) => path === '/api/chat')).toHaveLength(1);
   expect(mockedPost.mock.calls.filter(([path]) => path === '/api/chat/acks')).toHaveLength(2);
   expect(useMakeupStore.getState().makeup.lip!.intensity).toBe(0.5);
+});
+
+const guardRef = () => ({
+  sessionId: '11111111-1111-4111-8111-111111111111',
+  sessionToken: 'x'.repeat(40), version: 0, expiresAt: Math.floor(Date.now() / 1000) + 300,
+});
+
+it.each(['catalog_unavailable', 'ar_source_expired_before_dispatch'] as const)(
+  'sends only the safety payload after %s and never applies an AR proposal',
+  async (failure) => {
+    const ref = guardRef();
+    const message = '도움이 필요해';
+    const before = useMakeupStore.getState().makeup.lip!.intensity;
+    mockedPost.mockImplementation(async (path, body) => {
+      if (path === '/api/chat/guard-context') return owned(ref) as never;
+      if (path === '/api/chat/guard-ar-context') {
+        if (failure === 'catalog_unavailable') throw { status: 503, code: failure };
+        return owned({ arSessionId: (body as { arSessionId: string }).arSessionId,
+          revision: 1, sourceFingerprint: '1'.repeat(64), expiresAt: ref.expiresAt }) as never;
+      }
+      const incoming = body as { guardSafetyOnly?: boolean };
+      if (path === '/api/chat' && !incoming.guardSafetyOnly) throw { status: 409, code: failure };
+      return owned({ answer: '안전 안내', guardContext: { ...ref, version: 1 },
+        inputGuard: { decision: 'SAFETY_GUIDE', contextEligible: false } }) as never;
+    });
+    await act(async () => { view.update(createElement(Harness, { ...initialOptions, guardEnabled: true })); });
+    await act(async () => { expect(await hook.send(message)).toBe('안전 안내'); });
+    const commands = mockedPost.mock.calls.filter(([path]) => path === '/api/chat');
+    const sent = commands.at(-1)!;
+    expect(sent[1]).toEqual({ message, locale: 'ko', requestId: expect.any(String),
+      requestType: 'chat', guardContext: ref, guardSafetyOnly: true });
+    expect(sent[2]).toMatchObject({ expectedOwner: owned(null).owner });
+    expect(commands).toHaveLength(failure === 'catalog_unavailable' ? 1 : 2);
+    if (commands.length === 2) {
+      expect(commands[0][1]).toMatchObject({ requestId: (sent[1] as { requestId: string }).requestId });
+    }
+    expect(hook.renderCommand).toBeNull();
+    expect(useMakeupStore.getState().makeup.lip!.intensity).toBe(before);
+    expect(mockedPost.mock.calls.some(([path]) => path === '/api/chat/acks')).toBe(false);
+  },
+);
+
+it('binds a guarded proposal ACK to its completed Guard reference', async () => {
+  const ref = guardRef();
+  const completed = { ...ref, version: 1 };
+  mockedPost.mockImplementation(async (path, body) => {
+    if (path === '/api/chat/guard-context') return owned(ref) as never;
+    if (path === '/api/chat/guard-ar-context') {
+      return owned({ arSessionId: (body as { arSessionId: string }).arSessionId,
+        revision: 1, sourceFingerprint: '1'.repeat(64), expiresAt: ref.expiresAt }) as never;
+    }
+    if (path === '/api/chat/acks') return owned({ received: true }) as never;
+    return owned({ ...proposed(body as never), guardContext: completed,
+      inputGuard: { decision: 'ALLOW', contextEligible: true } }) as never;
+  });
+  await act(async () => { view.update(createElement(Harness, { ...initialOptions, guardEnabled: true })); });
+  await act(async () => { await hook.send('립 진하기 50%'); });
+  expect(hook.state).toBe('applying');
+  const render = hook.renderCommand!;
+  await act(async () => {
+    hook.onRenderResult({ commandId, renderSeq: render.renderSeq, rendererId: render.rendererId, status: 'rendered' });
+  });
+  expect(mockedPost.mock.calls.find(([path]) => path === '/api/chat/acks')?.[1])
+    .toMatchObject({ commandId, status: 'APPLIED', guardContext: completed });
+});
+
+it('keeps the exact guarded request after a lost response and retries without registering again', async () => {
+  const ref = guardRef();
+  let requests = 0;
+  mockedPost.mockImplementation(async (path, body) => {
+    if (path === '/api/chat/guard-context') return owned(ref) as never;
+    if (path === '/api/chat/guard-ar-context') return owned({
+      arSessionId: (body as { arSessionId: string }).arSessionId,
+      revision: 1, sourceFingerprint: '1'.repeat(64), expiresAt: ref.expiresAt,
+    }) as never;
+    if (++requests === 1) throw { status: 0, code: 'network' };
+    return owned({ answer: '안전 안내', guardContext: { ...ref, version: 1 },
+      inputGuard: { decision: 'SAFETY_GUIDE', contextEligible: false } }) as never;
+  });
+  await act(async () => { view.update(createElement(Harness, { ...initialOptions, guardEnabled: true })); });
+  await act(async () => { await hook.send('도움이 필요해'); });
+  expect(hook.state).toBe('failed');
+  await act(async () => { expect(await hook.send('도움이 필요해')).toBe('안전 안내'); });
+  expect(mockedPost.mock.calls.filter(([path]) => path === '/api/chat/guard-ar-context')).toHaveLength(1);
+  const calls = mockedPost.mock.calls.filter(([path]) => path === '/api/chat');
+  expect(calls).toHaveLength(2);
+  expect(calls[0][1]).toEqual(calls[1][1]);
 });

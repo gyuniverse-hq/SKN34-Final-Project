@@ -57,6 +57,7 @@ class CatalogProduct(_CatalogModel):
     texture: str | None
     price_krw: int = Field(alias="priceKRW", strict=True)
     price_evidence: str | None = None
+    volume: str | None = Field(default=None, exclude_if=lambda value: value is None)
     description: str
     key_ingredients: list[str]
     tags: list[str]
@@ -285,6 +286,7 @@ class OptionSearchRequest(IngredientModel):
         default=None, alias="maxPriceKRW", strict=True, ge=0, le=100_000_000
     )
     price_basis: PriceBasis = "collected_snapshot"
+    include_option_prices: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     ingredient_conditions: list[SearchIngredient] = Field(default_factory=list, max_length=6)
     fragrance_free: bool = Field(default=False, strict=True)
     moisturizing: bool = Field(default=False, strict=True)
@@ -305,6 +307,8 @@ class OptionSearchRequest(IngredientModel):
             )
         ):
             raise ValueError("Option scope must belong to explicit products")
+        if self.include_option_prices and not self.option_scope:
+            raise ValueError("Price observations require an explicit option scope")
         return self
 
 

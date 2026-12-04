@@ -17,12 +17,14 @@ class StyleReadFocus(BaseModel):
     zone: Zone | None = None
     advice_kind: Literal["position", "tool", "technique"] | None = None
     step: int | None = Field(default=None, strict=True, ge=1, le=100)
+    direction: Literal["next", "previous"] | None = None
     allow_general: bool = Field(default=False, strict=True)
 
     @model_validator(mode="after")
     def coherent_focus(self) -> Self:
-        if (self.operation == "step") != (self.step is not None):
-            raise ValueError("Only step reads carry an explicit one-based step")
+        step_selectors = int(self.step is not None) + int(self.direction is not None)
+        if step_selectors != (1 if self.operation == "step" else 0):
+            raise ValueError("A step read requires exactly one of step or direction")
         if self.advice_kind is not None and self.operation != "advice":
             raise ValueError("Advice kind belongs to an advice read")
         if self.operation == "advice" and self.zone is None:

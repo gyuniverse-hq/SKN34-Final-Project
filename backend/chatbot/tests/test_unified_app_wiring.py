@@ -1074,11 +1074,23 @@ async def test_enabled_factory_keeps_ar_on_its_protected_entry(monkeypatch):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "operation,focus,needle",
+    "operation,focus,needle,trusted",
     [
-        ("guide", {"operation": "guide"}, "아이섀도"),
-        ("registered_products", {"operation": "registered_products"}, "Listed only"),
-        ("registered_products", {"operation": "registered_products", "zone": "lip"}, "Listed only"),
+        ("guide", {"operation": "guide"}, "아이섀도", False),
+        ("registered_products", {"operation": "registered_products"}, "Listed only", False),
+        ("registered_products", {"operation": "registered_products"}, "Listed only", True),
+        (
+            "registered_products",
+            {"operation": "registered_products", "zone": "lip"},
+            "Listed only",
+            False,
+        ),
+        (
+            "registered_products",
+            {"operation": "registered_products", "zone": "lip"},
+            "Listed only",
+            True,
+        ),
         (
             "advice",
             {
@@ -1088,11 +1100,13 @@ async def test_enabled_factory_keeps_ar_on_its_protected_entry(monkeypatch):
                 "allow_general": True,
             },
             "바깥쪽",
+            False,
         ),
         (
             "advice",
             {"operation": "advice", "zone": "blush", "advice_kind": "tool", "allow_general": True},
             "브러시",
+            False,
         ),
     ],
 )
@@ -1101,8 +1115,9 @@ async def test_style_request_uses_actual_factory_and_delivers_the_requested_spec
     operation,
     focus,
     needle,
+    trusted,
 ):
-    from tests.test_style_recipe import StyleCatalog
+    from tests.test_style_recipe import StyleCatalog, video
 
     model = Model(
         SemanticProposal(
@@ -1119,7 +1134,10 @@ async def test_style_request_uses_actual_factory_and_delivers_the_requested_spec
             ),
         )
     )
-    app = application(monkeypatch, model, StyleCatalog())
+    look = video()
+    if trusted:
+        look.id = "-sEFzOlm5xg"
+    app = application(monkeypatch, model, StyleCatalog(look))
     monkeypatch.setattr(ChatService, "_answer", AsyncMock(side_effect=AssertionError("legacy")))
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -1131,17 +1149,18 @@ async def test_style_request_uses_actual_factory_and_delivers_the_requested_spec
                 "message": "fixture",
                 "locale": "ko",
                 "requestType": "style_consultation",
-                "styleContext": {"kind": "video", "lookId": "ST-A", "currentStep": 1},
+                "styleContext": {"kind": "video", "lookId": look.id, "currentStep": 1},
             },
         )
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["styleRecipe"]["lookId"] == "ST-A"
+    assert body["styleRecipe"]["lookId"] == look.id
     assert body["styleContext"]["currentStep"] == 1
-    material = json.loads(model.calls[1][1]["content"])
-    data = material["reads"][0]["data"]
-    assert needle in json.dumps(data, ensure_ascii=False)
-    if operation == "registered_products":
+    if operation == "registered_products" and trusted:
+        assert len(model.calls) == 2
+        material = json.loads(model.calls[1][1]["content"])
+        data = material["reads"][0]["data"]
+        assert needle in json.dumps(data, ensure_ascii=False)
         assert "specialist_guidance" not in data
         assert "catalog_products" not in data and "products" not in data
         assert data["registered_product_count"] == len(data["style_recipe"]["products"])
@@ -1150,9 +1169,21 @@ async def test_style_request_uses_actual_factory_and_delivers_the_requested_spec
             assert all(p["zone"] == focus["zone"] for p in data["style_recipe"]["products"])
         else:
             assert len(data["style_recipe"]["products"]) == 3
+    elif operation == "registered_products":
+        assert len(model.calls) == 1
+        assert body["styleRecipe"]["productUsageTrusted"] is False
+        assert "실제 사용 여부는 확인되지" in body["answer"]
+        assert needle in body["answer"]
+        products = body["styleRecipe"]["products"]
+        if focus.get("zone"):
+            assert len(products) == 1 and products[0]["zone"] == focus["zone"]
+        else:
+            assert len(products) == 3
     else:
-        assert needle in data["specialist_guidance"]
-    assert len(model.calls) == 2
+        assert len(model.calls) == 1
+        assert needle in body["answer"]
+        assert body["styleRecipe"]["basis"] == "video_metadata"
+        assert body["styleRecipe"]["videoAnalyzed"] is False
 
 
 @pytest.mark.anyio
@@ -1714,3 +1745,179 @@ async def test_guest_cannot_gain_saved_color_from_a_semantic_need(monkeypatch):
     assert response.json()["code"] == "consultation_memory_unavailable"
     catalog.search_options.assert_not_awaited()
     assert len(model.calls) == 1
+
+
+@pytest.mark.anyio
+async def test_unified_recipe_moves_from_current_step_in_each_direction(monkeypatch):
+    from tests.test_style_recipe import StyleCatalog
+
+    model = Model(None)
+    app = application(monkeypatch, model, StyleCatalog())
+    style = {"kind": "video", "lookId": "ST-A"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        for message, selector, expected in (
+            ("두 번째 단계 알려줘", {"step": 2}, 1),
+            ("다음 단계 알려줘", {"direction": "next"}, 2),
+            ("이전 단계로 가줘", {"direction": "previous"}, 1),
+        ):
+            model.calls.clear()
+            model.proposal = SemanticProposal(
+                mode="tasks",
+                new_tasks=(
+                    TaskProposal(
+                        task_id="T1",
+                        capability="style",
+                        operation="step",
+                        source_quotes=(message,),
+                        references=({"selector": "selected", "target": "look", "revision": 1},),
+                        style_focus={"operation": "step", **selector},
+                    ),
+                ),
+            )
+            result = await client.post(
+                "/api/chat",
+                headers=GUEST,
+                json={
+                    "message": message,
+                    "locale": "ko",
+                    "requestType": "style_consultation",
+                    "styleContext": style,
+                },
+            )
+            assert result.status_code == 200, result.text
+            style = result.json()["styleContext"]
+            assert (style["lookId"], style["currentStep"]) == ("ST-A", expected)
+
+
+@pytest.mark.anyio
+async def test_two_named_prices_reach_catalog_comparison(monkeypatch):
+    names = ("브랜드A 립틴트", "브랜드B 립틴트")
+    basis_quote = "앱 등록 가격"
+    message = f"{names[0]}와 {names[1]}의 {basis_quote} 차이는?"
+    proposal = SemanticProposal(
+        mode="tasks",
+        new_tasks=tuple(
+            TaskProposal(
+                task_id=f"P{i}",
+                capability="product",
+                operation="price",
+                source_quotes=(name, basis_quote),
+                conditions=[
+                    {
+                        "field": "product_requirement",
+                        "action": "set",
+                        "value": {"name_term": name},
+                        "quote": name,
+                    },
+                    {
+                        "field": "price_basis",
+                        "action": "set",
+                        "value": "catalog_reference",
+                        "quote": basis_quote,
+                    },
+                ],
+            )
+            for i, name in enumerate(names, 1)
+        ),
+    )
+    products = {}
+    for i, (name, price) in enumerate(zip(names, (9900, 15200), strict=True), 1):
+        row = product(f"p{i}", price)
+        row.name = row.name_ko = name
+        row.brand = name.split()[0]
+        products[name] = row
+    catalog = AsyncMock()
+    catalog.search_products.side_effect = lambda *, q, **kwargs: [products[q]]
+    catalog.get_product.side_effect = {p.id: p for p in products.values()}.get
+    model = Model(proposal)
+    app = application(monkeypatch, model, catalog)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        reply = await client.post(
+            "/api/chat", headers=GUEST, json={"message": message, "locale": "ko"}
+        )
+    assert reply.status_code == 200, reply.text
+    assert [call.kwargs["q"] for call in catalog.search_products.await_args_list] == list(names)
+    read = json.loads(model.calls[-1][1]["content"])["reads"][0]
+    assert read["operation"] == "compare"
+    assert {(row["id"], row["price_krw"]) for row in read["data"]["catalog_products"]} == {
+        ("p1", 9900),
+        ("p2", 15200),
+    }
+
+
+@pytest.mark.anyio
+async def test_try_on_search_only_cards_with_matching_app_option(monkeypatch):
+    from app.schemas.catalog import CatalogProductOption, CatalogShade
+
+    message = "연한 코랄 립 두 개만 보여줘. 카메라로 발라볼 수 있는 걸로."
+    model = Model(
+        SemanticProposal(
+            mode="tasks",
+            new_tasks=(
+                TaskProposal(
+                    task_id="P1",
+                    capability="product",
+                    operation="search",
+                    source_quotes=(message,),
+                    conditions=[
+                        {"field": "category", "action": "set", "value": "lip", "quote": "립"},
+                        {
+                            "field": "ar_option",
+                            "action": "set",
+                            "value": {"color_family": "coral", "prefer_lighter": True, "limit": 2},
+                            "quote": message,
+                        },
+                    ],
+                ),
+            ),
+        )
+    )
+    result = option_result(("코랄1", "코랄2", "코랄3"))
+    for i, (row, item) in enumerate(zip(result.products, result.items, strict=True), 1):
+        shade = CatalogShade(
+            id=f"coral-{i}",
+            name=f"코랄{i}",
+            hex="#FAA299",
+            color_family="coral",
+            color_source="option_chip",
+            measure_method="estimated",
+        )
+        row.category = "lip"
+        row.shades = [shade, shade.model_copy(update={"id": "other-shade"})]
+        item.shade_id = shade.id
+    catalog = AsyncMock()
+    catalog.search_options.return_value = result
+    catalog.get_product_option.side_effect = [
+        CatalogProductOption(
+            product_id="p1", option_id="sale-1", name="코랄1", ar_shade_id="coral-1"
+        ),
+        CatalogProductOption(
+            product_id="p2", option_id="sale-2", name="코랄2", ar_shade_id="other-shade"
+        ),
+        None,
+    ]
+    app = application(monkeypatch, model, catalog)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        reply = await client.post(
+            "/api/chat", headers=GUEST, json={"message": message, "locale": "ko"}
+        )
+    assert reply.status_code == 200, reply.text
+    assert [call.args for call in catalog.get_product_option.await_args_list] == [
+        ("p1", "sale-1"),
+        ("p2", "sale-2"),
+        ("p3", "sale-3"),
+    ]
+    body = reply.json()
+    assert [card["id"] for card in body["products"]] == ["p1"]
+    items = body["optionSearch"]["items"]
+    assert [(item["productId"], item["shadeId"]) for item in items] == [("p1", "coral-1")]
+    assert any(
+        check["condition"] == "ar_option" and check["verdict"] == "MATCH"
+        for check in items[0]["checks"]
+    )

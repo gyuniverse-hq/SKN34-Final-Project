@@ -248,6 +248,7 @@ export const en = {
 
   'chat.session.identityUnavailable': "Your current identity could not be verified. Sign in again or start a new search.",
   'chat.session.forbidden': "Session access was rejected. Start a new independent search.",
+  'chat.session.conditionsConflict': 'I couldn’t change the previous recommendation criteria. Please specify what you want me to check.',
   'chat.session.conflict': "The result list or request is outdated. Start a new search instead of repeating this request.",
   'chat.session.expired': "The result list expired. Start a new search.",
   'chat.session.storageError': "Session storage is temporarily unavailable. Retry this request later or start an independent search.",
@@ -1047,7 +1048,10 @@ export const en = {
   'signup.submit': 'Sign up',
   'signup.haveAccount': 'Already have an account? Log in',
   'signup.verifyTitle': 'Check your email',
-  'signup.verifyBody': 'Enter the code we sent to {email}.',
+  'signup.verifyBody': 'Open the verification link sent to {email}, then sign in.',
+  'signup.goToLogin': 'Go to sign in',
+  'signup.resendEmail': 'Resend verification email',
+  'signup.emailResent': 'We sent another verification email.',
 
   'reset.title': 'Reset password',
   'reset.body': 'Enter your email and we will send you a code.',
@@ -1178,6 +1182,7 @@ export const en = {
   'sale.image.color_compare': "Color comparison reference",
   'sale.image.missing': "No image for this option.",
   'sale.observedAt': "Price recorded: {date}",
+  'chat.guard.restart': 'This conversation’s safety check context is unavailable. Please start a new conversation.',
 };
 
 export type TranslationKey = keyof typeof en;

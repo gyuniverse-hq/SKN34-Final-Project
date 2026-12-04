@@ -331,6 +331,23 @@ export interface OpsMlflowHistory {
   }[];
 }
 
+export interface SkinEvaluationHistory {
+  status: "ready" | "unconfigured" | "unavailable";
+  models: {
+    version: string;
+    report: string;
+    results: {
+      task: "pore" | "pigmentation" | "wrinkle" | "skin_type_roi";
+      dataset: string;
+      target: string;
+      samples: number;
+      accuracy: number;
+      macroF1: number;
+      checkpointSha256: string;
+    }[];
+  }[];
+}
+
 export interface OpsSystem {
   env: string;
   adminEnabled: boolean;

@@ -58,7 +58,7 @@ export async function signInWithEmail(email: string, password: string) {
   if (error) throw error;
 }
 
-/** Resolves `needsVerification: true` when Supabase requires the emailed code before signing in. */
+/** Resolves `needsVerification: true` when Supabase requires email confirmation before signing in. */
 export async function signUpWithEmail(email: string, password: string) {
   const { data, error } = await requireClient().auth.signUp({ email, password });
   if (error) throw error;
@@ -67,13 +67,7 @@ export async function signUpWithEmail(email: string, password: string) {
   return { needsVerification: !data.session, userId: data.session?.user.id ?? null };
 }
 
-export async function verifySignupCode(email: string, code: string) {
-  const { data, error } = await requireClient().auth.verifyOtp({ email, token: code, type: 'signup' });
-  if (error) throw error;
-  return data.session?.user.id ?? null;
-}
-
-export async function resendSignupCode(email: string) {
+export async function resendSignupEmail(email: string) {
   const { error } = await requireClient().auth.resend({ type: 'signup', email });
   if (error) throw error;
 }

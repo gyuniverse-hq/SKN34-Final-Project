@@ -67,6 +67,7 @@ export default function ProductDetailScreen() {
 
   const selectShade = (shadeId: string) => {
     setSelection({ productId: id, shadeId });
+    if (inCompare) addToCompare({ productId: id, shadeId });
     router.setParams({ shade: shadeId });
   };
 

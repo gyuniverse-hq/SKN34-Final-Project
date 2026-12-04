@@ -62,6 +62,11 @@ chatbot:
     # Neo4j/AuraDB retired (ADR-0012). Knowledge uses RDS pgvector (#261).
     NEO4J_URI: ""
     LLM_MODEL: "gpt-6-luna"
+    LLM_TIMEOUT_SECONDS: "45"
+    INPUT_GUARD_ENABLED: "true"
+    INPUT_GUARD_PROVIDER_TIMEOUT_SECONDS: "15"
+    INPUT_GUARD_INSPECTION_SECONDS: "28"
+    INPUT_GUARD_PARENT_SECONDS: "75"
     LLM_BASE_URL: "https://api.openai.com/v1"
     STT_MODEL: "gpt-transcribe"
 
@@ -71,6 +76,7 @@ syncGraph:
   runAfterDeploy: false
 
 gateway:
+  chatRequestTimeout: "85s"
   # Empty = accept any Host (NLB DNS works for Expo). Set api.<domain> when DNS exists.
   hostname: ""
   tls:
@@ -79,6 +85,6 @@ gateway:
 
 # Secrets come from AWS Secrets Manager through External Secrets Operator:
 #   vishue/production/api      {"DATABASE_URL": ..., "REDIS_URL": ..., "CHATBOT_OPS_TOKEN": ..., "SUPABASE_SECRET_KEY", ...}
-#   vishue/production/chatbot  {"REDIS_URL": ..., "LLM_API_KEY": ..., "LANGFUSE_*": ..., "CHATBOT_OPS_TOKEN": ...}
+#   vishue/production/chatbot  {"REDIS_URL": ..., "LLM_API_KEY": ..., "INPUT_GUARD_API_KEY": ..., "LANGFUSE_*": ..., "CHATBOT_OPS_TOKEN": ...}
 externalSecrets:
   enabled: true

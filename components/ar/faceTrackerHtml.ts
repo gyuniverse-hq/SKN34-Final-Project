@@ -2215,11 +2215,20 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
   // foundSegWarp: where each vertex was (video coordinates, = the shader's suv) in the frame the skin mask was made from.
   const segMesh = new Float32Array(N_MESH * 2), segCap = new Float32Array(NC * 2 * 2), segJaw = new Float32Array(2 * NSK * 2 * 2);
   let segWarpReady = false, segWarpDirty = false;
+  // 12-04 (QA AR-VIDEO-01: foundation broken into patches): a segmenter worker mask comes back 0.5-0.7 s after its frame.
+  // segPose holds the landmarks / cap / jaw positions of that frame while its result is applied; null = the live ones
+  // (the main-thread segmenter answers on the frame being processed).
+  let segPose = null;
+  function poseSnapshot() {
+    return { sx: sx.slice(), sy: sy.slice(), cap: capPos.slice(), jaw: jawPos.slice() };
+  }
   function snapSegPos() {
-    for (let i = 0; i < N_MESH; i++) { segMesh[2 * i] = sx[i]; segMesh[2 * i + 1] = sy[i]; }
+    const X = segPose ? segPose.sx : sx, Y = segPose ? segPose.sy : sy;
+    const cap = segPose ? segPose.cap : capPos, jaw = segPose ? segPose.jaw : jawPos;
+    for (let i = 0; i < N_MESH; i++) { segMesh[2 * i] = X[i]; segMesh[2 * i + 1] = Y[i]; }
     // cap / jaw positions are clip space of the mirrored display: x = 1 - 2·sx, y = 1 - 2·sy.
-    for (let k = 0; k < NC * 2; k++) { segCap[2 * k] = (1 - capPos[3 * k]) / 2; segCap[2 * k + 1] = (1 - capPos[3 * k + 1]) / 2; }
-    for (let k = 0; k < 2 * NSK * 2; k++) { segJaw[2 * k] = (1 - jawPos[3 * k]) / 2; segJaw[2 * k + 1] = (1 - jawPos[3 * k + 1]) / 2; }
+    for (let k = 0; k < NC * 2; k++) { segCap[2 * k] = (1 - cap[3 * k]) / 2; segCap[2 * k + 1] = (1 - cap[3 * k + 1]) / 2; }
+    for (let k = 0; k < 2 * NSK * 2; k++) { segJaw[2 * k] = (1 - jaw[3 * k]) / 2; segJaw[2 * k + 1] = (1 - jaw[3 * k + 1]) / 2; }
     segWarpReady = true; segWarpDirty = true;
   }
   const jawNrm = new Float32Array(2 * NSK * 2 * 3);
@@ -3765,7 +3774,7 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
   let guardErrors = 0, guardLast = '', renderErrors = 0, renderErrLast = '';
   // HUD 'eye' line (11-06 /ar-debug: look mascara and lashes not seen on the phone): which eye paint reached this page and
   // whether the eye canvas was drawn this frame. 'build' tells a stale Expo Go bundle apart from a renderer fault.
-  const EYE_HUD_BUILD = '1202-perf-seg-cool';
+  const EYE_HUD_BUILD = '1204-seg-pose';
   const eyeDbg = { liner: '-', mascara: '-', lashes: 0, on: false, cw: 0, ch: 0 };
   // Blink (11-08): MediaPipe blendshape eyeBlinkRight/Left (0 open .. 1 closed) per EYE_LINES entry (0 = subject's right
   // eye, landmarks 33/133; 1 = left). NaN until the model returns blendshapes; drawing then falls back to the lid gap.
@@ -4220,8 +4229,9 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     }
     // Is the lower face uncovered? The share of cheek / chin landmarks (current frame) that this fresh mask calls skin.
     let hit = 0;
+    const MX = segPose ? segPose.sx : sx, MY = segPose ? segPose.sy : sy;   // landmarks of the mask's own frame
     for (const i of FOUND_COVER_PTS) {
-      const px = clamp(Math.floor(sx[i] * mw), 0, mw - 1), py = clamp(Math.floor(sy[i] * mh), 0, mh - 1);
+      const px = clamp(Math.floor(MX[i] * mw), 0, mw - 1), py = clamp(Math.floor(MY[i] * mh), 0, mh - 1);
       if (foundSkinBin[py * mw + px] > 127) hit++;
     }
     foundOcc = smooth01(TUNING.foundOccCover[0], TUNING.foundOccCover[1], hit / FOUND_COVER_PTS.length);
@@ -4241,18 +4251,20 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
       foundSkinRgba[i * 4 + 3] = 255;
     }
     foundSkinReady = true;
-    if (hasFace) snapSegPos(); else segWarpReady = false;
+    // A worker mask sent while no face was tracked has no pose of its own: no warp rather than the wrong one.
+    if (hasFace && (segPose || !segWorker.ready)) snapSegPos(); else segWarpReady = false;
     updateOccGates(mw, mh, cat);
     renderer.uploadFoundSkin(foundSkinRgba, mw, mh);
   }
   // Jawline floor per side (uJawFloor): the fresh mask must call every jaw point (pulled 15% toward the cheek, off the
   // mask's soft rim) face skin before the floor turns on; hair or a hand over that jaw turns it off at the next mask.
   function updateJawOcc(mw, mh) {
+    const MX = segPose ? segPose.sx : sx, MY = segPose ? segPose.sy : sy;
     for (let side = 0; side < 2; side++) {
       const cheek = side ? 280 : 50;
       let hit = 0;
       for (const i of JAW_COVER_PTS[side]) {
-        const qx = sx[i] + (sx[cheek] - sx[i]) * 0.15, qy = sy[i] + (sy[cheek] - sy[i]) * 0.15;
+        const qx = MX[i] + (MX[cheek] - MX[i]) * 0.15, qy = MY[i] + (MY[cheek] - MY[i]) * 0.15;
         const px = clamp(Math.floor(qx * mw), 0, mw - 1), py = clamp(Math.floor(qy * mh), 0, mh - 1);
         if (foundSkinBin[py * mw + px] > 127) hit++;
       }
@@ -4272,8 +4284,9 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
   }
   function occVisShare(pts, cat, mw, mh, allowAccessory) {
     let hit = 0;
+    const MX = segPose ? segPose.sx : sx, MY = segPose ? segPose.sy : sy;
     for (const i of pts) {
-      const px = clamp(Math.floor(sx[i] * mw), 0, mw - 1), py = clamp(Math.floor(sy[i] * mh), 0, mh - 1);
+      const px = clamp(Math.floor(MX[i] * mw), 0, mw - 1), py = clamp(Math.floor(MY[i] * mh), 0, mh - 1);
       if (occPointOk(cat[py * mw + px], allowAccessory)) hit++;
     }
     return hit / Math.max(1, pts.length);
@@ -7280,9 +7293,15 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     const ts = Math.max(Math.round(performance.now()), segWorker.lastTs + 1);
     segWorker.lastTs = ts;
     segWorker.sentAt = performance.now();
-    createImageBitmap(video).then((bitmap) => {
+    // The worker segments the frame these landmarks belong to (frameSrc with the face worker; the copy is taken now,
+    // before processFrame's caller closes it) and the result is applied against them, not against where the face is
+    // by the time it comes back (AR-VIDEO-01: foundation in patches while the head moved).
+    const pose = hasFace ? poseSnapshot() : null;
+    let copy;
+    try { copy = createImageBitmap(frameSrc || video); } catch (e) { copy = createImageBitmap(video); }
+    copy.then((bitmap) => {
       if (!segWorker.w) { bitmap.close(); segmentBusy = false; return; }
-      segWorker.pending = { id, onResult };
+      segWorker.pending = { id, onResult, pose };
       segWorker.w.postMessage({ id, bitmap, ts, conf: segWantsConfidence() }, [bitmap]);
     }).catch(() => { segmentBusy = false; segWorker.errors++; });
   }
@@ -7296,7 +7315,8 @@ export const FACE_TRACKER_HTML = `<!DOCTYPE html>
     if (d.error || !d.cat) { segmentBusy = false; segWorker.errors++; return; }
     const categoryMask = { width: d.w, height: d.h, getAsUint8Array: () => d.cat };
     const confidenceMasks = d.prob ? [null, null, null, { width: d.cw, height: d.h, getAsFloat32Array: () => d.prob }] : undefined;
-    try { p.onResult({ categoryMask, confidenceMasks }); } catch (err) { segmentBusy = false; }
+    segPose = p.pose || null;
+    try { p.onResult({ categoryMask, confidenceMasks }); } catch (err) { segmentBusy = false; } finally { segPose = null; }
   }
   function kickFaceWorker() {
     if (!faceWorker.ready || faceWorker.busy || !faceWorker.fresh || video.readyState < 2) return;
