@@ -6,6 +6,7 @@ import { HomeChatButton } from '@/components/chat/HomeChatButton';
 import { ShadePicker } from '@/components/ui/ShadePicker';
 import { productHref } from '@/lib/routes';
 import { useCartStore } from '@/store/cartStore';
+import { useCompareStore } from '@/store/compareStore';
 import type { Product, ProductOption } from '@/types';
 
 const mockProduct = { id: 'lip', brand: 'Fixture', name: 'Test lip', nameKo: '', category: 'lip',
@@ -29,6 +30,31 @@ jest.mock('@/components/ui/StateViews', () => ({ EmptyState: () => null, ErrorSt
 jest.mock('@expo/vector-icons/Ionicons', () => () => null);
 jest.mock('expo-haptics', () => ({ notificationAsync: async () => {}, NotificationFeedbackType: { Success: 'success' } }));
 jest.mock('@/lib/confirm', () => ({ notify: (...args: unknown[]) => mockNotify(...args) }));
+
+it('updates only the matching comparison when changing a shade in product detail', async () => {
+  useCompareStore.setState({ items: [
+    { productId: 'lip', shadeId: 'first' },
+    { productId: 'other', shadeId: 'other-shade' },
+  ] });
+  let view!: ReactTestRenderer;
+  await act(async () => { view = create(createElement(ProductDetail)); });
+  await act(async () => { view.root.findByType(ShadePicker).props.onSelect(mockProduct.shades[1]); });
+  expect(useCompareStore.getState().items).toEqual([
+    { productId: 'lip', shadeId: 'selected' },
+    { productId: 'other', shadeId: 'other-shade' },
+  ]);
+  await act(async () => { view.unmount(); });
+  useCompareStore.getState().clear();
+});
+
+it('does not add a product to comparison when only its shade is changed', async () => {
+  useCompareStore.getState().clear();
+  let view!: ReactTestRenderer;
+  await act(async () => { view = create(createElement(ProductDetail)); });
+  await act(async () => { view.root.findByType(ShadePicker).props.onSelect(mockProduct.shades[0]); });
+  expect(useCompareStore.getState().items).toEqual([]);
+  await act(async () => { view.unmount(); });
+});
 
 it('keeps the chat-selected non-first shade through product details and the real cart store', async () => {
   useCartStore.getState().reset();
