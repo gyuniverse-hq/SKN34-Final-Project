@@ -663,7 +663,7 @@ function ArTryOn({ routeProductId, routeShadeId, fromVideo, lookMode, comparePar
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       if (isFullscreenAR) setMirrorMode(false);
       else if (sheet) setSheet(null);
-      else if (zoneMenuOpen) setZoneMenuOpen(false);
+      else if (zoneMenuOpen) return false;
       else if (mode === 'chat' && chatOpen) setChatOpen(false);
       else void exitAr(exitToPrevious);
       return true;
