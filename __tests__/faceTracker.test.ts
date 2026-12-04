@@ -392,7 +392,7 @@ describe('face tracker page', () => {
     expect(script).toContain('lobe = mix(lobe, envLobe, envW);');
     expect(script).toContain('float peakness = mix(max(sharpK, sharpF), envPeak, envW);');
     expect(script).toContain('uniform vec4 uEnvGloss;');
-    expect(script).toContain("const EYE_HUD_BUILD = '1202-perf-seg-cool';");
+    expect(script).toContain("const EYE_HUD_BUILD = '1204-seg-pose';");
     expect(script).toContain('float browHair = browA *');
     expect(script).toContain('lookSkinMinFps: 10');
     expect(script).toContain('lookSkinGate');
@@ -1482,7 +1482,7 @@ describe('turning head: makeup follows (11-11 phone, fps 16)', () => {
     expect(script).toContain('vSeg = aSeg;');
     expect(script).toContain("'  vec2 fuv = mix(suv, vSeg, uSegWarp);',");
     expect(script).not.toContain('texture2D(uFoundSkin, suv)');
-    expect(script).toContain('if (hasFace) snapSegPos(); else segWarpReady = false;');
+    expect(script).toContain('if (hasFace && (segPose || !segWorker.ready)) snapSegPos(); else segWarpReady = false;');
     expect(script).toContain('gl.uniform1f(u.uSegWarp, TUNING.foundSegWarp && segWarpReady && foundSkinReady ? 1 : 0);');
   });
 });

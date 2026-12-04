@@ -309,3 +309,20 @@ describe('natural lashes, liner on the lid edge, brow hair overlay (11-16)', () 
     expect(html).toContain('vec3 ownOv = toLin(hardLight(toSrgb(layer(cam, uMascaraAlbedo, uSkinMeanLum, 1.0)), toSrgb(col))) * 0.85;');
   });
 });
+
+describe('segmenter worker mask uses the pose of its own frame (12-04, QA AR-VIDEO-01)', () => {
+  it('snapshots the landmarks when the frame is sent and segments that same frame', () => {
+    expect(html).toContain('const pose = hasFace ? poseSnapshot() : null;');
+    expect(html).toContain('copy = createImageBitmap(frameSrc || video);');
+    expect(html).toContain('segWorker.pending = { id, onResult, pose };');
+  });
+
+  it('applies the result against the stored pose and clears it afterwards', () => {
+    expect(html).toContain('segPose = p.pose || null;');
+    expect(html).toMatch(/p\.onResult\(\{ categoryMask, confidenceMasks \}\); \} catch \(err\) \{ segmentBusy = false; \} finally \{ segPose = null; \}/);
+    // Warp reference, foundation cover, jaw floor and occlusion gates all read the mask frame's landmarks.
+    expect(html).toContain('const X = segPose ? segPose.sx : sx, Y = segPose ? segPose.sy : sy;');
+    expect((html.match(/const MX = segPose \? segPose\.sx : sx, MY = segPose \? segPose\.sy : sy;/g) || []).length).toBe(3);
+    expect(html).toContain('if (hasFace && (segPose || !segWorker.ready)) snapSegPos(); else segWarpReady = false;');
+  });
+});
