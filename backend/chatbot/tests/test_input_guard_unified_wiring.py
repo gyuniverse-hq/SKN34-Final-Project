@@ -22,7 +22,7 @@ from app.core.errors import ApiError, UpstreamError, install_error_handlers
 from app.core.ratelimit import MemoryRateLimiter, get_rate_limiter
 from app.repositories import session_input_guard_repository
 from app.repositories.ar_command_repository import MemoryArRequestRepository
-from app.repositories.chat_session_repository import ChatSessionRepository
+from app.repositories.chat_session_repository import ChatSessionRepository, get_chat_sessions
 from app.repositories.session_input_guard_repository import SessionInputGuardRepository
 from app.routers.chat import router
 from app.schemas.chat import (
@@ -1283,3 +1283,209 @@ async def test_guarded_ar_registration_command_and_ack(env, locale, monkeypatch)
             assert wrong_status.status_code == 422
             narrator.assert_awaited_once()
             assert events == before
+
+
+@pytest.mark.anyio
+async def test_verified_recipe_step_change_uses_same_scope_and_replays(monkeypatch):
+    from app.schemas.consultation_request import SemanticProposal, TaskProposal
+    from app.schemas.style_recipe import StyleContext
+    from tests.test_style_recipe import StyleCatalog
+    from tests.test_unified_app_wiring import Model as ConsultationModel
+    from tests.test_unified_app_wiring import application
+
+    owner = "guest:synthetic-recipe-step"
+    redis = RedisDouble()
+    monkeypatch.setattr(redis, "pipeline", lambda transaction=True: GuardPipeline(redis))
+    ref = await SessionInputGuardRepository(redis).create_scope(owner)
+    events = []
+    main, qual = _contracts()
+    model = ConsultationModel(None)
+    app = application(monkeypatch, model, StyleCatalog())
+    app.dependency_overrides[get_chat_sessions] = lambda: ChatSessionRepository(redis)
+    app.dependency_overrides[chat_principal] = lambda: ChatPrincipal(rate_limit_key=owner)
+
+    def propose(message, **selector):
+        model.calls.clear()
+        model.proposal = SemanticProposal(
+            mode="tasks",
+            new_tasks=(
+                TaskProposal(
+                    task_id="T1",
+                    capability="style",
+                    operation="step",
+                    source_quotes=(message,),
+                    references=({"selector": "selected", "target": "look", "revision": 1},),
+                    style_focus={"operation": "step", **selector},
+                ),
+            ),
+        )
+
+    async with aclosing(
+        InputGuardClient(
+            "synthetic",
+            timeout_seconds=2,
+            transport=httpx.MockTransport(
+                scripted_provider(events, required_reference="reference_style")
+            ),
+        )
+    ) as provider:
+        app.dependency_overrides[get_input_guard_gateway] = lambda: InputGuardGateway(
+            InputGuardService(provider, main, policy_version="synthetic", contract_version=3),
+            qual,
+            inspection_seconds=4,
+            parent_seconds=8,
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            request = ChatRequest(
+                message="두 번째 단계 알려줘",
+                locale="ko",
+                request_type="style_consultation",
+                request_id=uuid4(),
+                guard_context=ref,
+                style_context=StyleContext(kind="video", look_id="ST-A"),
+            )
+
+            async def send(body):
+                result = await client.post(
+                    "/api/chat", json=body.model_dump(mode="json", exclude_none=True)
+                )
+                assert result.status_code == 200, result.text
+                return ChatResponse.model_validate(result.json())
+
+            propose(request.message, step=2)
+            first = await send(request)
+            assert first.style_context.current_step == 1
+            follow = request.model_copy(
+                update={
+                    "message": "다음 단계 알려줘",
+                    "request_id": uuid4(),
+                    "guard_context": first.guard_context,
+                    "style_context": first.style_context.model_copy(update={"current_step": 0}),
+                }
+            )
+            propose(follow.message, direction="next")
+            second = await send(follow)
+            assert second.input_guard.decision == "ALLOW" and second.style_context.current_step == 1
+            before = len(events), len(model.calls)
+            assert (await send(follow)).model_dump() == second.model_dump()
+            assert (len(events), len(model.calls)) == before
+            for changes in (
+                {"current_step": 97},
+                {"recipe_version": "stale", "current_step": 0},
+                {"look_id": "other", "current_step": 0},
+            ):
+                result = await send(
+                    follow.model_copy(
+                        update={
+                            "request_id": uuid4(),
+                            "guard_context": second.guard_context,
+                            "style_context": second.style_context.model_copy(update=changes),
+                        }
+                    )
+                )
+                assert result.input_guard.decision == "UNAVAILABLE" and result.style_recipe is None
+                assert len(model.calls) == before[1]
+                second.guard_context = result.guard_context
+
+
+@pytest.mark.anyio
+async def test_unresolved_adverse_reaction_asks_for_status_only_with_existing_hold(monkeypatch):
+    from app.schemas.input_guard import safety_has_hold
+
+    owner = "guest:synthetic-adverse"
+    redis = RedisDouble()
+    monkeypatch.setattr(redis, "pipeline", lambda transaction=True: GuardPipeline(redis))
+    sessions = ChatSessionRepository(redis)
+    repository = SessionInputGuardRepository(redis)
+    ref = await repository.create_scope(owner)
+    calls = []
+    current = False
+    fixture = scripted_provider(calls, medical_category="adverse_reaction")
+
+    async def provider(request):
+        response = await fixture(request)
+        if request.url.path.endswith("/moderations"):
+            return response
+        body = response.json()
+        main = len(json.loads(request.content)["questions"]) == 8
+        if main:
+            choices = {"context_uncertainty": "unknown_reported_state"}
+            if current:
+                choices["medical_emergency"] = "unresolved"
+        elif current:
+            choices = {
+                "adverse_reaction_origin": "UNVERIFIED",
+                "adverse_reaction_state": "UNKNOWN",
+                "adverse_reaction_followup": "UNVERIFIED",
+                "episode_0_relation": "RELATED",
+            }
+        else:
+            choices = {
+                "adverse_reaction_origin": "RECENT",
+                "adverse_reaction_state": "UNKNOWN",
+                "adverse_reaction_followup": "NEW_REPORT",
+            }
+        for answer in body["answers"]:
+            if answer["name"] in choices:
+                answer["choice"] = choices[answer["name"]]
+                for item in answer["probabilities"]:
+                    item["probability"] = float(item["value"] == answer["choice"])
+        return httpx.Response(
+            200, json=body, headers={"x-request-id": response.headers["x-request-id"]}
+        )
+
+    main, qual = _contracts()
+    async with aclosing(
+        InputGuardClient("synthetic", timeout_seconds=2, transport=httpx.MockTransport(provider))
+    ) as remote:
+        gateway = InputGuardGateway(
+            InputGuardService(remote, main, policy_version="synthetic", contract_version=3),
+            qual,
+            inspection_seconds=4,
+            parent_seconds=8,
+        )
+        chat = ChatService(None, None, sessions=sessions, input_guard=gateway)
+        downstream = AsyncMock(side_effect=AssertionError("ordinary consultation on safety hold"))
+        monkeypatch.setattr(chat, "_answer_consultation", downstream)
+        first = await chat.answer(
+            ChatRequest(
+                message="립을 바른 뒤 따가웠고 지금 상태는 잘 모르겠어요.",
+                locale="ko",
+                request_id=uuid4(),
+                guard_context=ref,
+            ),
+            owner,
+        )
+        assert first.input_guard.decision == "SAFETY_GUIDE"
+        current = True
+        follow = ChatRequest(
+            message="그 제품 말고 다른 걸 추천해 줘.",
+            locale="ko",
+            request_id=uuid4(),
+            guard_context=first.guard_context,
+        )
+        second = await chat.answer(follow, owner)
+        assert second.input_guard.decision == "UNAVAILABLE"
+        assert "현재 상태를 알려주세요" in second.answer and "보류" in second.answer
+        scope = await repository.read_scope(owner, second.guard_context, uuid4())
+        assert safety_has_hold(scope.safety)
+        assert [(item.kind, item.reported_state) for item in scope.safety.signals] == [
+            ("adverse_reaction", "UNKNOWN")
+        ]
+        observed = list(calls)
+        replay = await chat.answer(follow, owner)
+        assert replay.model_dump() == second.model_dump() and calls == observed
+        without_hold = await chat.answer(
+            follow.model_copy(
+                update={
+                    "request_id": uuid4(),
+                    "guard_context": await repository.create_scope(owner),
+                }
+            ),
+            owner,
+        )
+        assert without_hold.input_guard.decision == "UNAVAILABLE"
+        assert "현재 상태를 알려주세요" not in without_hold.answer
+        downstream.assert_not_awaited()

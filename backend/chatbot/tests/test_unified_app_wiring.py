@@ -1745,3 +1745,47 @@ async def test_guest_cannot_gain_saved_color_from_a_semantic_need(monkeypatch):
     assert response.json()["code"] == "consultation_memory_unavailable"
     catalog.search_options.assert_not_awaited()
     assert len(model.calls) == 1
+
+
+@pytest.mark.anyio
+async def test_unified_recipe_moves_from_current_step_in_each_direction(monkeypatch):
+    from tests.test_style_recipe import StyleCatalog
+
+    model = Model(None)
+    app = application(monkeypatch, model, StyleCatalog())
+    style = {"kind": "video", "lookId": "ST-A"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        for message, selector, expected in (
+            ("두 번째 단계 알려줘", {"step": 2}, 1),
+            ("다음 단계 알려줘", {"direction": "next"}, 2),
+            ("이전 단계로 가줘", {"direction": "previous"}, 1),
+        ):
+            model.calls.clear()
+            model.proposal = SemanticProposal(
+                mode="tasks",
+                new_tasks=(
+                    TaskProposal(
+                        task_id="T1",
+                        capability="style",
+                        operation="step",
+                        source_quotes=(message,),
+                        references=({"selector": "selected", "target": "look", "revision": 1},),
+                        style_focus={"operation": "step", **selector},
+                    ),
+                ),
+            )
+            result = await client.post(
+                "/api/chat",
+                headers=GUEST,
+                json={
+                    "message": message,
+                    "locale": "ko",
+                    "requestType": "style_consultation",
+                    "styleContext": style,
+                },
+            )
+            assert result.status_code == 200, result.text
+            style = result.json()["styleContext"]
+            assert (style["lookId"], style["currentStep"]) == ("ST-A", expected)

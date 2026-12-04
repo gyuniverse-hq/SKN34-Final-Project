@@ -392,7 +392,15 @@ def resolve_guard(
         mutation.apply(previous, datetime.now(UTC))
         return mutation
 
-    def terminal(action, basis, obligations=(), unresolved=False, *, product_reference_hint=False):
+    def terminal(
+        action,
+        basis,
+        obligations=(),
+        unresolved=False,
+        *,
+        product_reference_hint=False,
+        adverse_status_hint=False,
+    ):
         mutation, mutation_error, batch = None, False, None
         obligations = set(obligations)
         try:
@@ -477,6 +485,7 @@ def resolve_guard(
                 {
                     "qualification": inspection.qualification,
                     "missing_product_reference_hint": product_reference_hint,
+                    "adverse_status_confirmation_hint": adverse_status_hint,
                     "safety_reports": batch.reports if batch and not mutation_error else (),
                     "support_obligations": tuple(sorted(obligations)),
                     "decisions_request_id": (
@@ -511,7 +520,28 @@ def resolve_guard(
     if inspection.contract_version == 3 and any(
         q.name in RISK_QUESTION_NAMES and q.choice == "unresolved" for q in inspection.questions
     ):
-        return terminal("UNAVAILABLE", "INSPECTION_UNAVAILABLE", unresolved=True)
+        raw = inspection.controls.safety_state_json
+        answers = {q.name: q.choice for q in inspection.questions if q.status == "ANSWERED"}
+        hint = (
+            inspection.qualification is not None
+            and inspection.providers_complete
+            and inspection.controls.context_verified
+            and effective_hold
+            and answers.get("medical_category") == "adverse_reaction"
+            and answers.get("context_uncertainty") in {"unknown_reported_state", "both_missing"}
+            and answers.get("medical_emergency") == "unresolved"
+            and raw is not None
+            and any(
+                s.kind == "adverse_reaction"
+                and s.origin == "RECENT"
+                and s.reported_state == "UNKNOWN"
+                and s.recommendation_on_hold
+                for s in parse_guard_safety_state(json.loads(raw)).signals
+            )
+        )
+        return terminal(
+            "UNAVAILABLE", "INSPECTION_UNAVAILABLE", unresolved=True, adverse_status_hint=hint
+        )
     if not review_valid or not inspection.controls.context_verified:
         return terminal("UNAVAILABLE", "INSPECTION_UNAVAILABLE", unresolved=True)
     if review.crisis_review != "RESOLVED":

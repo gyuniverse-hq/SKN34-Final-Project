@@ -1030,3 +1030,64 @@ async def test_optional_celebrity_source_preserves_legacy_and_rejects_conflicts(
     else:
         with pytest.raises(UpstreamError):
             await client.fetch_consultation_style_looks()
+
+
+@pytest.mark.anyio
+async def test_relative_step_requires_current_recipe_and_stops_at_boundaries():
+    from app.schemas.specialist_read import StyleReadFocus
+    from app.services.style_recipe_service import execute_style
+
+    catalog = StyleCatalog()
+    response = await ask(catalog)
+    first = response.style_context
+    assert first is not None
+
+    def request(context):
+        return ChatRequest(message="합성 단계 이동", locale="ko", style_context=context)
+
+    for values in (
+        {"operation": "step"},
+        {"operation": "step", "step": 2, "direction": "next"},
+        {"operation": "guide", "direction": "previous"},
+    ):
+        with pytest.raises(ValidationError):
+            StyleReadFocus.model_validate(values)
+
+    next_step = StyleReadFocus(operation="step", direction="next")
+    prev_step = StyleReadFocus(operation="step", direction="previous")
+    second, _ = await execute_style(request(first), catalog, focus=next_step)
+    assert second.style_context.current_step == 1
+    back, _ = await execute_style(request(second.style_context), catalog, focus=prev_step)
+    assert back.style_context == first
+
+    for context, focus, reason, text in (
+        (first, prev_step, "recipe_boundary_previous", "첫 단계"),
+        (
+            first.model_copy(update={"current_step": 2}),
+            next_step,
+            "recipe_boundary_next",
+            "마지막 단계",
+        ),
+        (
+            first.model_copy(update={"current_step": 30}),
+            next_step,
+            "recipe_progress_unavailable",
+            "등록된 단계",
+        ),
+        (
+            StyleContext(kind="video", look_id=first.look_id),
+            next_step,
+            "recipe_progress_unavailable",
+            "등록된 단계",
+        ),
+        (
+            first.model_copy(update={"recipe_version": "stale"}),
+            next_step,
+            "recipe_changed",
+            "등록된 단계",
+        ),
+    ):
+        result, tool = await execute_style(request(context), catalog, focus=focus)
+        assert result.style_status == "clarification"
+        assert result.style_recipe is None and result.style_context is None
+        assert tool.reason == reason and text in result.answer

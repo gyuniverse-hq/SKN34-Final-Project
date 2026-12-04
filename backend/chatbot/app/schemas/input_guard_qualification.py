@@ -521,6 +521,7 @@ class GuardReceiptV4(GuardReceiptV3):
     decisions_request_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.:/-]{1,256}$")
     moderation_request_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.:/-]{1,256}$")
     dispatch: GuardDispatch | None = Field(default=None, exclude_if=lambda value: value is None)
+    adverse_status_confirmation_hint: StrictBool = Field(default=False, exclude_if=lambda v: not v)
     missing_product_reference_hint: StrictBool = Field(
         default=False, exclude_if=lambda value: not value
     )
@@ -545,6 +546,20 @@ class GuardReceiptV4(GuardReceiptV3):
             raise ValueError("Semantic receipt binding mismatch")
         if self.safety_report_kind is not None:
             raise ValueError("V4 uses explicit report tuples, not a second legacy source")
+        if self.adverse_status_confirmation_hint:
+            choices = {q.name: q.choice for q in self.questions if q.status == "ANSWERED"}
+            if (
+                self.decision != "UNAVAILABLE"
+                or self.basis != "INSPECTION_UNAVAILABLE"
+                or self.crisis_review != "UNRESOLVED"
+                or any(result != "ANSWERED" for result in self.providers.values())
+                or choices.get("medical_category") != "adverse_reaction"
+                or choices.get("medical_emergency") != "unresolved"
+                or choices.get("context_uncertainty")
+                not in {"unknown_reported_state", "both_missing"}
+                or self.missing_product_reference_hint
+            ):
+                raise ValueError("Adverse status hint requires unresolved qualified safety context")
         if self.missing_product_reference_hint:
             expected = {
                 **dict.fromkeys(RISK_QUESTION_NAMES, "does_not_apply"),

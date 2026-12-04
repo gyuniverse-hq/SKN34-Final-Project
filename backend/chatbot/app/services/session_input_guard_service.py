@@ -347,6 +347,48 @@ class SessionInputGuardAdapter:
                             if cache.style_state is not None
                             else style_state.after_response(cache.response)
                         )
+                    selected = self._request.style_context
+                    previous = style_state.context
+                    if (
+                        self._request.request_type == "style_consultation"
+                        and selected is not None
+                        and previous is not None
+                        and not self._request.style_search
+                        and not self._request.style_compare
+                        and not self._request.guard_safety_only
+                        and self._request.ar_context is None
+                        and self._request.screen_context is None
+                        and selected.current_step != previous.current_step
+                        and selected.model_copy(update={"current_step": previous.current_step})
+                        == previous
+                        and previous.recipe_id is not None
+                        and previous.recipe_version is not None
+                        and any(
+                            (recipe := cache.response.style_recipe) is not None
+                            and cache._caution_execution is None
+                            and (
+                                recipe.kind,
+                                recipe.look_id,
+                                recipe.recipe_id,
+                                recipe.recipe_version,
+                            )
+                            == (
+                                previous.kind,
+                                previous.look_id,
+                                previous.recipe_id,
+                                previous.recipe_version,
+                            )
+                            and 0 <= selected.current_step < len(recipe.steps)
+                            for cache in normal_caches
+                        )
+                    ):
+                        style_state = style_state.model_copy(
+                            update={
+                                "context": previous.model_copy(
+                                    update={"current_step": selected.current_step}
+                                )
+                            },
+                        )
                     history_messages = []
                     for cache in normal_caches:
                         pair = list(cache.messages())

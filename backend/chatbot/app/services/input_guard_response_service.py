@@ -67,7 +67,9 @@ def guard_response(
                 and pending_support(parse_guard_safety_state(json.loads(safety_json)))
             )
         )
-        if held:
+        if getattr(receipt, "adverse_status_confirmation_hint", False):
+            answer = text["unavailable_held"] + "\n\n" + text["clarify_safety"]
+        elif held:
             answer = text["unavailable_held"]
         elif getattr(receipt, "missing_product_reference_hint", False):
             answer = text["clarify_product"]

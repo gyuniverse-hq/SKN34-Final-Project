@@ -86,6 +86,8 @@ TEXT = {
         "none": "단계 자료가 부족합니다. 영상의 화장 순서를 추측하지 않습니다.",
         "step": "현재 단계",
         "step_missing": "요청한 단계가 없습니다. 등록된 단계를 선택해 주세요.",
+        "step_first": "이미 첫 단계예요.",
+        "step_last": "이 레시피의 마지막 단계예요.",
         "synthetic": "테스트용 합성 콘텐츠입니다.",
         "unsupported": (
             "현재 단계 안내와 등록 상품 확인을 지원합니다. 상"
@@ -123,6 +125,8 @@ TEXT = {
         "none": ("Step information is insufficient. The video's makeup order will not be guessed."),
         "step": "Current step",
         "step_missing": "That step is unavailable. Please choose a listed step.",
+        "step_first": "This is already the first step.",
+        "step_last": "This is the last step in this recipe.",
         "synthetic": "Synthetic test content.",
         "unsupported": (
             "Step guidance and registered product r"
@@ -159,6 +163,8 @@ TEXT = {
         "none": "手順の情報が不足しています。動画の順序を推測しません。",
         "step": "現在の手順",
         "step_missing": "指定された手順はありません。登録された手順を選んでください。",
+        "step_first": "すでに最初の手順です。",
+        "step_last": "このレシピの最後の手順です。",
         "synthetic": "テスト用の合成コンテンツです。",
         "unsupported": (
             "手順案内と登録製品の確認に対応しています。製品推薦とAR"
@@ -186,6 +192,8 @@ TEXT = {
         "none": "步骤资料不足，不会猜测视频的化妆顺序。",
         "step": "当前步骤",
         "step_missing": "没有请求的步骤，请选择已列出的步骤。",
+        "step_first": "现在已是第一步。",
+        "step_last": "这是此妆容的最后一步。",
         "synthetic": "合成测试内容。",
         "unsupported": "目前支持步骤指导和已登记产品查询，不会将产品推荐和AR执行视为已一并完成。",
     },
@@ -562,6 +570,17 @@ async def execute_style(req, catalog, *, focus: StyleReadFocus | None = None):
         requested_step = focus.step if focus else explicit_step(message)
         if focus and focus.operation == "step" and changed:
             return empty("clarification", "recipe_changed", "step_missing")
+        if focus and focus.direction is not None:
+            if (
+                not context.recipe_id
+                or not context.recipe_version
+                or context.current_step >= len(steps)
+            ):
+                return empty("clarification", "recipe_progress_unavailable", "step_missing")
+            requested_step = context.current_step + 1 + (1 if focus.direction == "next" else -1)
+            if requested_step not in range(1, len(steps) + 1):
+                key = "step_last" if focus.direction == "next" else "step_first"
+                return empty("clarification", f"recipe_boundary_{focus.direction}", key)
         if requested_step is not None and not changed:
             if requested_step < 1 or requested_step > len(steps):
                 return empty("clarification", "step_unavailable", "step_missing")
