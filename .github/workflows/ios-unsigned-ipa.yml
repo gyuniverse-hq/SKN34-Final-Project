@@ -1,0 +1,88 @@
+# lxp-ios 패턴: Apple 유료 계정 없이 서명 없는 IPA artifact 생성
+# 실기 설치에는 별도 서명이 필요합니다.
+name: ios-unsigned-ipa
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      CI: "1"
+      EXPO_PUBLIC_API_BASE_URL: https://d393jxtpqi177j.cloudfront.net
+      EXPO_PUBLIC_SUPABASE_URL: https://htlykvanutehqgqufytf.supabase.co
+      EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY }}
+      EXPO_PUBLIC_ENABLE_SKIN_ANALYSIS: "0"
+      EXPO_PUBLIC_INPUT_GUARD_ENABLED: "true"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Select newest Xcode
+        run: |
+          XC=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1)
+          if [ -n "$XC" ]; then
+            sudo xcode-select -s "$XC"
+          fi
+          xcodebuild -version
+          echo "::notice::$(xcodebuild -version | tr '\n' ' ')"
+
+      - name: Ensure iOS bundle identifier
+        run: |
+          node -e "const fs=require('fs');const f='app.json';const j=JSON.parse(fs.readFileSync(f,'utf8'));j.expo.ios=j.expo.ios||{};j.expo.ios.bundleIdentifier=j.expo.ios.bundleIdentifier||'com.kbeautyar.app';fs.writeFileSync(f,JSON.stringify(j,null,2)+'\n')"
+
+      - run: npm ci
+
+      - name: Prebuild iOS project
+        run: npx expo prebuild -p ios --clean
+
+      - name: Build (unsigned)
+        run: |
+          WS=$(ls -d ios/*.xcworkspace | head -1)
+          SCHEME=$(basename "$WS" .xcworkspace)
+          echo "workspace=$WS scheme=$SCHEME"
+          set +e
+          xcodebuild -workspace "$WS" -scheme "$SCHEME" -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            > xcodebuild.log 2>&1
+          status=$?
+          set -e
+          if [ $status -ne 0 ]; then
+            grep -E "error:|fatal error|Error:" xcodebuild.log | sort -u | head -25 | while IFS= read -r l; do
+              echo "::error::${l:0:900}"
+            done
+            tail -80 xcodebuild.log | while IFS= read -r l; do
+              echo "::warning::${l:0:900}"
+            done
+            exit $status
+          fi
+          tail -5 xcodebuild.log
+
+      - name: Package IPA
+        run: |
+          APP=$(ls -d build/Build/Products/Release-iphoneos/*.app | head -1)
+          echo "app=$APP"
+          mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry VISHUE-unsigned.ipa Payload
+          ls -lh VISHUE-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VISHUE-unsigned-ipa
+          path: VISHUE-unsigned.ipa
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: xcodebuild-log
+          path: xcodebuild.log
+          if-no-files-found: ignore
