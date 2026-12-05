@@ -4,6 +4,17 @@ name: ios-unsigned-ipa
 
 on:
   workflow_dispatch:
+  push:
+    branches: [chore/ios-unsigned-ipa]
+    paths:
+      - .github/workflows/ios-unsigned-ipa.yml
+      - app.json
+      - package.json
+      - package-lock.json
+      - app/**
+      - components/**
+      - modules/**
+      - assets/**
 
 jobs:
   build:
