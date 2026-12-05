@@ -93,10 +93,16 @@ class SessionGuardCachedResponse(GuardModel):
         return self
 
     def messages(self) -> tuple[RecentChatMessage, ...]:
+        user_message = RecentChatMessage(
+            id=str(self.binding.request_id) + ":user", role="user", text=self.user_text
+        )
+        ar_result = self.response.ar_result
+        # AR proposals are acknowledged and narrated separately.
+        if self.response.answer == "" and ar_result is not None and ar_result.status == "proposed":
+            return (user_message,)
+
         return (
-            RecentChatMessage(
-                id=str(self.binding.request_id) + ":user", role="user", text=self.user_text
-            ),
+            user_message,
             RecentChatMessage(
                 id=str(self.binding.request_id) + ":assistant",
                 role="assistant",
