@@ -1099,6 +1099,8 @@ async def test_guarded_ar_registration_command_and_ack(env, locale, monkeypatch)
     storage = SessionInputGuardRepository(redis)
     ref = await storage.create_scope(owner)
     session, request_id, command_id = uuid4(), uuid4(), uuid4()
+    next_request_id, next_command_id = uuid4(), uuid4()
+    command_ids = {request_id: command_id, next_request_id: next_command_id}
     choice = "adjust_intensity/lip/down"
     events = []
     async with aclosing(
@@ -1125,10 +1127,10 @@ async def test_guarded_ar_registration_command_and_ack(env, locale, monkeypatch)
         )
 
         async def run(req, context, decision, **kwargs):
-            assert set(events) == {"main", "moderation", "qualification"}
+            assert set(events[-3:]) == {"main", "moderation", "qualification"}
             events.append("ar")
             return ChatResponse(
-                answer="합성 제안",
+                answer="",
                 products=[],
                 ar_result=ArResult(
                     request_id=req.request_id,
@@ -1136,9 +1138,9 @@ async def test_guarded_ar_registration_command_and_ack(env, locale, monkeypatch)
                     action_proposal=ArControlProposal(
                         action="ar_control",
                         choice=choice,
-                        command_id=command_id,
+                        command_id=command_ids[req.request_id],
                         session_id=session,
-                        expected_state_version=7,
+                        expected_state_version=req.ar_context.state_version,
                     ),
                 ),
             )
@@ -1284,6 +1286,38 @@ async def test_guarded_ar_registration_command_and_ack(env, locale, monkeypatch)
             assert wrong_status.status_code == 422
             narrator.assert_awaited_once()
             assert events == before
+
+            next_context = {
+                **context,
+                "stateVersion": 8,
+                "previousAdjustmentId": str(command_id),
+            }
+            next_registration = await http.post(
+                "/api/chat/guard-ar-context",
+                json={
+                    **registration,
+                    "guardContext": body["guardContext"],
+                    "arContext": next_context,
+                },
+            )
+            assert next_registration.is_success, next_registration.text
+            next_response = await http.post(
+                "/api/chat",
+                json={
+                    "message": "조금만 더 연하게" if locale == "ko" else "A little lighter",
+                    "locale": locale,
+                    "requestId": str(next_request_id),
+                    "requestType": "ar_command",
+                    "guardContext": body["guardContext"],
+                    "arContext": next_context,
+                    "arSource": next_registration.json(),
+                },
+            )
+            assert next_response.is_success, next_response.text
+            next_body = next_response.json()
+            assert "arResult" in next_body, (next_body.get("inputGuard"), events)
+            assert next_body["arResult"]["actionProposal"]["commandId"] == str(next_command_id)
+            assert next_body["guardContext"]["version"] == body["guardContext"]["version"] + 1
 
 
 @pytest.mark.anyio
