@@ -181,6 +181,53 @@ button:disabled,
   background: rgba(28, 18, 22, 0.52);
   backdrop-filter: blur(2px);
 }
+.membership-nudge-card {
+  border: 0; padding: 0; margin: auto; width: min(410px, calc(100% - 24px));
+  max-height: calc(100dvh - 24px); border-radius: 23px; color: #271d38;
+  background: #fff; box-shadow: 0 18px 68px #27143845; overscroll-behavior: contain;
+}
+.membership-nudge-card::backdrop { background: #27172242; backdrop-filter: blur(2px); }
+.membership-nudge-layout { position: relative; padding: 10px; }
+.membership-nudge-close {
+  position: absolute; z-index: 2; right: 14px; top: 14px; width: 44px; height: 44px;
+  border: 0; border-radius: 50%; color: white; background: #28135485; font-size: 25px; cursor: pointer;
+}
+.membership-nudge-hero {
+  position: relative; isolation: isolate; overflow: hidden; border-radius: 15px;
+  background: linear-gradient(115deg,#4823a9,#663ace 62%,#9c75ea); color: white;
+}
+.membership-nudge-hero img {
+  position: absolute; right: 0; width: 52%; height: 100%; object-fit: cover;
+  object-position: 70% center; mix-blend-mode: luminosity; opacity: .55;
+  mask-image: linear-gradient(90deg,transparent,#000 48%);
+}
+.membership-nudge-hero::after {
+  content: ""; position: absolute; right: -40px; bottom: -67px; width: 160px; height: 100px;
+  border: 14px solid #cfb6ff66; border-radius: 50%; transform: rotate(-34deg); pointer-events: none;
+}
+.membership-nudge-pass-copy { position: relative; z-index: 1; padding: 22px 16px; }
+.membership-nudge-pass-copy h2 { margin: 0; font-size: 14px; font-weight: 800; }
+.membership-nudge-pass-copy p { margin: 0; }
+.membership-nudge-pass-copy .membership-nudge-price { margin: 6px 0 14px; font-size: clamp(38px,10vw,48px); font-weight: 800; line-height: 1; letter-spacing: -.045em; }
+.membership-nudge-price small { font-size: 16px; }
+.membership-nudge-price span { font-size: .65em; }
+.membership-nudge-pass-copy p:last-child { font-size: 13px; }
+.membership-nudge-body { padding: 14px 4px 0; }
+.membership-nudge-grid { list-style: none; display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; padding: 0; margin: 0; }
+.membership-nudge-grid li { display: grid; align-content: start; gap: 4px; padding: 11px; border: 1px solid #e8def4; border-radius: 12px; background: #ffffffe0; word-break: keep-all; }
+.membership-nudge-grid strong { color: #493064; font-size: 14px; }
+.membership-nudge-grid span { color: #644e56; font-size: 12px; line-height: 1.45; }
+.membership-nudge-prompt { margin: 16px 0 7px; font-size: 13px; font-weight: 700; }
+.membership-nudge-stores { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.membership-nudge-stores a { display: flex; align-items: center; justify-content: space-between; min-height: 44px; padding: 0 12px; border-radius: 12px; background: linear-gradient(115deg,#352346,#56327b); color: white; font-weight: 700; text-decoration: none; }
+.membership-nudge-stores a:hover { background: #53317a; }
+.membership-nudge-later { width: 100%; min-height: 44px; border: 0; background: transparent; color: #634752; font: inherit; font-size: 14px; cursor: pointer; }
+.membership-nudge-later:hover { text-decoration: underline; }
+.membership-nudge-card :focus-visible { outline: 2px solid #96355e; outline-offset: 2px; }
+@media (prefers-reduced-motion: no-preference) {
+  .membership-nudge-card[open] { animation: membership-nudge-in .22s ease-out; }
+  @keyframes membership-nudge-in { from { opacity: 0; transform: translateY(8px); } }
+}
 .app-guide-dialog {
   position: relative;
   width: min(440px, 100%);
