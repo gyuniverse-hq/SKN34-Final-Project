@@ -136,6 +136,10 @@ internal object SkinImages {
     } finally { crop.release(); resized.release(); encoded.release(); jpeg?.release() }
   }
 
+  /** v4.1 acne full-image tensor: matches web `acneTensor` / full-rgb-pillow-bilinear-256-224-v1. */
+  fun acneTensor(image: Mat): FloatArray =
+    SkinResampling.acneNormalize(rgb(image), image.cols(), image.rows())
+
   private fun rgb(image: Mat): ByteArray {
     val converted = Mat()
     try {
