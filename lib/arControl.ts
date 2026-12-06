@@ -12,8 +12,38 @@ export interface ControlResult {
   before?: unknown;
   after?: unknown;
   renderPending?: true;
-  featuredShade?: { brand:string; product:string; productKo:string; shade:string; shadeNumber?:string; family?:ColorFamily;
+  featuredShade?: { productId?: string; shadeId?: string; brand:string; product:string; productKo:string; shade:string; shadeNumber?:string; family?:ColorFamily;
     lightness?: ShadePreference['lightness']; chroma?: ShadePreference['chroma'] };
+}
+
+function shadeReference(value: unknown) {
+  if (!value || typeof value !== 'object') return undefined;
+  const { productId, shadeId } = value as Record<string, unknown>;
+  if (typeof productId !== 'string' || typeof shadeId !== 'string' ||
+      !productId.trim() || !shadeId.trim() || productId.length > 128 || shadeId.length > 128) return undefined;
+  return { productId, shadeId };
+}
+
+/** Keep only catalog references and render state in guarded narration requests. */
+export function guardedArReplyDetails(choice: string, outcome: ControlResult, displayMode: ControlScreen['displayMode']) {
+  const data = outcome.data as { count?: unknown; shades?: unknown; center?: unknown; product?: unknown } | undefined;
+  if (choice.startsWith('find_shades/') && outcome.status === 'OK' && Array.isArray(data?.shades)) {
+    const items = data.shades.slice(0, 12).map(shadeReference).filter(ref => ref !== undefined);
+    const count = typeof data.count === 'number' && Number.isSafeInteger(data.count) && data.count >= items.length &&
+      data.count <= 100_000 ? data.count : undefined;
+    if (items.length || data.shades.length === 0) return { kind: 'lookup', items, count };
+  }
+  if (choice === 'get_state/palette_center' && outcome.status === 'OK') {
+    const shade = shadeReference(data?.center);
+    if (shade || data?.center === null) return { kind: 'palette', shade: shade ?? null };
+  }
+  if (outcome.status === 'APPLIED' || outcome.status === 'NO_CHANGE' ||
+      (outcome.status === 'OK' && outcome.renderPending)) {
+    const shade = shadeReference(outcome.featuredShade) ??
+      shadeReference((outcome.after as { product?: unknown } | undefined)?.product) ?? shadeReference(data?.product);
+    if (shade) return { kind: 'selected', shade, displayMode, renderPending: !!outcome.renderPending };
+  }
+  return undefined;
 }
 export interface ControlArgs extends ShadePreference { name?: string | null; value?: number | null; steps?: number; ordinal?: number; productId?: string; shadeId?: string; previousIntensityChange?: number }
 export type ConfirmPaint = (makeup: MakeupState, strength?: number, modified?: MakeupZone[]) => Promise<'rendered' | 'failed' | 'unknown' | 'stale'>;

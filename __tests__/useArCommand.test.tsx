@@ -666,6 +666,38 @@ it('binds a guarded proposal ACK to its completed Guard reference', async () => 
     .toMatchObject({ commandId, status: 'APPLIED', guardContext: completed });
 });
 
+it('sends only catalog references for a guarded search after its ACK', async () => {
+  const ref = guardRef();
+  const completed = { ...ref, version: 1 };
+  const choice = 'find_shades/lip/red';
+  const control: ControlScreen = { summary: '{}', contextKey: 'lip', catalogApplyKey: 'lip',
+    displayMode: 'face', choices: new Map([[choice, () => ({ status: 'OK', data: {
+      count: 1, shades: [{ productId: 'lip-1', shadeId: '07', product: 'client label' }],
+    } })]]) };
+  mockedPost.mockImplementation(async (path, body) => {
+    if (path === '/api/chat/guard-context') return owned(ref) as never;
+    if (path === '/api/chat/guard-ar-context') return owned({
+      arSessionId: (body as { arSessionId: string }).arSessionId, revision: 1,
+      sourceFingerprint: '1'.repeat(64), expiresAt: ref.expiresAt,
+    }) as never;
+    if (path === '/api/chat/acks') return owned({ received: true }) as never;
+    if (path === '/api/chat/ar-control/reply') return owned({ answer: '레드 립스틱이 있어요.' }) as never;
+    const response = proposed(body as never);
+    return owned({ ...response, guardContext: completed,
+      inputGuard: { decision: 'ALLOW', contextEligible: true },
+      arResult: { ...response.arResult, actionProposal: { action: 'ar_control', choice, commandId,
+        expectedStateVersion: response.arResult.actionProposal.expectedStateVersion } },
+    }) as never;
+  });
+  await act(async () => { view.update(createElement(Harness, { ...initialOptions, control, guardEnabled: true })); });
+  await act(async () => { expect(await hook.send('빨간 립스틱 있어?')).toBe('레드 립스틱이 있어요.'); });
+  const paths = mockedPost.mock.calls.map(([path]) => path);
+  expect(paths.indexOf('/api/chat/acks')).toBeLessThan(paths.indexOf('/api/chat/ar-control/reply'));
+  const feedback = mockedPost.mock.calls.find(([path]) => path === '/api/chat/ar-control/reply')?.[1] as { result: string };
+  expect(JSON.parse(feedback.result)).toEqual({ choice, status: 'OK',
+    details: { kind: 'lookup', count: 1, items: [{ productId: 'lip-1', shadeId: '07' }] } });
+});
+
 it('keeps the exact guarded request after a lost response and retries without registering again', async () => {
   const ref = guardRef();
   let requests = 0;

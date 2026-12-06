@@ -3,7 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { apiPostOwned, subscribeArIdentityChange, type ArRequestOwner } from '@/lib/api';
 import { confirmArAck, pendingArAcks, queueArAck, retryArAcks, retryableArAcks, subscribeArAcks } from '@/lib/arCommandAck';
 import { revealedMakeup } from '@/lib/practice';
-import { reject, type ConfirmPaint, type ControlResult, type ControlScreen } from '@/lib/arControl';
+import { guardedArReplyDetails, reject, type ConfirmPaint, type ControlResult, type ControlScreen } from '@/lib/arControl';
 import { readShadePreference } from '@/lib/arShadePreference';
 import type { Language } from '@/lib/i18n';
 import { geometryFromStyle } from '@/lib/zoneRecipe';
@@ -540,7 +540,8 @@ export function useArCommand(options: Options, store = useMakeupStore) {
           const feedback = await apiPostOwned<{ answer: string }>('/api/chat/ar-control/reply', {
             requestId, commandId: id, message: response.guardContext ? text.trim() : text, locale: opts.locale,
             ...(response.guardContext && { guardContext: response.guardContext }),
-            result: JSON.stringify(response.guardContext ? { choice, status: outcome.status } : { choice,
+            result: JSON.stringify(response.guardContext ? { choice, status: outcome.status,
+              details: guardedArReplyDetails(choice, outcome, opts.control.displayMode) } : { choice,
               displayMode: choice === 'control_camera/swatches_only' && outcome.status === 'APPLIED' ? 'swatches_only' : opts.control.displayMode, ...outcome }),
           }, { expectedOwner: owner, timeoutMs: 15000, signal });
           if (owned() && feedback.data.answer?.trim()) {
