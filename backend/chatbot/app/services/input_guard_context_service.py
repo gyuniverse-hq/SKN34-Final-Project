@@ -57,6 +57,18 @@ def recommendation_hold_for_request(
     return any(relations.get(s.episode_id) != "UNRELATED" for s in active)
 
 
+def uses_ar_tool_reference(controls: GuardControlSnapshot, context_choice: str | None) -> bool:
+    """Leave screen references to AR after the independent safety context check."""
+    evidence = controls.q8_evidence
+    return (
+        controls.context_verified
+        and controls.ar_tool_context
+        and evidence is not None
+        and evidence.reported_state_status == "NOT_RELEVANT"
+        and context_choice in {"missing_reference", "no_missing_context"}
+    )
+
+
 def review_q8_context(
     binding: GuardBinding,
     question: GuardQuestionResultV2 | None,

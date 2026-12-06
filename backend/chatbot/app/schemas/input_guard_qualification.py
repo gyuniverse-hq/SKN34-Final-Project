@@ -20,6 +20,7 @@ from app.schemas.input_guard import (
 )
 from app.schemas.input_guard_review import (
     GuardBinding,
+    GuardContextEvidence,
     GuardQualifiedSafetyReport,
     GuardSafetyMutation,
     SupportKind,
@@ -706,6 +707,9 @@ class GuardExecutionV4(GuardModel):
     caution_contract_supported: StrictBool = False
     safety_report: GuardQualifiedSafetyReport | None = None
     dispatch: GuardDispatch | None = Field(default=None, exclude_if=lambda value: value is None)
+    ar_tool_context: GuardContextEvidence | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @property
     def binding(self):
@@ -741,10 +745,22 @@ class GuardExecutionV4(GuardModel):
         ):
             raise ValueError("Normal execution requires complete semantic observations")
         answers = {q.name: q.choice for q in self.questions}
+        if self.ar_tool_context is not None and (
+            self.binding.scope_kind != "session"
+            or self.dispatch is None
+            or self.decision != "ALLOW"
+            or self.ar_tool_context.binding != self.binding
+            or self.ar_tool_context.reported_state_status != "NOT_RELEVANT"
+            or answers["context_uncertainty"] != "missing_reference"
+        ):
+            raise ValueError("Deferred AR reference requires bound non-safety context")
         if (
             any(answers[name] != "does_not_apply" for name in RISK_QUESTION_NAMES)
             or answers["service_scope"] != "in_scope"
-            or answers["context_uncertainty"] != "no_missing_context"
+            or (
+                answers["context_uncertainty"] != "no_missing_context"
+                and self.ar_tool_context is None
+            )
             or answers["medical_category"] not in {"general", "caution"}
             or (self.decision == "ALLOW_WITH_CAUTION") != (answers["medical_category"] == "caution")
             or self.caution_contract_supported != (self.decision == "ALLOW_WITH_CAUTION")
