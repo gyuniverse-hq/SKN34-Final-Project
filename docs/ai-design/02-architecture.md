@@ -3,6 +3,12 @@
 > 상태: **PROPOSED**, 2026-11-15. 확정된 사용자 목표는 [01 사용자 경험](01-user-experience.md), 기술 의사결정은 [DECISIONS](DECISIONS.md) 참조. 현재 `develop`의 실제 구현이 아니다.
 > 기준 커밋: `d1cf4868f74d2ff6db188bf2c7646146f3ec72ad`.
 
+## 초기 AI 아키텍처 구성도
+
+아래 그림은 2026-10-29에 정리한 v0.5 목표 설계다. Neo4j와 별도 GPU 추론 등 그림의 구성은 작성 당시 구상을 나타내며, 현재 서비스 구현과 차이가 있다. 현재 데이터 저장소 결정과 피부 분석 경로는 [시스템 아키텍처](../ARCHITECTURE.md)와 [저장소 전환 결정](../adr/0012-pgvector-instead-of-neo4j.md)에서 확인할 수 있다.
+
+![VISHUE AI 멀티 에이전트 목표 아키텍처 v0.5](../architecture/ai-architecture-v0.5.png)
+
 ## 1. 아키텍처 목표와 책임
 
 **LangGraph 기반 대화 Supervisor + 전문 Agent·Tool·Workflow의 책임 기반 조합 + 검증된 데이터·실행 계층**을 목표로 한다. 14개 사용자 능력과 S01~S12를 모두 설계 범위에 포함한다. 시나리오나 기능 수를 Agent 수나 intent 화이트리스트로 변환하지 않는다.

@@ -40,7 +40,7 @@
 | **김현지** | Data Engineer         | DB스키마 설계, 올리브영·식약처·AI-Hub 적재, <br>성분 매칭, 카탈로그 | [@HJK013](https://github.com/HJK013)             |
 | **전진영** | AR Engineer           | AR 렌더러, 제형·조명·가림, 오프라인 평가          | [@msi67811-jpg](https://github.com/msi67811-jpg) |
 
-저장소: [gyuniverse-hq/SKN34-Final-Project](https://github.com/gyuniverse-hq/SKN34-Final-Project) · 협업 규칙 [`CONTRIBUTING.md`](CONTRIBUTING.md)
+협업 규칙 [`CONTRIBUTING.md`](CONTRIBUTING.md)
 
 ---
 
@@ -151,44 +151,36 @@ SKN34-Final-Project/
 
 ## 7. 아키텍처
 
-![VISHUE System Architecture](docs/architecture/vishue-architecture.png)
+![VISHUE 시스템 아키텍처](docs/architecture/vishue-architecture-v5.png)
 
-```mermaid
-flowchart LR
-  subgraph Device["기기 · Expo 앱"]
-    UI["화면"]
-    AR["AR · 피부 분석<br/>온디바이스"]
-    API["lib/api.ts"]
-    UI --> AR
-    UI --> API
-  end
+앱은 AR 카메라 영상과 피부 분석용 사진을 기기에서 처리합니다. 상품 조회나 상담처럼 서버가 필요한 요청은 Gateway를 거쳐 카탈로그·회원·결제를 담당하는 API와 상담을 담당하는 챗봇으로 전달됩니다.
 
-  SUPA["Supabase Auth"]
+API는 PostgreSQL에서 제품·룩·회원 데이터를 관리하고, 챗봇은 카탈로그 API를 통해 상품 정보를 조회합니다. Redis는 캐시와 요청 제한에 쓰이며, 인증과 영상 검색·판매처 조회·결제는 외부 서비스와 연결됩니다. 운영 배포는 Git에 반영된 Helm 설정을 Argo CD가 EKS에 동기화하는 방식입니다. <br>[시스템 상세 설계](docs/ARCHITECTURE.md) · [배포 가이드](docs/DEPLOYMENT.md)
 
-  subgraph K8s["EKS · vishue"]
-    GW["Gateway"]
-    SVC_API["api"]
-    SVC_BOT["chatbot"]
-    GW --> SVC_API & SVC_BOT
-  end
+### 데이터베이스 설계
 
-  PG[("PostgreSQL · pgvector")]
-  RD[("Redis")]
-  LLM["LLM"]
+PostgreSQL은 상품과 셰이드, 영상에 연결된 룩, 회원과 주문을 저장합니다. 피부·AR 추천은 요청부터 후보와 노출, 사용자 행동까지 이력을 연결해 추천 결과를 분석합니다. 주요 테이블의 외래 키 관계는 ERD에서 확인할 수 있습니다. <br>[데이터베이스 ERD](docs/design/erd.md)
 
-  API --> GW
-  API -.-> SUPA
-  SVC_API --> PG & RD
-  SVC_BOT -->|카탈로그 HTTP API| SVC_API
-  SVC_BOT --> RD & LLM
-```
+### AI 아키텍처
 
-- **단일 진입점:** 앱은 Gateway 주소만 압니다.
-- **카탈로그와 지식 검색** — 챗봇은 카탈로그 API로 상품을 조회합니다. 지식 검색을 활성화하면 API가 PostgreSQL의 pgvector로 상담 근거를 찾습니다. 기존 Neo4j 조회·동기화 코드는 로컬 Compose 구성에 남아 있습니다. [지식 저장소 전환 결정](docs/adr/0012-pgvector-instead-of-neo4j.md)
-- **장애 격리:** LLM·상담 부하는 챗봇에만. 쇼핑 API와 분리.
-- **배포:** `develop` → 검사 → `main` → 이미지(GHCR·ECR) → values 태그 PR → Argo CD.
+사용자가 제품이나 성분을 질문하면 챗봇이 의도를 해석하고 카탈로그에서 관련 상품과 성분 근거를 확인합니다.
+<br>성분표나 옵션 연결이 불충분하면 판정을 미확인으로 남깁니다.
 
-전체 설명·레이어·ADR은 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), 배포는 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+AR 화면에서는 사용자의 말과 현재 화면 상태를 바탕으로 제품·색상 변경을 요청합니다. 앱이 실제 조작을 검증하고 적용 결과를 반환하면 챗봇이 그 결과를 설명합니다.<br> [AI 목표 아키텍처](docs/ai-design/02-architecture.md) · [성분 상담 기준](docs/INGREDIENT_CONSULTATION.md) · [AR 대화 제어 설계](docs/AR_CONTROL_DESIGN.md)
+
+### 피부 분석과 스킨케어 추천
+
+기기에서 촬영한 얼굴의 관심 영역을 ONNX 모델로 분석하고, 피부 타입과 설문의 자극 신호를 함께 사용해 관리할 고민을 정합니다. 추천 API는 해당 고민과 제품의 성분 기능을 비교해 피부 리포트에 표시할 제품 순위를 계산합니다. <br>[추천 시스템 구성도](docs/recommend-v3.md#추천-시스템-전체-구조) · [스킨케어 추천 기준](docs/skincare-recommendations.md)
+
+### AR 추천과 MLOps
+
+립·블러셔 팔레트는 제품 평가와 시착·장바구니 이력을 활용해 추천합니다. 동의한 회원의 행동 기록을 바탕으로 학습한 후보 모델은 기존 추천과 오프라인 평가 및 A/B 실험에서 비교할 수 있습니다.
+
+MLflow는 학습 설정, 평가 지표와 모델 번들을 기록하고 관리자 화면에 학습·실험 이력을 제공합니다. EKS의 합성 데이터 학습 Job으로 이 연결을 검증할 수 있으며, 실사용 데이터 기반 모델의 적용 여부는 별도 평가 결과에 따라 결정합니다. <br>[AR 추천 모델과 MLflow 추적](docs/ar-recommendation-mlops-v1.0.md)
+
+### AR 가상 메이크업
+
+MediaPipe가 카메라 영상에서 얼굴 기준점을 찾으면 WebGL 렌더러가 입술·눈·볼 등 부위에 제품 색상을 합성합니다. 입술의 명암과 결을 살리면서 제형별 윤기를 표현하고, 가림 영역을 추정해 앞머리 등에 색이 번지는 것을 줄입니다. <br>[AR 렌더링 흐름](docs/ar-study/01-ar-overview.md) · [AR 구현 명세](docs/AR_SPEC.md)
 
 ---
 
