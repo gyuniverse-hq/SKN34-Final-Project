@@ -508,7 +508,8 @@ async def test_general_standalone_uses_existing_localized_prompt_without_retriev
     assert response == "General answer" and llm.complete.await_count == 1
     messages = llm.complete.call_args.args[0]
     assert f"Answer in {language}" in messages[0]["content"]
-    assert "PRODUCTS (JSON): []" in messages[0]["content"]
+    assert "PRODUCTS (JSON)" not in messages[0]["content"]
+    assert "do not have the catalog results" in messages[0]["content"]
     assert "상품 결과가 뒤따르므로" not in messages[0]["content"]
     assert messages[-1]["content"] == request.message
 
