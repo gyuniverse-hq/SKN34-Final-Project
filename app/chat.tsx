@@ -1,6 +1,7 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { uuid } from 'expo';
+import * as Linking from 'expo-linking';
 import { Stack, useIsFocused, useLocalSearchParams, useRouter } from 'expo-router';
 import { useHeaderHeight } from 'expo-router/react-navigation';
 import { useEffect, useEffectEvent, useRef, useState, type ComponentRef } from 'react';
@@ -94,6 +95,44 @@ function messageAnswer(message: ChatMessage) {
     const index = evidence.findIndex((item) => item.id === id);
     return index >= 0 ? `[${index + 1}]` : marker;
   });
+}
+
+function linkedAssistantText(message: ChatMessage) {
+  const text = messageAnswer(message);
+  const productIds = new Set(message.products?.map((product) => product.id) ?? []);
+  const sources = new Set([
+    ...(message.ingredientResults ?? [])
+      .filter((item) => productIds.has(item.productId) && item.status === 'ok')
+      .map((item) => item.source),
+    ...(message.optionSearch?.items ?? [])
+      .filter((item) => productIds.has(item.productId))
+      .flatMap((item) => (item.checks ?? []).filter((check) => check.verdict === 'MATCH').map((check) => check.sourceRef)),
+  ].filter(Boolean));
+  const pattern = /\[((?:\[[^\]\n]+\]|[^\]\n])+)\]\(([^\s)]+)\)/g;
+  const parts: (string | React.ReactElement)[] = [];
+  let previous = 0;
+  for (const match of text.matchAll(pattern)) {
+    const [markup, label, url] = match;
+    parts.push(text.slice(previous, match.index));
+    let safe = false;
+    try {
+      const parsed = new URL(url);
+      safe = parsed.protocol === 'https:' && !parsed.username && !parsed.password &&
+        parsed.hostname.includes('.') && !/^[\d.]+$/.test(parsed.hostname) &&
+        !/\.(local|localhost|internal)$/i.test(parsed.hostname) &&
+        sources.has(url);
+    } catch {
+      safe = false;
+    }
+    parts.push(safe
+      ? <Text key={match.index} accessibilityRole="link" onPress={() => void Linking.openURL(url).catch(() => {})}
+          style={{ color: theme.colors.rose, textDecorationLine: 'underline' }}>{label}</Text>
+      : label);
+    previous = (match.index ?? 0) + markup.length;
+  }
+  if (!parts.length) return text;
+  parts.push(text.slice(previous));
+  return parts;
 }
 
 function OptionSearchScope({ result }: { result: NonNullable<ChatMessage['optionSearch']> }) {
@@ -1301,7 +1340,7 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
                     <Text style={styles.answerTitle}>{t('chat.ui.title')}</Text>
                   </View>
                 ) : null}
-                <Text style={[styles.messageText, message.role === 'user' && styles.userMessageText]}>{message.role === 'assistant' ? messageAnswer(message) : message.text}</Text>
+                <Text style={[styles.messageText, message.role === 'user' && styles.userMessageText]}>{message.role === 'assistant' ? linkedAssistantText(message) : message.text}</Text>
                 {message.role === 'assistant' && userId && memorySettings?.enabled !== false &&
                   message.appliedMemories?.some((item) => item.tool === 'catalog.search_products' &&
                     item.field === 'texture' && item.applicationKind === 'ranking')

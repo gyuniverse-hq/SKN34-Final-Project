@@ -139,7 +139,7 @@ describe('chat product cards', () => {
       evidence: [{ productId: lip.id, source: 'catalog_api', ingredientCoverage: 'key_only', fragranceStatus: 'unknown' }] });
     const rows = textRows(renderer);
     expect(rows).toContain('chat.candidateNumber:2');
-    expect(rows).toContain('chat.catalogEvidence');
+    expect(rows).not.toContain('chat.catalogEvidence');
     expect(rows).toContain('chat.keyOnlyEvidence');
     expect(rows).toContain('chat.option.registeredPrice ₩15,000');
     expect(conditionRows(renderer).some((row) => row.includes('chat.conditionUnknown'))).toBe(true);
@@ -462,7 +462,7 @@ test('G4 explains identity counts, texture source and recorded price without inv
   } });
   await act(async () => buttonWithText(renderer.root, '가격 정보').props.onPress());
   const rows = textRows(renderer).join(' ');
-  expect(rows).toContain('chat.option.identities');
+  expect(rows).not.toContain('chat.option.identities');
   expect(rows).not.toContain('₩15,000');
   expect(rows).toContain('7,600원');
   expect(rows).toContain('chat.option.textureReview');
@@ -582,7 +582,7 @@ test('G4 does not reinterpret a snapshot as a current price and preserves shade 
     },
   });
   const rows = textRows(renderer);
-  expect(rows).toContain('chat.option.productDetailNotice');
+  expect(rows).not.toContain('chat.option.productDetailNotice');
   expect(rows.join(' ')).not.toContain('5,900');
   expect(rows.join(' ')).not.toContain('7,600');
   expect(rows.filter((row) => row === 'chat.option.fragranceUnknown')).toHaveLength(1);

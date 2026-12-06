@@ -1,4 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as Linking from 'expo-linking';
 import { createElement } from 'react';
 import { AppState, Keyboard, KeyboardAvoidingView, Platform, Text, TextInput, type AppStateStatus } from 'react-native';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
@@ -2494,4 +2495,30 @@ it.each([
   expect(mockMutateAsync).not.toHaveBeenCalled();
   await act(async () => view.unmount());
   server.mockRestore();
+});
+
+it('renders only product-bound HTTPS evidence links and leaves unknown sources unlinked', async () => {
+  const source = 'https://shop.example.com/product/1';
+  mockMutateAsync.mockResolvedValueOnce({
+    answer: '[Verified](https://shop.example.com/product/1) [Unknown](https://other.example.com/item) [Unsafe](javascript:alert)',
+    products: [{ id: 'p1', brand: 'Brand', name: 'Product', category: 'skincare' }],
+    optionSearch: { items: [{ productId: 'p1', checks: [{ verdict: 'MATCH', sourceRef: source }] }],
+      checkedScope: { stoppedReason: 'COMPLETE', exhaustive: true, candidateProducts: 1,
+        candidateOptions: 1, checkedOptions: 1, unidentifiedOptions: 0, errors: 0 } },
+  });
+  const view = await renderScreen();
+  await act(async () => view.root.findByType(TextInput).props.onChangeText('Evidence question'));
+  await act(async () => view.root.findByProps({ accessibilityLabel: 'chat.ui.send' }).props.onPress());
+  const links = view.root.findAllByProps({ accessibilityRole: 'link' });
+  expect(links.length).toBeGreaterThan(0);
+  expect(links.every((item) => item.props.children === 'Verified')).toBe(true);
+  const open = jest.spyOn(Linking, 'openURL').mockResolvedValueOnce(true);
+  await act(async () => links[0].props.onPress());
+  expect(open).toHaveBeenCalledWith(source);
+  open.mockRestore();
+  const rendered = JSON.stringify(view.toJSON());
+  expect(rendered).not.toContain('[Unknown](');
+  expect(rendered).not.toContain('[Unsafe](');
+  expect(rendered).toContain('Unknown');
+  await act(async () => view.unmount());
 });

@@ -346,13 +346,11 @@ export function ChatProducts({ optionSearch, sourceProducts, products, loading, 
                 <View style={styles.productBody}>
                   {optionSearch ? <View style={styles.conditionPanel}>
                     <Text style={styles.notice}>{t('chat.option.scopeNotice')}</Text>
-                    <Text style={styles.notice}>{t('chat.option.productDetailNotice')}</Text>
                     {fragranceUnknown ? <Text style={styles.notice}>{t('chat.option.fragranceUnknown')}</Text> : null}
                     {options.map((item) => (
                       <View key={item.optionId} style={styles.ingredientBlock}>
                         {item.synthetic ? <Text style={styles.notice}>{t('chat.option.synthetic')}</Text> : null}
                         {item.checks.some((check) => check.reason === 'option_texture_unverified') ? <Text style={styles.notice}>{t('chat.option.textureUnverified')}</Text> : null}
-                        {item.ingredientEntryCount != null && item.ingredientIdentityCount != null ? <Text style={styles.notice}>{t('chat.option.identities', { matched: item.ingredientIdentityCount, total: item.ingredientEntryCount })}</Text> : null}
                         {item.checks.filter((check) => check.condition === 'texture').map((check, index) => (
                           <Text key={`texture-${index}`} style={styles.notice}>
                             {t(check.textureBasis === 'official_reviewed' && check.verdict === 'MATCH' ? 'chat.option.textureOfficial'
@@ -361,7 +359,7 @@ export function ChatProducts({ optionSearch, sourceProducts, products, loading, 
                               : 'chat.option.textureCatalog')}
                           </Text>
                         ))}
-                        <Text style={styles.sectionTitle}>{product.shades.find((shade) => shade.id === item.shadeId)?.name ?? t('chat.option.noShade')} · {t(item.group === 'ELIGIBLE' ? 'chat.option.eligible' : 'chat.option.reference')}</Text>
+                        <Text style={styles.sectionTitle}>{product.shades.find((shade) => shade.id === item.shadeId)?.name ? `${product.shades.find((shade) => shade.id === item.shadeId)?.name} · ` : ''}{t(item.group === 'ELIGIBLE' ? 'chat.option.eligible' : 'chat.option.reference')}</Text>
                         {item.checks.filter((check) => check.condition !== 'identity').map((check, index) => {
                           if (check.condition === 'fragrance_free' && check.verdict === 'UNKNOWN') {
                             return null;
@@ -387,8 +385,7 @@ export function ChatProducts({ optionSearch, sourceProducts, products, loading, 
                       <Text style={styles.notice}>{t('chat.ingredient.showDetails')}</Text>
                     </Pressable> : null}
                   </View> : null}
-                  {!optionSearch && !fragrance && proof ? <View style={styles.ingredientBlock}>
-                    <Text style={styles.notice}>{t('chat.catalogEvidence')}</Text>
+                  {!optionSearch && !fragrance && proof && showIngredients ? <View style={styles.ingredientBlock}>
                     <Text style={styles.notice}>{t(proof.ingredientCoverage === 'key_only'
                       ? 'chat.keyOnlyEvidence' : 'chat.noIngredientEvidence')}</Text>
                   </View> : null}
