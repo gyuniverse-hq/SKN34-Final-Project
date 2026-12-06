@@ -216,10 +216,55 @@ export function OwnedLookOptionCards({ result, onOpenProduct }: {
   </View>;
 }
 
+type OptionItem = ChatOptionSearch['items'][number];
+type OptionCheck = OptionItem['checks'][number];
+
+function checkKey(check: OptionCheck): string {
+  return JSON.stringify([check.condition, check.verdict, check.reason, check.ingredientName,
+    check.operator, check.textureBasis]);
+}
+
+function OptionChecks({ item, product, showOption, priceBasis }: {
+  item: OptionItem; product: Product; showOption: boolean; priceBasis: string | undefined;
+}) {
+  const { t } = useI18n();
+  const name = product.shades.find((shade) => shade.id === item.shadeId)?.name ?? item.optionName;
+  const seen = new Set<string>();
+  return <View style={styles.ingredientBlock}>
+    {showOption && name ? <Text style={styles.sectionTitle}>{name}</Text> : null}
+    {item.synthetic ? <Text style={styles.notice}>{t('chat.option.synthetic')}</Text> : null}
+    {item.group === 'REFERENCE_ONLY' ? <Text style={styles.notice}>{t('chat.option.reference')}</Text> : null}
+    {item.checks.some((check) => check.reason === 'option_texture_unverified')
+      ? <Text style={styles.notice}>{t('chat.option.textureUnverified')}</Text> : null}
+    {item.checks.filter((check) => check.condition === 'texture').slice(0, 1).map((check) =>
+      <Text key="texture" style={styles.notice}>
+        {t(check.textureBasis === 'official_reviewed' && check.verdict === 'MATCH' ? 'chat.option.textureOfficial'
+          : check.textureBasis === 'product_name' ? 'chat.option.textureName'
+          : check.textureBasis === 'review_ai' || check.textureBasis === 'review_survey' ? 'chat.option.textureReview'
+          : 'chat.option.textureCatalog')}
+      </Text>)}
+    {item.checks.filter((check) => check.condition !== 'identity').map((check, index) => {
+      if (check.condition === 'fragrance_free' && check.verdict === 'UNKNOWN') return null;
+      if (check.condition === 'price' && priceBasis === 'current_offer' && check.verdict === 'UNKNOWN') return null;
+      const label = check.condition === 'ingredient'
+        ? `${check.ingredientName} · ${t(check.operator === 'excludes' ? 'chat.option.excludes' : 'chat.option.includes')}`
+        : check.condition.startsWith('quality:') ? t('chat.option.requestedQuality')
+        : t(({ price: 'chat.option.price', texture: 'chat.option.texture', fragrance_free: 'chat.option.fragrance', moisturizing: 'chat.option.moisturizing' } as Record<string, TranslationKey>)[check.condition] ?? 'chat.option.unsupported');
+      const detail = check.condition === 'ingredient' && check.verdict === 'UNKNOWN'
+        ? ` · ${t(check.reason === 'absence_not_verifiable' ? 'chat.ingredient.partial' : check.reason === 'evidence_requires_review' ? 'chat.ingredient.review' : 'chat.ingredient.unknown')}` : '';
+      const row = `${label}: ${t(check.verdict === 'MATCH' ? 'chat.conditionMet' : check.verdict === 'NOT_MATCH' ? 'chat.conditionNotMet' : check.verdict === 'ERROR' ? 'chat.option.error' : 'chat.conditionUnknown')}${detail}`;
+      if (seen.has(row)) return null;
+      seen.add(row);
+      return <Text key={index} style={styles.notice}>{row}</Text>;
+    })}
+  </View>;
+}
+
 export function ChatProducts({ optionSearch, sourceProducts, products, loading, failed, missingCount, conditions, showIngredients, onRetry, onOpenProduct, onOpenAr, disabledActions = false, previewImage, candidateOrder, evidence, selectedShades: controlledShades, onSelectShade, onSelectProduct, selectedProductId, expectedIds, fragrance, onOpenEvidence }: Props) {
   const { t } = useI18n();
   const [selectedShades, setSelectedShades] = useState<Record<string, string>>({});
   const [compareOpen, setCompareOpen] = useState(false);
+  const [openOptionChecks, setOpenOptionChecks] = useState<Record<string, boolean>>({});
   const requiredConditions = optionSearch ? [] : conditions.filter((condition) => condition.required);
   const ordered = candidateOrder ? [...products].sort((a, b) => {
     const rank = (id: string) => { const i = candidateOrder.indexOf(id); return i < 0 ? candidateOrder.length : i; };
@@ -330,6 +375,20 @@ export function ChatProducts({ optionSearch, sourceProducts, products, loading, 
             const registeredPrice = optionSearch || proof?.source === 'catalog_api';
             const fragranceUnknown = options.some((item) => item.checks.some((check) =>
               check.condition === 'fragrance_free' && check.verdict === 'UNKNOWN'));
+            const signature = (item: OptionItem) => JSON.stringify([
+              item.group, item.synthetic, item.checks.filter((check) => check.condition !== 'identity')
+                .map(checkKey).sort(),
+            ]);
+            const differing = options.length > 1 && options.some((item) => signature(item) !== signature(options[0]));
+            const common = options[0]?.checks.filter((check) => check.condition !== 'identity' &&
+              options.every((item) => item.checks.some((other) => checkKey(other) === checkKey(check)))) ?? [];
+            const unknown = options.some((item) => item.group === 'REFERENCE_ONLY' ||
+              item.checks.some((check) => check.verdict === 'UNKNOWN'));
+            const error = options.some((item) => item.checks.some((check) => check.verdict === 'ERROR'));
+            const open = !!openOptionChecks[product.id];
+            const sameShadeStatus = !!optionSearch && options.length > 0 && !differing && validShades.length > 1 &&
+              validShades.every((shade) => productOptions.some((item) => item.shadeId === shade.id) &&
+                optionShadeLabel(shade.id, productOptions) === optionShadeLabel(validShades[0].id, productOptions));
             return (
               <View key={product.id} style={[styles.card, selectedProductId === product.id && styles.cardSelected]}>
                 <View style={styles.productHeader}>
@@ -347,36 +406,35 @@ export function ChatProducts({ optionSearch, sourceProducts, products, loading, 
                   {optionSearch ? <View style={styles.conditionPanel}>
                     <Text style={styles.notice}>{t('chat.option.scopeNotice')}</Text>
                     {fragranceUnknown ? <Text style={styles.notice}>{t('chat.option.fragranceUnknown')}</Text> : null}
-                    {options.map((item) => (
-                      <View key={item.optionId} style={styles.ingredientBlock}>
-                        {item.synthetic ? <Text style={styles.notice}>{t('chat.option.synthetic')}</Text> : null}
-                        {item.checks.some((check) => check.reason === 'option_texture_unverified') ? <Text style={styles.notice}>{t('chat.option.textureUnverified')}</Text> : null}
-                        {item.checks.filter((check) => check.condition === 'texture').map((check, index) => (
-                          <Text key={`texture-${index}`} style={styles.notice}>
-                            {t(check.textureBasis === 'official_reviewed' && check.verdict === 'MATCH' ? 'chat.option.textureOfficial'
-                              : check.textureBasis === 'product_name' ? 'chat.option.textureName'
-                              : check.textureBasis === 'review_ai' || check.textureBasis === 'review_survey' ? 'chat.option.textureReview'
-                              : 'chat.option.textureCatalog')}
-                          </Text>
-                        ))}
-                        <Text style={styles.sectionTitle}>{product.shades.find((shade) => shade.id === item.shadeId)?.name ? `${product.shades.find((shade) => shade.id === item.shadeId)?.name} · ` : ''}{t(item.group === 'ELIGIBLE' ? 'chat.option.eligible' : 'chat.option.reference')}</Text>
-                        {item.checks.filter((check) => check.condition !== 'identity').map((check, index) => {
-                          if (check.condition === 'fragrance_free' && check.verdict === 'UNKNOWN') {
-                            return null;
-                          }
-                          if (check.condition === 'price' && priceBasis === 'current_offer' && check.verdict === 'UNKNOWN') {
-                            return null;
-                          }
-                          const label = check.condition === 'ingredient'
-                            ? `${check.ingredientName} · ${t(check.operator === 'excludes' ? 'chat.option.excludes' : 'chat.option.includes')}`
-                            : check.condition.startsWith('quality:') ? t('chat.option.requestedQuality')
-                            : t(({ price: 'chat.option.price', texture: 'chat.option.texture', fragrance_free: 'chat.option.fragrance', moisturizing: 'chat.option.moisturizing' } as Record<string, TranslationKey>)[check.condition] ?? 'chat.option.unsupported');
-                          return <Text key={index} style={styles.notice}>{label}: {t(check.verdict === 'MATCH' ? 'chat.conditionMet' : check.verdict === 'NOT_MATCH' ? 'chat.conditionNotMet' : check.verdict === 'ERROR' ? 'chat.option.error' : 'chat.conditionUnknown')}{check.condition === 'ingredient' && check.verdict === 'UNKNOWN' ? ` · ${t(check.reason === 'absence_not_verifiable' ? 'chat.ingredient.partial' : check.reason === 'evidence_requires_review' ? 'chat.ingredient.review' : 'chat.ingredient.unknown')}` : ''}</Text>;
-                        })}
-                        {item.price?.observedBasis === 'collected_snapshot' && item.price.requestedBasis !== 'current_offer' ? <CompoundPrice price={item.price} /> : null}
-                      </View>
-                    ))}
-                    {selectedShade && !productOptions.some((item) => item.shadeId === selectedShade.id) ? <Text style={styles.notice}>{t('chat.option.selectionUnverified')}</Text> : null}
+                    {options.length > 0 && (!differing || common.length > 0) ? <OptionChecks
+                      item={{ ...options[0], checks: differing ? common : options[0].checks,
+                        group: differing ? 'ELIGIBLE' : options[0].group,
+                        synthetic: differing ? options.every((item) => item.synthetic) : options[0].synthetic }}
+                      product={product} showOption={!differing && options.length === 1} priceBasis={priceBasis} /> : null}
+                    {differing ? <>
+                      <Text style={styles.notice}>{t('chat.option.resultsDiffer')}</Text>
+                      {unknown ? <Text style={styles.notice}>{t('chat.option.someUnverified')}</Text> : null}
+                      {error ? <Text style={styles.notice}>{t('chat.option.someError')}</Text> : null}
+                      <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }}
+                        accessibilityLabel={t(open ? 'chat.option.hideChecks' : 'chat.option.showChecks')}
+                        onPress={() => setOpenOptionChecks((current) => ({ ...current, [product.id]: !open }))}
+                        style={styles.priceToggle}>
+                        <Text style={styles.link}>{t(open ? 'chat.option.hideChecks' : 'chat.option.showChecks')}</Text>
+                      </Pressable>
+                      {open ? options.map((item) => <OptionChecks key={item.optionId}
+                        item={{ ...item, checks: item.checks.filter((check) =>
+                          !common.some((shared) => checkKey(shared) === checkKey(check))) }}
+                        product={product} showOption priceBasis={priceBasis} />) : null}
+                    </> : null}
+                    {options.filter((item) => item.price?.observedBasis === 'collected_snapshot' &&
+                      item.price.requestedBasis !== 'current_offer').map((item) =>
+                      <View key={item.optionId}>
+                        {options.length > 1 ? <Text style={styles.notice}>{product.shades.find((shade) =>
+                          shade.id === item.shadeId)?.name ?? item.optionName ?? t('chat.option.noShade')}</Text> : null}
+                        <CompoundPrice price={item.price!} />
+                      </View>)}
+                    {selectedShade && !productOptions.some((item) => item.shadeId === selectedShade.id)
+                      ? <Text style={styles.notice}>{t('chat.option.selectionUnverified')}</Text> : null}
                   </View> : null}
                   {fragrance ? <View style={styles.ingredientBlock}>
                     <Text style={styles.notice}>{t(fragrance === 'verified' ? 'chat.ingredient.fragranceVerified' : 'chat.ingredient.fragranceUnknown')}</Text>
@@ -445,7 +503,7 @@ export function ChatProducts({ optionSearch, sourceProducts, products, loading, 
                               <View style={[styles.swatch, { backgroundColor: shade.hex }]} />
                               <View>
                                 <Text style={styles.shadeText}>{shade.name}</Text>
-                                {status ? <Text style={styles.notice}>{status}</Text> : null}
+                                {status && !sameShadeStatus ? <Text style={styles.notice}>{status}</Text> : null}
                               </View>
                             </Pressable>
                           );
