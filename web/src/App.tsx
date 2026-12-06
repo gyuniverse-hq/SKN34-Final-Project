@@ -24,6 +24,7 @@ import { PartnerBand, PartnersPage } from "./ArWidgetInquiry";
 import { isStaffSession, loginPath, signOut, STAFF_HOME } from "./auth";
 import { cartTotal, loadCart, saveCart } from "./cart";
 import { LoginPage } from "./Login";
+import { MembershipNudge } from "./MembershipNudge";
 import { SignupPage } from "./Signup";
 import { LookBanner } from "./LookBanner";
 const Intro = lazy(() => import("./Intro").then((module) => ({ default: module.Intro })));
@@ -337,6 +338,7 @@ function ShopHome() {
 
   return (
     <>
+      <MembershipNudge />
       <LookBanner />
       <ShopCategoryNav />
       {(order.isPending || (!!ids && products.isPending)) && (
