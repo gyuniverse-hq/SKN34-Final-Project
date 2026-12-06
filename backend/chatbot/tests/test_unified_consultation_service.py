@@ -885,6 +885,34 @@ async def test_product_set_returns_one_verified_card_per_available_role_without_
     assert catalog.search_options.await_count == 2 and len(model.calls) == 1
 
 
+async def test_product_set_skips_a_candidate_from_a_different_category():
+    catalog = AsyncMock()
+
+    async def search(value):
+        rows = option_result((f"{value.category} first", f"{value.category} second"))
+        for item, candidate in zip(rows.items, rows.products, strict=True):
+            candidate.id = item.product_id = f"{value.category}-{candidate.id}"
+            candidate.category = value.category
+        if value.category == "lip":
+            rows.products[0].category = "skincare"
+        return rows
+
+    catalog.search_options.side_effect = search
+    model = SemanticModel(
+        SemanticProposal(
+            mode="tasks",
+            product_set_size=2,
+            new_tasks=tuple(
+                task("product", "search", tid, conditions=(condition("category", category),))
+                for tid, category in (("T1", "base"), ("T2", "lip"))
+            ),
+        )
+    )
+    service, _, _ = connected(model, runtime=SpecialistRuntime(catalog=catalog))
+    result = await service.answer(request(), OWNER)
+    assert [p.id for p in result.products] == ["base-p1", "lip-p2"]
+
+
 async def test_product_set_with_duplicate_role_is_rejected_before_catalog_reads():
     duplicate = SemanticProposal(
         mode="tasks",

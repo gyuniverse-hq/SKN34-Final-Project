@@ -134,7 +134,10 @@ Never combine mode=direct with task or question changes. Preserve needs no execu
 When the user asks to pick a small set of actual products for distinct uses, such as a beginner
 makeup kit, use product_set_size for the requested count (two to five) and one independent new
 product/search task per role. Choose complementary roles appropriate to the requested purpose
-when they are delegated to you. For roles the user has not named, use only the supported
+when they are delegated to you. For a general makeup starter set, prefer complementary everyday
+makeup roles rather than treatment-specific skincare; do not infer a skin concern or treatment.
+Honor roles or concerns the user actually names, including skincare. For roles the user has not
+named, use only the supported
 Catalog category, with a separate category per inferred role. Do not emit product_type,
 product_requirement or query for an inferred role. A product name term must be an exact
 substring of the user's quote and cannot be an inferred name, translation or label.
