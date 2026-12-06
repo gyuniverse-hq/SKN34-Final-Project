@@ -54,6 +54,60 @@ def envelope(message="fixture", **state):
     )
 
 
+def test_device_report_requires_an_exact_current_user_quote():
+    request = "나 리포트에 건성으로 나온 거 조회 가능해?"
+    proposal = SemanticProposal.model_validate(
+        {
+            "mode": "direct",
+            "answer": "확인할게요.",
+            "device_report": {"kind": "skin_type", "quote": "리포트에 건성으로 나온 거"},
+        }
+    )
+    assert compile_request(proposal, envelope(request)).device_report == "skin_type"
+    changed = proposal.model_copy(
+        update={"device_report": proposal.device_report.model_copy(update={"quote": "없는 요청"})}
+    )
+    with pytest.raises(ContractViolation):
+        compile_request(changed, envelope(request))
+    with pytest.raises(ValidationError):
+        SemanticProposal.model_validate(
+            {
+                "mode": "tasks",
+                "device_report": {"kind": "skin_type", "quote": "리포트"},
+            }
+        )
+
+
+def test_recommendation_reason_requires_current_user_quote_and_direct_mode():
+    request = "왜 이 제품들 추천 된거야?"
+    proposal = SemanticProposal.model_validate(
+        {
+            "mode": "direct",
+            "answer": "추측한 이유",
+            "recommendation_reason": {"quote": "왜 이 제품들 추천 된거야"},
+        }
+    )
+    assert compile_request(proposal, envelope(request)).recommendation_reason is True
+    changed = proposal.model_copy(
+        update={
+            "recommendation_reason": proposal.recommendation_reason.model_copy(
+                update={"quote": "다른 요청"}
+            )
+        }
+    )
+    with pytest.raises(ContractViolation):
+        compile_request(changed, envelope(request))
+    with pytest.raises(ValidationError):
+        SemanticProposal.model_validate(
+            {
+                "mode": "direct",
+                "answer": "안내",
+                "device_report": {"kind": "skin_type", "quote": "리포트"},
+                "recommendation_reason": {"quote": "추천 이유"},
+            }
+        )
+
+
 @pytest.mark.parametrize("fault", [None, "duplicate", "foreign", "quote"])
 def test_owned_declarations_are_bound_typed_transient_commands(fault):
     from app.schemas.consultation_request import OwnedZoneChange

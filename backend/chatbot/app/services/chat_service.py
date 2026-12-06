@@ -59,6 +59,9 @@ from app.services.ar_control_service import ArControlAgent
 from app.services.beauty_consultation_service import (
     COMPARISON_SCREENS,
     TEXT,
+    _explicit_krw_budget,
+    _log_plan_rejection_diagnostic,
+    _plan_diagnostic_snapshot,
     _resolve_product_reference,
     _shade_label,
     abandons_ingredient_goal,
@@ -67,6 +70,8 @@ from app.services.beauty_consultation_service import (
     execute_beauty,
     interpret_beauty,
     refers_to_same_budget,
+    skincare_reason_answer,
+    validated_skincare_reason_rows,
 )
 from app.services.chat_session_service import load_session_scope, store_session_reply
 from app.services.consultation_ab_service import ABReadConnector
@@ -209,6 +214,78 @@ def _cancels_pending(message: str) -> bool:
     return not bool(commands[-1].group(1)) if commands else bool(re.search(r"질문.*됐어", message))
 
 
+def _normalize_previous_budget(message: str, slots: SearchPlan, *, has_previous: bool) -> None:
+    if has_previous and slots.intent == "refine":
+        budget = _explicit_krw_budget(message)
+        if budget is not None:
+            slots.max_price_krw = budget
+            slots.unsupported_conditions = [
+                item
+                for item in slots.unsupported_conditions
+                if not (
+                    item.strip() in message
+                    and re.fullmatch(
+                        r"\s*(?:\d[\d,.]*(?:\s*[만천백십](?:\s*\d[\d,.]*)?)*|[만천])"
+                        r"\s*원\s*(?:이하|미만)\s*",
+                        item,
+                    )
+                    and _explicit_krw_budget(item) == budget
+                )
+            ]
+
+
+_COUNT_WORDS = {
+    "한": 1,
+    "하나": 1,
+    "두": 2,
+    "둘": 2,
+    "세": 3,
+    "셋": 3,
+    "네": 4,
+    "넷": 4,
+    "다섯": 5,
+    "여섯": 6,
+    "일곱": 7,
+    "여덟": 8,
+    "아홉": 9,
+    "열": 10,
+}
+_COUNT_AMOUNT = r"(?:\d{1,3}|다섯|여섯|일곱|여덟|아홉|하나|한|두|둘|세|셋|네|넷|열)"
+_COUNT_UNIT = rf"(?P<count>{_COUNT_AMOUNT})\s*(?:개|가지)\s*(?:만|를|을)?"
+_COUNT_ACTION = (
+    r"(?:보여\s*(?:줘|주세요|줘요|줄래요?)|"
+    r"추천\s*(?:해\s*줘|해주세요|해줘|해요)|"
+    r"골라\s*(?:줘|주세요|줄래요?)|찾아\s*(?:줘|주세요|줄래요?)|"
+    r"뽑아\s*(?:줘|주세요)|선택\s*(?:해줘|해주세요))"
+)
+_COUNT_REQUEST = re.compile(rf"(?<![\w.+-]){_COUNT_UNIT}\s*{_COUNT_ACTION}")
+_COUNT_CONDITION = re.compile(rf"\s*{_COUNT_UNIT}(?:\s*{_COUNT_ACTION})?[.!?]?\s*")
+
+
+def _normalize_previous_product_count(message: str, slots: SearchPlan, *, can_limit: bool) -> None:
+    matches = list(_COUNT_REQUEST.finditer(message)) if can_limit else []
+    count = None
+    if len(matches) == 1:
+        raw = matches[0].group("count")
+        count = _COUNT_WORDS.get(raw) if not raw.isdecimal() else int(raw)
+        if count is not None and not 1 <= count <= 1000:
+            count = None
+    if count is None:
+        if slots.requested_count is not None and not slots.unsupported_conditions:
+            slots.unsupported_conditions = ["요청 상품 개수 확인 필요"]
+        slots.requested_count = None
+        return
+    slots.requested_count = count
+    retained = []
+    for condition in slots.unsupported_conditions:
+        match = _COUNT_CONDITION.fullmatch(condition)
+        raw = match.group("count") if match else ""
+        value = _COUNT_WORDS.get(raw) if raw and not raw.isdecimal() else int(raw or 0)
+        if not (match and condition.strip() in message and value == count):
+            retained.append(condition)
+    slots.unsupported_conditions = retained
+
+
 def _unsupported_g2_change(message: str, slots: SearchPlan) -> bool:
     if slots.unsupported_conditions:
         return True
@@ -237,6 +314,7 @@ def _unsupported_g2_change(message: str, slots: SearchPlan) -> bool:
                 slots.moisturizing,
                 slots.texture,
                 slots.query,
+                slots.requested_count,
             )
         )
         or slots.ingredient_conditions
@@ -1776,6 +1854,107 @@ class ChatService:
         )
         slots = decision.slots
         if (
+            state is not None
+            and slots.intent == "detail"
+            and slots.scope == "previous"
+            and slots.selection == "recommendation_reason"
+            and not (active_pending or general_only or cancelled or goal_changed)
+        ):
+            previous_response = ChatResponse.model_validate(state.last_response)
+            visible = [
+                product
+                for product in previous_response.products
+                if product.id in req._previous_displayed_product_ids
+            ]
+            try:
+                await self._validate_session_context(
+                    state.context.model_copy(deep=True), incoming.chat_context, None
+                )
+            except UpstreamError as exc:
+                raise ApiError(502, "Catalog validation failed", "upstream_error") from exc
+            visible_ids = {product.id for product in visible}
+            option_search = previous_response.option_search
+            if option_search is not None:
+                items = [
+                    item
+                    for item in option_search.items
+                    if item.product_id in visible_ids and item.group != "EXCLUDED"
+                ]
+                option_search = (
+                    option_search.model_copy(
+                        update={
+                            "items": items,
+                            "products": [p for p in option_search.products if p.id in visible_ids],
+                        }
+                    )
+                    if items
+                    else None
+                )
+            has_checks = bool(
+                option_search
+                and any(
+                    check.condition != "identity"
+                    for item in option_search.items
+                    for check in item.checks
+                )
+            )
+
+            async def read_catalog(method, *args):
+                return await getattr(self._catalog, method)(*args)
+
+            try:
+                reason_rows = (
+                    await validated_skincare_reason_rows(
+                        state.native_product_read, state.context, read_catalog
+                    )
+                    if incoming._g7_execution is None
+                    else []
+                )
+            except UpstreamError as exc:
+                raise ApiError(502, "Catalog validation failed", "upstream_error") from exc
+            answer = {
+                "ko": "앞서 확인했던 조건과 미확인 사항을 제품 카드에 표시했어요. "
+                "확인 당시의 기록이며 모든 추천 이유가 기록된 것은 아니에요."
+                if has_checks
+                else "이전 추천 근거를 확인할 수 없어요. 조건을 다시 알려 주시면 확인할게요.",
+                "en": "The cards show the conditions checked at the time and any unknowns; "
+                "they may not include every recommendation reason."
+                if has_checks
+                else "The previous recommendation evidence is unavailable. "
+                "Tell me the conditions to check again.",
+                "ja": "カードに当時確認した条件と未確認事項を表示しました。"
+                "すべての推薦理由が記録されているわけではありません。"
+                if has_checks
+                else "以前の推薦根拠を確認できません。条件を教えてください。",
+                "zh": "卡片显示了当时确认的条件及未确认事项，不一定包含全部推荐理由。"
+                if has_checks
+                else "无法确认之前的推荐依据，请告知条件以便重新查询。",
+            }[req.locale]
+            answer = skincare_reason_answer(reason_rows, req.locale) or answer
+            response = ChatResponse(
+                answer=answer,
+                products=visible,
+                option_search=option_search,
+                chat_context=state.context.model_copy(deep=True),
+                result_type="product_detail",
+            )
+            response._native_product_read = state.native_product_read
+            if incoming._g7_execution is not None:
+                return response
+            return await self._store_session_reply(
+                req,
+                owner,
+                repo,
+                state,
+                ref,
+                response,
+                request_id,
+                fingerprint,
+                conversation_id,
+                next_pending=old_pending,
+                renewed=False,
+            )
+        if (
             g2_enabled
             and state
             and ref
@@ -1937,8 +2116,25 @@ class ChatService:
                     else "확인할 상품의 호수를 선택해 주세요."
                 ),
             )
+        # Normalize a stated budget before rejecting an otherwise representable refinement.
+        diagnostic_before = _plan_diagnostic_snapshot(req, slots)
+        _normalize_previous_budget(req.message, slots, has_previous=state is not None)
+        _normalize_previous_product_count(
+            req.message,
+            slots,
+            can_limit=bool(
+                state
+                and state.native_product_read
+                and state.native_product_read.operation == "recommend_profile"
+                and state.context.filters.option_search
+                and slots.intent == "refine"
+                and slots.scope == "previous"
+            ),
+        )
         unsupported = g2_enabled and not general_only and _unsupported_g2_change(req.message, slots)
-        if unsupported and not can_check_prior_moisturizing(req, slots):
+        rejected = bool(unsupported and not can_check_prior_moisturizing(req, slots))
+        _log_plan_rejection_diagnostic(req, diagnostic_before, slots, rejected=rejected)
+        if rejected:
             slots = decision.slots = SearchPlan(intent="general")
             model_turn = G1ModelTurn(
                 slots,
@@ -2137,6 +2333,46 @@ class ChatService:
             request_id=request_id,
             model_turn=model_turn,
         )
+        if (
+            state is not None
+            and incoming._g7_execution is None
+            and slots.selection == "option_usage"
+            and response.products
+            and response.option_search is not None
+            and response.supervisor.result.status in {"success", "partial"}
+        ):
+            try:
+                explanation = await explain_general_question(req, self._llm, option_followup=True)
+            except ApiError:
+                # Preserve the already validated catalog response and session on model failure.
+                pass
+            else:
+                response.answer = f"{explanation}\n\n{response.answer}"
+        if (
+            state is not None
+            and not state.last_response.get("products")
+            and req._server_history
+            and slots.intent == "search"
+            and slots.scope == "catalog"
+            and slots.query
+            and slots.query.casefold() not in req.message.casefold()
+            and slots.query.casefold() in state.last_response.get("answer", "").casefold()
+            and any(
+                turn.role == "assistant" and turn.text == state.last_response.get("answer")
+                for turn in req.recent_messages
+            )
+            and response.products
+        ):
+            # A fresh name search identifies products; it does not prove prior free-text conditions.
+            response.answer = {
+                "ko": "상품을 다시 검색했어요. 앞선 조건의 충족 여부는 "
+                "이 검색 결과만으로 확정할 수 없어요.",
+                "en": "These products were searched again. The earlier conditions "
+                "are not verified by this search alone.",
+                "ja": "商品を再検索しました。以前の条件を満たすかは、"
+                "この検索結果だけでは確認できません。",
+                "zh": "已重新搜索产品，仅凭本次搜索结果无法确认是否满足之前的条件。",
+            }[req.locale]
         if req._native_product_read is not None and response._native_product_read is None:
             continuation = req._native_product_read.model_copy(deep=True)
             if response._product_assessment and response._product_assessment.status == "completed":

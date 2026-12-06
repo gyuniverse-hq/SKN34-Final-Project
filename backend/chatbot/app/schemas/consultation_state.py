@@ -119,6 +119,8 @@ class ServerConversationState:
     request_fingerprint: str
     state_fingerprint: str
     memory_fingerprint: str
+    recommendation_evidence_json: str | None = field(default=None, repr=False)
+    recommendation_evidence_fingerprint: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)

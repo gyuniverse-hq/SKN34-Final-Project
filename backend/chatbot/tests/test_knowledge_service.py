@@ -861,6 +861,26 @@ def test_pipeline_keeps_document_citations():
     assert "[E1]" in result.answer
 
 
+@pytest.mark.parametrize("scope", ["question", "explanation"])
+def test_knowledge_answer_receives_polite_tone_without_weakening_citations(scope):
+    prompts = {}
+
+    class RecordingModel(Model):
+        async def run(self, stage, prompt, *args):
+            prompts[stage] = prompt
+            return await super().run(stage, prompt, *args)
+
+    result = asyncio.run(
+        KnowledgeService(Retrieval(), RecordingModel()).consult(
+            "볼에 사용해도 돼?", delegation_scope=scope
+        )
+    )
+    assert "반말" in prompts["answer"] and "해요체" in prompts["answer"]
+    assert result.reply.status == "answered"
+    assert result.reply.evidence[0].document_id == 8
+    assert "[E1]" in result.answer
+
+
 def test_delegated_explanation_scope_reaches_all_g5_stages_and_keeps_coverage():
     seen = []
 

@@ -1,8 +1,10 @@
 """Look suggestions from Catalog metadata; video content is never inferred."""
 
+import asyncio
 import json
 import re
 from typing import Annotated, Literal
+from urllib.parse import parse_qs, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -12,11 +14,51 @@ from app.schemas.style_recipe import StyleCandidate, StyleCondition
 from app.services.g1_model_service import requests_general_explanation
 from app.services.style_recipe_service import TIPS
 
+_GENERIC_LOOK_TERMS = frozenset({"makeup", "look", "style", "메이크업", "화장", "룩", "스타일"})
+_EXCLUSION = re.compile(r"말고|제외|빼|취소|상관없|\b(?:not|except|without)\b", re.I)
+_LOOK_LIMIT = re.compile(
+    r"(?<!\w)([123한두세])\s*(?:개|가지)|\b([123]|one|two|three)\s+looks?\b", re.I
+)
+_PER_TOPIC_LIMIT = re.compile(
+    r"(?<![가-힣0-9])(?:(?:각각\s*)?(하나|한|둘|두|셋|세|[123])\s*(?:개|가지)?\s*씩"
+    r"|각각\s*(하나|한|둘|두|셋|세|[123])\s*(?:개|가지))"
+)
+_COUNT_WORDS = {
+    "한": 1,
+    "하나": 1,
+    "두": 2,
+    "둘": 2,
+    "세": 3,
+    "셋": 3,
+    "one": 1,
+    "two": 2,
+    "three": 3,
+}
+
+
+def _youtube_id(url: str) -> str | None:
+    try:
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").casefold()
+        if parsed.scheme != "https" or host not in {"youtube.com", "www.youtube.com", "youtu.be"}:
+            return None
+        value = (
+            parsed.path.lstrip("/")
+            if host == "youtu.be"
+            else (parse_qs(parsed.query).get("v", [""])[0] if parsed.path == "/watch" else "")
+        )
+        return value if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value) else None
+    except (ValueError, TypeError):
+        return None
+
 
 class LookMatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
     index: Annotated[int, Field(strict=True)]
     match: str = Field(min_length=2, max_length=40)
+    mood: str | None = Field(default=None, min_length=2, max_length=40)
+    topic: str | None = Field(default=None, min_length=2, max_length=40)
+    topic_slot: Literal["eyes", "lips"] | None = None
 
 
 class Selection(BaseModel):
@@ -49,6 +91,7 @@ async def conversational_intro(llm, locale, message, conditions, *, explain=Fals
                     "role": "system",
                     "content": (
                         "Reply in the requested language with exactly one short, warm sentence. "
+                        "For Korean, use polite 해요체 even if the user uses 반말. "
                         f"{purpose}"
                         "Only treat preferences explicitly stated in the request or "
                         "conditions as given. "
@@ -76,11 +119,13 @@ async def conversational_intro(llm, locale, message, conditions, *, explain=Fals
         answer = result["choices"][0]["message"]["content"]
         if not isinstance(answer, str) or not 1 <= len(answer) <= 400:
             return ""
-        if re.search(
+        if _LOOK_LIMIT.search(answer) or re.search(
             r"룩|영상|비디오|유튜브|후보|제품|상품|브랜드|가격|\b(?:look|video|product|brand|price)\b|ルック|動画|商品|视频|产品|https?://|\d",
             answer,
             re.I,
         ):
+            return ""
+        if re.search(r"보여\s*(?:드|줄)|\bshow you\b", answer, re.I):
             return ""
         return answer.strip()
     except (UpstreamError, ValueError, TypeError, KeyError, IndexError):
@@ -90,15 +135,19 @@ async def conversational_intro(llm, locale, message, conditions, *, explain=Fals
 TEXT = {
     "ko": {
         "found": (
-            "말씀하신 조건과 제목·태그가 직접 연결되는 참고 후보예요. "
+            "등록된 제목·태그를 바탕으로 고른 참고 후보예요. "
             "실제 눈·립 표현은 영상에서 확인해 주세요."
         ),
-        "empty": "등록된 룩 정보에서 맞는 후보를 찾지 못했어요. "
-        "상황이나 원하는 분위기를 바꿔 알려 주세요.",
-        "empty_alternative": "현재 조건에 맞는 다른 룩을 찾지 못했어요. "
-        "상황이나 분위기를 바꿔 알려 주세요.",
+        "empty": "등록된 제목과 태그에서 조건을 확인할 수 있는 룩을 찾지 못했어요. "
+        "상황이나 분위기를 바꿔 다시 찾거나, 일반적인 메이크업 방법을 물어보실 수 있어요.",
+        "empty_alternative": "등록된 제목과 태그에서 조건을 확인할 수 있는 "
+        "다른 룩을 찾지 못했어요. "
+        "상황이나 분위기를 바꿔 다시 찾거나, 일반적인 메이크업 방법을 물어보실 수 있어요.",
         "previous": "앞서 제안한 룩이에요. 어느 룩을 다시 설명할지 선택해 주세요.",
         "missing": "앞서 제안한 룩을 더 이상 조회할 수 없어요. 조건을 알려 주시면 다시 찾아볼게요.",
+        "exclusion_clarify": "제외할 조건과 유지할 조건을 확인해 주세요.",
+        "topic_partial": "요청별 후보가 모두 확인되지 않았을 수 있어요.",
+        "topic_unclear": "요청한 항목별 후보를 구분하지 못했어요. 항목을 나눠 다시 물어봐 주세요.",
     },
     "en": {
         "found": (
@@ -106,32 +155,51 @@ TEXT = {
             "actual video order cannot be verified from this metadata. Choose one to see "
             "the available guidance."
         ),
-        "empty": "No matching look was found. Try another occasion or mood.",
-        "empty_alternative": "No other matching look was found. Try another occasion or mood.",
+        "empty": "No look could be matched from the registered titles and tags. "
+        "Try another occasion or mood, "
+        "or ask for general makeup advice.",
+        "empty_alternative": "No other look could be matched from the registered titles and tags. "
+        "Try another occasion or mood, "
+        "or ask for general makeup advice.",
         "previous": "These are the earlier suggestions. Choose which one you want explained again.",
         "missing": "The earlier looks are no longer available. "
         "Tell me your preferences to search again.",
+        "exclusion_clarify": "Please clarify which condition to exclude and which to keep.",
+        "topic_partial": "Some requested topics may not have a confirmed reference.",
+        "topic_unclear": "I couldn't separate the requested topics. "
+        "Please ask about them separately.",
     },
     "ja": {
         "found": (
             "登録されたタイトルとタグを参考にした候補です。目元やリップの濃さ、"
             "動画の実際の順序は確認できません。選ぶと確認できる案内を表示します。"
         ),
-        "empty": "登録情報に合うルックが見つかりませんでした。場面や雰囲気を変えてください。",
-        "empty_alternative": "条件に合う別のルックが見つかりませんでした。"
-        "場面や雰囲気を変えてください。",
+        "empty": "登録されたタイトルとタグから条件を確認できるルックが見つかりませんでした。"
+        "場面や雰囲気を変えるか、一般的なメイク方法をお尋ねください。",
+        "empty_alternative": "登録されたタイトルとタグから条件を確認できる"
+        "別のルックが見つかりませんでした。"
+        "場面や雰囲気を変えるか、一般的なメイク方法をお尋ねください。",
         "previous": "先ほどの候補です。もう一度説明するルックを選んでください。",
         "missing": "先ほどのルックを取得できません。条件を教えていただければ再検索します。",
+        "exclusion_clarify": "除外する条件と残す条件を確認してください。",
+        "topic_partial": "ご希望の項目すべてについて候補を確認できていない可能性があります。",
+        "topic_unclear": "項目ごとの候補を区別できませんでした。項目を分けてお尋ねください。",
     },
     "zh": {
         "found": (
             "这些候选依据已登记的标题和标签，无法确认眼妆或唇妆浓淡及视频中的实际顺序。"
             "选择后可查看已有的指导。"
         ),
-        "empty": "登记资料中没有找到合适的妆容，请换一个场合或氛围再试。",
-        "empty_alternative": "没有找到符合条件的其他妆容，请换一个场合或氛围再试。",
+        "empty": "无法根据登记的标题和标签确认符合条件的妆容，"
+        "请换一个场合或氛围再试，也可以询问一般化妆建议。",
+        "empty_alternative": "无法根据登记的标题和标签确认符合条件的其他妆容，"
+        "请换一个场合或氛围再试，"
+        "也可以询问一般化妆建议。",
         "previous": "这是之前推荐的妆容，请选择要重新说明的一款。",
         "missing": "之前的妆容暂时无法查询，请告诉我条件以重新搜索。",
+        "exclusion_clarify": "请确认需要排除和保留的条件。",
+        "topic_partial": "部分请求的项目可能没有确认到参考候选。",
+        "topic_unclear": "无法区分各个请求项目的候选，请分别提问。",
     },
 }
 
@@ -277,15 +345,29 @@ async def search_style(req: ChatRequest, catalog, llm, *, bound_comparison=None)
             if (item.kind, item.look_id) != (req.excluded_style.kind, req.excluded_style.look_id)
         ]
     if not candidates:
+        answer = text["empty_alternative" if req.excluded_style else "empty"]
+        if getattr(llm, "configured", False):
+            intro = await conversational_intro(
+                llm, req.locale, req.message, req.style_conditions or [], explain=True
+            )
+            if intro:
+                answer = intro + "\n" + answer
         return ChatResponse(
-            answer=text["empty_alternative" if req.excluded_style else "empty"],
+            answer=answer,
             products=[],
             style_candidates=[],
-            style_status="ready",
+            style_status="not_found",
         )
     if not llm.configured:
         raise ApiError(503, "Chatbot is not configured", "chatbot_unavailable")
 
+    per_topic_limit = _PER_TOPIC_LIMIT.search(req.message) if req.locale == "ko" else None
+    requested_limit = _LOOK_LIMIT.search(req.message) if not per_topic_limit else None
+    if requested_limit:
+        value = next(word for word in requested_limit.groups() if word).casefold()
+        limit = int(value) if value.isascii() and value.isdigit() else _COUNT_WORDS[value]
+    else:
+        limit = 3
     # Only metadata and the user's own recent turns are passed; no product claims are generated.
     metadata = [
         {"index": i, "title": item.title, "tags": item.tags} for i, item in enumerate(candidates)
@@ -295,13 +377,31 @@ async def search_style(req: ChatRequest, catalog, llm, *, bound_comparison=None)
         {
             "role": "system",
             "content": (
-                "Select up to three looks with direct textual evidence for the user's "
+                f"Select up to {limit} looks with evidence for the user's "
                 "occasion or mood, preserving earlier conditions unless changed. For each, "
-                "return index and a meaningful exact substring 'match' appearing in BOTH "
+                "prefer index and a meaningful exact substring 'match' appearing in BOTH "
                 "a user message and that candidate's title or tags. Do not use generic words "
                 "such as makeup, look, 메이크업, 화장, 룩 or 스타일 as evidence. Do not "
-                "select incompatible candidates or guess at suitability. If no direct match "
-                "exists, return an empty list. Identify softer_eye and stronger_lip "
+                "select incompatible candidates. For an explicit mood without other conditions, "
+                "suggest a related registered title or tag as a reference: return an exact "
+                "catalog substring as match and an exact mood phrase from the current message "
+                "as mood. Record that explicit preference in the mood condition if it is new. "
+                "For a requested eye or lip topic whose exact wording is absent from the title "
+                "or tags, you may return a related title or tag as a reference: copy an exact "
+                "title/tag phrase as match and an exact current-request phrase as topic. "
+                "A related title is not proof of the requested visual intensity or technique. "
+                "For separate topics select a reference for each when available. "
+                "When the user asks for a count per topic, give every selected look a topic "
+                "copied from the current message, including exact matches. Use the same copied "
+                "phrase for all looks about the same topic. If a condition is set for that "
+                "topic, use the same phrase of at least two characters for its value. "
+                "For an eye or lip topic, set topic_slot to eyes or lips according to the "
+                "user's request. The server separately verifies the video's reviewed tags. "
+                "Do not suggest related references when other conditions or exclusions apply. "
+                "For example, a smoky-eye title can be a reference for a bold mood. "
+                "Do not use mood references for explicit exclusions, occasions, or technique "
+                "requirements. If evidence is absent, return an empty list. Identify softer_eye "
+                "and stronger_lip "
                 "adjustments only when explicitly requested in the current message; "
                 "do not repeat earlier adjustments unless requested again. Otherwise "
                 "return an empty list. "
@@ -376,6 +476,46 @@ async def search_style(req: ChatRequest, catalog, llm, *, bound_comparison=None)
                 conditions[change.slot] = StyleCondition(slot=change.slot, value=value)
             else:
                 raise ValueError("Condition value is not grounded in this message")
+        if (
+            _EXCLUSION.search(req.message)
+            and req.style_conditions
+            and not selection.changes
+            and any(c.value.casefold() in req.message.casefold() for c in req.style_conditions)
+        ):
+            return ChatResponse(
+                answer=text["exclusion_clarify"],
+                products=[],
+                style_candidates=[],
+                style_conditions=req.style_conditions,
+                style_status="clarification",
+            )
+        reviewed_emphasis = {}
+        if per_topic_limit:
+            selected_ids = {
+                candidates[item.index].look_id
+                for item in selection.looks
+                if item.topic_slot in {"eyes", "lips"} and candidates[item.index].kind == "video"
+            }
+            video_ids = {
+                look.id: _youtube_id(look.video_url) for look in videos if look.id in selected_ids
+            }
+            ids = sorted({value for value in video_ids.values() if value})
+            try:
+                async with asyncio.timeout(3):
+                    tags = await catalog.fetch_look_tags(ids) if ids else []
+            except (UpstreamError, AttributeError, TimeoutError):
+                tags = []
+            approved = {
+                tag.youtube_id: tag.attributes.get("primary_emphasis")
+                for tag in tags
+                if tag.review_status == "user_reviewed"
+                and tag.rubric_version == "look-comparison-v3"
+            }
+            reviewed_emphasis = {
+                look_id: approved[video_id]
+                for look_id, video_id in video_ids.items()
+                if video_id in approved and approved[video_id] in (["eyes"], ["lips"])
+            }
         if req.style_conditions is not None:
             user_text = "\n".join(item.value for item in conditions.values()).casefold()
             if not conditions and not selection.changes:
@@ -385,36 +525,136 @@ async def search_style(req: ChatRequest, catalog, llm, *, bound_comparison=None)
                 [turn.text for turn in req.recent_messages if turn.role == "user"] + [req.message]
             ).casefold()
         found = []
+        mood_references = []
+        related_references = []
+        mood_only = not (conditions.keys() - {"mood"}) and not _EXCLUSION.search(req.message)
+        related_only = (
+            not (conditions.keys() - {"eyes", "lips"})
+            and not _EXCLUSION.search(req.message)
+            and not any(change.action == "remove" for change in selection.changes)
+        )
+        active_mood = conditions.get("mood")
+        current_text = req.message.casefold()
         for item in selection.looks:
             match = item.match.strip().casefold()
+            topic = item.topic.strip() if item.topic else None
+            valid_topic = bool(
+                topic
+                and len(topic) >= 2
+                and topic.casefold() not in _GENERIC_LOOK_TERMS
+                and topic.casefold() in current_text
+                and (
+                    not conditions
+                    or any(
+                        topic.casefold() in condition.value.casefold()
+                        for condition in conditions.values()
+                    )
+                )
+            )
             candidate = candidates[item.index]
             source = " ".join([candidate.title, *candidate.tags]).casefold()
+            reviewed_topic = bool(
+                valid_topic
+                and item.topic_slot in {"eyes", "lips"}
+                and item.topic_slot in conditions
+                and item.topic.strip().casefold() in conditions[item.topic_slot].value.casefold()
+                and candidate.kind == "video"
+                and reviewed_emphasis.get(candidate.look_id) == [item.topic_slot]
+            )
+            topic_slots = {
+                slot
+                for slot, condition in conditions.items()
+                if topic and topic.casefold() in condition.value.casefold()
+            }
+            exact_topic = bool(
+                valid_topic
+                and topic_slots
+                and (not topic_slots.intersection({"eyes", "lips"}) or reviewed_topic)
+            )
+            allow_exact = not _EXCLUSION.search(req.message) or any(
+                change.action in {"set", "add"}
+                and change.value
+                and not _EXCLUSION.search(change.value)
+                and match in change.value.casefold()
+                for change in selection.changes
+            )
             if (
-                len(match) >= 2
-                and match not in {"makeup", "look", "style", "메이크업", "화장", "스타일"}
+                allow_exact
+                and (not per_topic_limit or exact_topic)
+                and len(match) >= 2
+                and match not in _GENERIC_LOOK_TERMS
                 and match in user_text
                 and match in source
             ):
-                found.append(candidate.model_copy(update={"match": item.match.strip()}))
+                found.append(
+                    candidate.model_copy(
+                        update={
+                            "match": item.match.strip(),
+                            "topic": topic if per_topic_limit and valid_topic else None,
+                        }
+                    )
+                )
+            elif item.mood and mood_only and active_mood is not None:
+                mood = item.mood.strip().casefold()
+                if (
+                    len(match) >= 2
+                    and len(mood) >= 2
+                    and match not in _GENERIC_LOOK_TERMS
+                    and mood not in _GENERIC_LOOK_TERMS
+                    and match in source
+                    and mood in current_text
+                    and mood in active_mood.value.casefold()
+                ):
+                    mood_references.append(
+                        candidate.model_copy(update={"match": item.match.strip()})
+                    )
+            elif (
+                item.topic
+                and related_only
+                and reviewed_topic
+                and match not in _GENERIC_LOOK_TERMS
+                and match in source
+            ):
+                related_references.append(
+                    candidate.model_copy(
+                        update={
+                            "match": item.match.strip(),
+                            "match_type": "related",
+                            "topic": item.topic.strip(),
+                        }
+                    )
+                )
+        # Keep validated selections ahead of fallback matches so separate topics are not lost.
+        seen = {(candidate.kind, candidate.look_id) for candidate in found}
+        found.extend(c for c in mood_references if (c.kind, c.look_id) not in seen)
+        seen = {(candidate.kind, candidate.look_id) for candidate in found}
+        found.extend(c for c in related_references if (c.kind, c.look_id) not in seen)
         # Direct metadata matches keep results available when the model omits a candidate.
         search_values = [
             condition.value.casefold()
             for condition in conditions.values()
             if condition.slot in {"occasion", "mood"}
         ]
+        if _EXCLUSION.search(req.message):
+            search_values = [
+                change.value.casefold()
+                for change in selection.changes
+                if change.slot in {"occasion", "mood"}
+                and change.action in {"set", "add"}
+                and change.value
+                and not _EXCLUSION.search(change.value)
+            ]
         if (
             not req.style_conditions
             and not any(turn.role == "user" for turn in req.recent_messages)
             and not any(change.action == "remove" for change in selection.changes)
-            and not re.search(
-                r"말고|제외|빼|취소|상관없|\b(?:not|except|without)\b", req.message, re.I
-            )
+            and not _EXCLUSION.search(req.message)
         ):
             search_values.append(req.message.casefold())
-        generic = {"makeup", "look", "style", "메이크업", "화장", "스타일", "시즌", "맞춤", "활용"}
+        generic = _GENERIC_LOOK_TERMS | {"시즌", "맞춤", "활용"}
         seen = {(candidate.kind, candidate.look_id) for candidate in found}
         for candidate in candidates:
-            if len(found) >= 3:
+            if len(found) >= limit:
                 break
             if (candidate.kind, candidate.look_id) in seen:
                 continue
@@ -431,15 +671,36 @@ async def search_style(req: ChatRequest, catalog, llm, *, bound_comparison=None)
             )
             if match:
                 found.append(candidate.model_copy(update={"match": match}))
+        if per_topic_limit:
+            value = next(word for word in per_topic_limit.groups() if word)
+            per_topic = int(value) if value.isascii() and value.isdigit() else _COUNT_WORDS[value]
+            groups = {}
+            for candidate in found:
+                if candidate.topic:
+                    groups.setdefault(candidate.topic.casefold(), []).append(candidate)
+            found = [
+                group[index]
+                for index in range(per_topic)
+                for group in groups.values()
+                if index < len(group)
+            ][:limit]
+        else:
+            found = found[:limit]
     except (UpstreamError, ValidationError, ValueError, TypeError, KeyError, IndexError) as exc:
         raise ApiError(502, "Look search failed", "style_search_unavailable") from exc
     answer = text["found" if found else "empty_alternative" if req.excluded_style else "empty"]
-    intro = await conversational_intro(
-        llm,
-        req.locale,
-        req.message,
-        list(conditions.values()),
-        explain=req.locale == "ko" and requests_general_explanation(req.message),
+    if per_topic_limit:
+        answer = answer + " " + text["topic_partial"] if found else text["topic_unclear"]
+    intro = (
+        await conversational_intro(
+            llm,
+            req.locale,
+            req.message,
+            list(conditions.values()),
+            explain=req.locale == "ko" and (not found or requests_general_explanation(req.message)),
+        )
+        if not per_topic_limit and (not requested_limit or not found)
+        else ""
     )
     if intro:
         answer = intro + "\n" + answer
@@ -457,5 +718,5 @@ async def search_style(req: ChatRequest, catalog, llm, *, bound_comparison=None)
         products=[],
         style_candidates=found,
         style_conditions=list(conditions.values()),
-        style_status="ready",
+        style_status="ready" if found else "clarification" if per_topic_limit else "not_found",
     )

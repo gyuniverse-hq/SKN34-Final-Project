@@ -1,5 +1,6 @@
 """Prepare real requests for the opt-in controller; no model routing or state writes."""
 
+import asyncio
 import json
 from dataclasses import replace
 from decimal import Decimal
@@ -8,11 +9,16 @@ from uuid import uuid4
 from app.core.config import Settings
 from app.core.errors import ApiError, UpstreamError
 from app.core.request_budget import BudgetExceeded, BudgetLimits, CallUsage, RequestBudget
+from app.schemas.catalog import OptionSearchResponse
 from app.schemas.consultation_execution import ExecutionAuthority, ExecutionScope
 from app.schemas.consultation_request import CanonicalRequestState, RequestEnvelope, SelectionChange
 from app.schemas.style_recipe import StyleContext
 from app.schemas.supervisor import ScreenContext
-from app.services.beauty_consultation_service import _match_comparison_shade, _shade_label
+from app.services.beauty_consultation_service import (
+    _match_comparison_shade,
+    _shade_label,
+    validated_skincare_reason_rows,
+)
 from app.services.consultation_execution_contract import bound_product_references
 from app.services.consultation_read_boundary import bind_request_scope
 from app.services.consultation_request_contract import ContractViolation
@@ -154,6 +160,74 @@ async def validate_catalog_product_selection(read, product_id, option_id, shade_
             raise ApiError(409, "Selected option changed", "conversation_needs_revalidation")
 
 
+async def revalidate_recommendation_evidence(search, read, *, parallelism=2):
+    """Retain historical checks only for product/option identities still in the catalog."""
+    if type(parallelism) is not int or not 1 <= parallelism <= 3:
+        raise ValueError("Invalid catalog read parallelism")
+    semaphore, stopped = asyncio.Semaphore(parallelism), asyncio.Event()
+
+    async def batch(method, arguments):
+        async def call(args):
+            async with semaphore:
+                if stopped.is_set():
+                    return None
+                try:
+                    return await read(method, *args)
+                except Exception as exc:
+                    stopped.set()
+                    return exc
+
+        values = await asyncio.gather(*(call(args) for args in arguments))
+        errors = [value for value in values if isinstance(value, Exception)]
+        if errors:
+            raise errors[0]
+        return values
+
+    items = [item for item in search.items if not item.synthetic and item.group != "EXCLUDED"]
+    product_ids = list(dict.fromkeys(item.product_id for item in items))
+    values = await batch("get_product", [(pid,) for pid in product_ids])
+    products = {
+        pid: product if product and product.id == pid else None
+        for pid, product in zip(product_ids, values, strict=True)
+    }
+    eligible = []
+    for item in items:
+        product = products[item.product_id]
+        if product is None or (
+            item.shade_id and not any(shade.id == item.shade_id for shade in product.shades)
+        ):
+            continue
+        eligible.append(item)
+    options = await batch(
+        "get_product_option", [(item.product_id, item.option_id) for item in eligible]
+    )
+    verified = []
+    for item, option in zip(eligible, options, strict=True):
+        if (
+            option is None
+            or (option.product_id, option.option_id) != (item.product_id, item.option_id)
+            or item.shade_id is not None
+            and option.ar_shade_id != item.shade_id
+        ):
+            continue
+        verified.append(item)
+    if not verified:
+        return None
+    ids = list(dict.fromkeys(item.product_id for item in verified))
+    updated = search.model_copy(
+        update={
+            "items": verified,
+            "products": [products[pid] for pid in ids],
+        },
+        deep=True,
+    )
+    refs = [
+        {"id": p.id, "brand": p.brand, "name": p.name, "category": p.category}
+        for p in (products[pid] for pid in ids)
+    ]
+    return updated, refs
+
+
 async def validate_catalog_look_selection(read, kind, look_id):
     look = await read("get_style_look", kind, look_id)
     if look is None or look.id != look_id:
@@ -235,6 +309,48 @@ class UnifiedRequestPreparation:
                 return
             await validate_catalog_product_selection(catalog_read, product_id, option_id, shade_id)
             validated.add(identity)
+
+        async def resolve_skincare_reason():
+            # Only the authenticated, TTL-bound native session may supply this evidence.
+            if server is not None or request._g7_execution is not None:
+                return []
+            return await validated_skincare_reason_rows(
+                request._native_product_read, request.chat_context, catalog_read
+            )
+
+        async def resolve_recommendation_evidence():
+            legacy = request._legacy_recommendation_evidence
+            if server is not None and server.recommendation_evidence_json is not None:
+                validate_server_context(server, request, principal_key)
+                search_json = server.recommendation_evidence_json
+            elif legacy is not None:
+                from app.services.persistent_input_guard_service import LegacyRecommendationEvidence
+
+                receipt = request._g7_execution
+                if (
+                    not isinstance(legacy, LegacyRecommendationEvidence)
+                    or receipt is None
+                    or principal_key != f"user:{legacy.owner_id}"
+                    or (receipt.owner_id, receipt.conversation_id, receipt.request_id)
+                    != (legacy.owner_id, legacy.conversation_id, legacy.request_id)
+                    or (request.conversation_id, request.request_id)
+                    != (legacy.conversation_id, legacy.request_id)
+                ):
+                    raise ApiError(
+                        409, "Conversation scope changed", "conversation_needs_revalidation"
+                    )
+                search_json = legacy.search_json
+            else:
+                return None
+            await active()
+            search = OptionSearchResponse.model_validate_json(search_json)
+            result = await revalidate_recommendation_evidence(
+                search, catalog_read, parallelism=settings.g8_parallelism
+            )
+            await active()
+            if server is not None:
+                validate_server_context(server, request, principal_key)
+            return result
 
         async def resolve_named_product(name):
             rows = await catalog_read("search_products", q=name)
@@ -442,6 +558,8 @@ class UnifiedRequestPreparation:
             packet,
             resolve_selection=resolve_selection,
             resolve_named_product=resolve_named_product,
+            resolve_recommendation_evidence=resolve_recommendation_evidence,
+            resolve_skincare_reason=resolve_skincare_reason,
             style_context=style_context,
             owned_context=request._owned_look_context.model_copy(deep=True)
             if server is not None and request._owned_look_context is not None

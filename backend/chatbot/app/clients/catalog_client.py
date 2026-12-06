@@ -14,6 +14,7 @@ from app.core.observability import catalog_tool_call_id, observe_chat
 from app.schemas.catalog import (
     CatalogIngredients,
     CatalogLook,
+    CatalogLookTag,
     CatalogProduct,
     CatalogProductFactResponse,
     CatalogProductOption,
@@ -172,6 +173,30 @@ class CatalogClient:
 
     async def fetch_looks(self) -> list[CatalogLook]:
         return [CatalogLook.model_validate(lk) for lk in await self._get("/api/looks", "looks")]
+
+    async def fetch_look_tags(self, youtube_ids: list[str]) -> list[CatalogLookTag]:
+        """Read tags for explicit video IDs; never issue an unbounded catalog request."""
+        if not youtube_ids:
+            return []
+        if len(youtube_ids) > 200 or any(
+            not isinstance(item, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", item)
+            for item in youtube_ids
+        ):
+            raise ValueError("Invalid look tag identifiers")
+        requested = set(youtube_ids)
+        suffix = urlencode([("id", item) for item in sorted(requested)])
+        try:
+            rows = [
+                CatalogLookTag.model_validate(row)
+                for row in await self._get("/api/look-consult/look-tags?" + suffix, "tags")
+            ]
+            if any(row.youtube_id not in requested for row in rows) or len(
+                {row.youtube_id for row in rows}
+            ) != len(rows):
+                raise ValueError("Look tag identities are outside the requested scope")
+            return rows
+        except (ValidationError, ValueError, TypeError) as exc:
+            raise UpstreamError("Invalid look tag response") from exc
 
     async def fetch_style_looks(self) -> list[CatalogStyleLook]:
         try:

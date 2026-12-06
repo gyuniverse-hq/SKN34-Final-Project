@@ -927,7 +927,9 @@ def reconcile_questions(parent, *, previous=None, selected=()):
     )
 
 
-def combine_id_results(parent, results, *, previous=None, locale="ko", display_task_id=None):
+def combine_id_results(
+    parent, results, *, previous=None, locale="ko", display_task_id=None, selection_available=True
+):
     """Keep evidence identities scoped while exposing existing display fields."""
     from app.schemas.knowledge import KnowledgeReply
     from app.services.consultation_answer_service import independent_answer
@@ -990,7 +992,7 @@ def combine_id_results(parent, results, *, previous=None, locale="ko", display_t
             knowledge_statuses.append(knowledge.status)
             if knowledge.limitations:
                 limits.append(knowledge.limitations)
-        if answer and (task.reason != "preserved_completed_result" or answer not in parts):
+        if answer and answer not in parts:
             parts.append(answer)
         for product in result.products:
             if product.id not in product_ids:
@@ -1101,7 +1103,18 @@ def combine_id_results(parent, results, *, previous=None, locale="ko", display_t
         choices = "\n".join(
             f"{i}. {result_label(tasks[tid])}" for i, (tid, _) in enumerate(scoped, 1)
         )
-        response.answer += "\n\n어느 요청의 결과부터 볼까요?\n" + choices
+        if selection_available:
+            response.answer += "\n\n어느 요청의 결과부터 볼까요?\n" + choices
+        else:
+            notice = {
+                "ko": "여러 검색 결과를 한 번에 카드로 표시할 수 없어요. "
+                "요청을 나누어 다시 물어봐 주세요.",
+                "en": "These results cannot be shown together as cards. "
+                "Please ask for each separately.",
+                "ja": "複数の検索結果をまとめてカード表示できません。分けて質問してください。",
+                "zh": "无法同时以卡片显示多个搜索结果，请分别提问。",
+            }[locale]
+            response.answer += "\n\n" + notice
     elif display_task_id and parent.result_selection:
         parent.result_selection.selected_task_id = display_task_id
     if not display_task_id and len(scoped) <= 1:

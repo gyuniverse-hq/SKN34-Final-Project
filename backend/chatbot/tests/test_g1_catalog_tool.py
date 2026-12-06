@@ -32,6 +32,40 @@ def catalog_client(monkeypatch, handler):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("result", ["valid", "other_video", "duplicate", "invalid"])
+async def test_look_tag_read_is_bounded_and_rejects_wrong_video(monkeypatch, result):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        row = {
+            "videoId": "VIDEO-1",
+            "youtubeId": "yt-a",
+            "reviewStatus": "user_reviewed",
+            "rubricVersion": "look-comparison-v3",
+            "attributes": {"primary_emphasis": ["eyes"]},
+        }
+        if result == "other_video":
+            row["youtubeId"] = "yt-other"
+        if result == "invalid":
+            row["attributes"] = {"primary_emphasis": "eyes"}
+        return httpx.Response(200, json={"tags": [row, row] if result == "duplicate" else [row]})
+
+    client = catalog_client(monkeypatch, handler)
+    assert await client.fetch_look_tags([]) == []
+    assert calls == []
+    if result == "valid":
+        tags = await client.fetch_look_tags(["yt-a"])
+        assert tags[0].attributes["primary_emphasis"] == ["eyes"]
+        assert tags[0].review_status == "user_reviewed"
+    else:
+        with pytest.raises(UpstreamError):
+            await client.fetch_look_tags(["yt-a"])
+    assert calls[0].url.path == "/api/look-consult/look-tags"
+    assert calls[0].url.params.get_list("id") == ["yt-a"]
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("kind", ["chat", "beauty_consultation"])
 async def test_both_entries_use_catalog_http_and_verify_category_and_brand(monkeypatch, kind):
     monkeypatch.setattr(get_settings(), "g1_supervisor_enabled", True)

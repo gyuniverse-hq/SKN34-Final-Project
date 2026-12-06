@@ -409,6 +409,10 @@ def _native_status(payload):
             return "waiting_user"
         if payload.style_status == "unsupported":
             return "failed"
+        if payload.style_status == "not_found" and payload.style_candidates == []:
+            return "partial"
+        if any(c.match_type == "related" for c in payload.style_candidates or []):
+            return "partial"
         if (
             payload.option_search
             and payload.option_search.status == "PARTIAL"

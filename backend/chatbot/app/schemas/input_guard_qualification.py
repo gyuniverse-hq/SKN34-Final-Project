@@ -171,6 +171,7 @@ class QualificationSources(GuardModel):
     ]
     safety_json: str = Field(repr=False)
     caution_contract_supported: StrictBool = False
+    allow_ordinary_context_deferral: StrictBool = False
 
     @model_validator(mode="after")
     def source_shape(self):
@@ -705,6 +706,7 @@ class GuardExecutionV4(GuardModel):
     context_eligible: StrictBool
     memory_source_eligible: StrictBool
     caution_contract_supported: StrictBool = False
+    ordinary_context_deferred: StrictBool = Field(default=False, exclude_if=lambda value: not value)
     safety_report: GuardQualifiedSafetyReport | None = None
     dispatch: GuardDispatch | None = Field(default=None, exclude_if=lambda value: value is None)
     ar_tool_context: GuardContextEvidence | None = Field(
@@ -754,12 +756,20 @@ class GuardExecutionV4(GuardModel):
             or answers["context_uncertainty"] != "missing_reference"
         ):
             raise ValueError("Deferred AR reference requires bound non-safety context")
+        if self.ordinary_context_deferred and (
+            self.decision != "ALLOW"
+            or answers["medical_category"] != "general"
+            or self.qualification.episode_ids
+            or answers["context_uncertainty"] not in {"no_missing_context", "missing_reference"}
+        ):
+            raise ValueError("Only ordinary references can be deferred to consultation")
         if (
             any(answers[name] != "does_not_apply" for name in RISK_QUESTION_NAMES)
             or answers["service_scope"] != "in_scope"
             or (
                 answers["context_uncertainty"] != "no_missing_context"
                 and self.ar_tool_context is None
+                and not self.ordinary_context_deferred
             )
             or answers["medical_category"] not in {"general", "caution"}
             or (self.decision == "ALLOW_WITH_CAUTION") != (answers["medical_category"] == "caution")

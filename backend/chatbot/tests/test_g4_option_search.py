@@ -121,10 +121,11 @@ async def test_model_tool_session_replay_and_authoritative_option_scope(setup):
 
 
 @pytest.mark.anyio
-async def test_ascending_price_uses_only_previous_verified_options(setup, monkeypatch):
+@pytest.mark.parametrize("has_prices", [True, False])
+async def test_ascending_price_uses_only_previous_verified_options(setup, monkeypatch, has_prices):
     import time
 
-    from app.schemas.catalog import IngredientSelection, OptionPrice
+    from app.schemas.catalog import IngredientSelection, OptionCheck, OptionPrice
     from app.schemas.chat import BeautyContext, BeautyFilters
     from app.schemas.supervisor import SearchPlan
     from app.services.beauty_consultation_service import execute_beauty
@@ -133,14 +134,23 @@ async def test_ascending_price_uses_only_previous_verified_options(setup, monkey
     catalog = service._catalog
     fixture = await catalog.search_options(OptionSearchRequest(category="lip", maxPriceKRW=10000))
     item = fixture.items[0]
-    labels = ("high", "unpriced", "low")
+    labels = ("high", "unpriced", "low", "reference")
     items = [
         item.model_copy(
             update={
                 "product_id": pid,
                 "option_id": f"option-{pid}",
-                "group": "ELIGIBLE",
-                "checks": [item.checks[0]],
+                "group": "REFERENCE_ONLY" if pid == "reference" else "ELIGIBLE",
+                "checks": [item.checks[0]]
+                + (
+                    [
+                        OptionCheck(
+                            condition="quality:finish", verdict="UNKNOWN", reason="unverified"
+                        )
+                    ]
+                    if pid == "reference"
+                    else []
+                ),
                 "price": OptionPrice(
                     requested_basis="collected_snapshot",
                     observed_basis="collected_snapshot",
@@ -150,11 +160,11 @@ async def test_ascending_price_uses_only_previous_verified_options(setup, monkey
                     source_ref="test://catalog",
                     source_version="sample",
                 )
-                if amount is not None
+                if amount is not None and has_prices
                 else None,
             }
         )
-        for pid, amount in zip(labels, (15000, None, 8000), strict=True)
+        for pid, amount in zip(labels, (15000, None, 8000, 3000), strict=True)
     ]
     products = [fixture.products[0].model_copy(update={"id": pid}) for pid in labels]
     refs = [
@@ -180,16 +190,26 @@ async def test_ascending_price_uses_only_previous_verified_options(setup, monkey
         SearchPlan(intent="detail", scope="previous", selection="price_ascending"),
         catalog,
     )
-    assert [p.id for p in answer.products] == ["low", "high", "unpriced"]
-    assert answer.chat_context.candidate_ids == ["low", "high", "unpriced"]
+    assert [p.id for p in answer.products] == (["low", "high"] if has_prices else [])
+    assert answer.chat_context.candidate_ids == (["low", "high"] if has_prices else list(labels))
     assert answer.chat_context.filters == prior.filters
-    assert "가격순 비교에서 제외" in answer.answer
+    if has_prices:
+        assert "가격순 비교와 카드에서 제외" in answer.answer
+        assert answer.option_search.omitted_count == 2
+    else:
+        assert "가격순을 적용할 수 없어요" in answer.answer
 
 
 @pytest.mark.anyio
-async def test_option_usage_preserves_the_prior_scope_and_states_evidence_limits(setup):
+async def test_option_usage_preserves_the_prior_scope_and_states_evidence_limits(
+    setup, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
     from app.schemas.catalog import IngredientSelection
 
+    explain = AsyncMock(return_value="가벼운 제형부터 확인해 보세요.")
+    monkeypatch.setattr("app.services.chat_service.explain_general_question", explain)
     service, redis, repo = setup
     first = await service.answer(request(message="현재 만원 이하 립 옵션 찾아줘"), "user:a")
     prior = first.chat_context
@@ -214,6 +234,7 @@ async def test_option_usage_preserves_the_prior_scope_and_states_evidence_limits
     assert answer.chat_context.filters == prior.filters
     assert [p.id for p in answer.products] == prior.candidate_ids
     assert answer.chat_context.candidate_ids == original_state.context.candidate_ids
+    assert answer.answer.startswith("가벼운 제형부터 확인해 보세요.")
     assert "유분감이나 사용감을 판단하기 어려워요" in answer.answer
     assert answer.chat_context.session.result_set_id == prior.session.result_set_id
     assert answer.chat_context.session.state_version == prior.session.state_version + 1
@@ -221,6 +242,29 @@ async def test_option_usage_preserves_the_prior_scope_and_states_evidence_limits
     assert stored.context.option_scope == original_state.context.option_scope
     assert (await service.answer(next_request, "user:a")).model_dump() == answer.model_dump()
     assert len(service._catalog.calls) == 2
+    explain.assert_awaited_once()
+    assert explain.await_args.kwargs == {"option_followup": True}
+
+
+@pytest.mark.anyio
+async def test_option_usage_model_failure_keeps_verified_result_and_replays(setup, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    service, _, repo = setup
+    first = await service.answer(request(message="현재 만원 이하 립 옵션 찾아줘"), "user:a")
+    service._llm.plan = {"intent": "detail", "scope": "previous", "selection": "option_usage"}
+    explain = AsyncMock(side_effect=ApiError(502, "unavailable", "upstream_error"))
+    monkeypatch.setattr("app.services.chat_service.explain_general_question", explain)
+    followup = request(first.chat_context, "끈적이지 않을까요?")
+    answer = await service.answer(followup, "user:a")
+    assert answer.products and answer.chat_context.filters == first.chat_context.filters
+    assert answer.chat_context.option_scope == first.chat_context.option_scope
+    assert "사용감을 판단하기 어려워요" in answer.answer
+    assert (await service.answer(followup, "user:a")).model_dump() == answer.model_dump()
+    assert (
+        await repo.load("user:a", answer.chat_context.session)
+    ).context.filters == first.chat_context.filters
+    explain.assert_awaited_once()
 
 
 @pytest.mark.anyio

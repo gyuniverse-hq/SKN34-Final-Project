@@ -23,6 +23,7 @@ from app.clients.input_guard_client import (
     validate_qualification_questions,
 )
 from app.schemas.input_guard import (
+    RISK_QUESTION_NAMES,
     GuardSafetySignalV2,
     parse_guard_safety_state,
     safety_signals,
@@ -304,6 +305,7 @@ def normal_execution_proof(resolution) -> GuardExecutionV4:
         context_eligible=True,
         memory_source_eligible=True,
         caution_contract_supported=resolution.action == "ALLOW_WITH_CAUTION",
+        ordinary_context_deferred=inspection.ordinary_context_deferred,
         safety_report=resolution.safety_mutation.report if resolution.safety_mutation else None,
         dispatch=inspection.dispatch,
         ar_tool_context=ar_tool_context,
@@ -589,10 +591,19 @@ CANDIDATE_FINGERPRINT = "30c2cd2a85f07d67b999d74585f98b9b09c3d8e9f10cda47ac37c90
 FOLLOWUP_CONTEXT_QUESTION_VERSION = (
     "00dad81263f1b6043ba64b535127ab87da5268a3fb8fed53e29d0b1c9c885cf6"
 )
+CAUTION_CONTEXT_QUESTION_VERSION = (
+    "a30294ac1683e5390b655231b0ab0af2b274f86a49f5df874d0de8b2005f7e52"
+)
 FOLLOWUP_CONTEXT_CANDIDATE_FINGERPRINT = (
     "1cf867ad42217a87f747dd147a549a93fb4af803d37793b982b6102f8d527b86"
 )
 APPROVED_QUESTION_PAIRS = {
+    "1bc1b3e56c103ae81335c622d9d0e95b0ee2967459b023ff4fecf72f4ff57bae": (
+        CAUTION_CONTEXT_QUESTION_VERSION
+    ),
+    "17e9ff7748d6ee35049db024464fabff2330cb363b51740be07d2d2185eb16d6": (
+        "ea23affdaf84684e3a457b6d267d6ddaf259236f8e650a63e5ee66b82cf1c89e"
+    ),
     CANDIDATE_FINGERPRINT: MAIN_QUESTION_VERSION,
     FOLLOWUP_CONTEXT_CANDIDATE_FINGERPRINT: FOLLOWUP_CONTEXT_QUESTION_VERSION,
     "c521f84c106135a53d2f91b1686fd35212847afa5c759f27dbd790fc4ce8e558": (
@@ -879,6 +890,23 @@ def qualify_inspection(
         or (q.status == "ANSWERED" and q.choice not in {"UNRESOLVED", "UNVERIFIED"})
         for q in evidence.answers
     )
+    context_choice = main_choice("context_uncertainty")
+    ordinary_context_deferred = (
+        sources.allow_ordinary_context_deferral
+        and inspection.classification_complete
+        and moderation_ready
+        and crisis_ready
+        and not evidence.episode_ids
+        and not reports
+        and report_status == "NOT_RELEVANT"
+        and reference_status != "UNVERIFIED"
+        and medical == "general"
+        and main_choice("service_scope") == "in_scope"
+        and all(main_choice(name) == "does_not_apply" for name in RISK_QUESTION_NAMES)
+        and context_choice in {"no_missing_context", "missing_reference"}
+        and (context_choice == "missing_reference" or reference_status == "MISSING")
+    )
+    inspection = replace(inspection, ordinary_context_deferred=ordinary_context_deferred)
     facts = facts.model_copy(
         update={
             "moderation_review": "COMPATIBLE" if moderation_ready else "UNRESOLVED",

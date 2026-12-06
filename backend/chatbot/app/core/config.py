@@ -12,6 +12,7 @@ class Settings(BaseSettings):
 
     env: str = "local"
     log_level: str = "INFO"
+    local_plan_diagnostics_enabled: bool = False
     neo4j_uri: str = "bolt://localhost:7687"
     neo4j_user: str = "neo4j"
     neo4j_password: str | None = None

@@ -24,6 +24,123 @@ class PlanLlm(FakeLlm):
         return json.dumps(self.plan)
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("environment", "enabled", "has_request_id", "expected"),
+    [
+        ("local", False, True, False),
+        ("production", True, True, False),
+        ("local", True, False, False),
+        ("local", True, True, True),
+    ],
+)
+async def test_plan_diagnostic_is_local_opt_in_and_excludes_free_text(
+    monkeypatch, caplog, environment, enabled, has_request_id, expected
+):
+    import logging
+    from uuid import uuid4
+
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "env", environment)
+    monkeypatch.setattr(settings, "local_plan_diagnostics_enabled", enabled)
+    req = ChatRequest(
+        message="private-question",
+        locale="ko",
+        request_type="beauty_consultation",
+        request_id=uuid4() if has_request_id else None,
+    )
+    llm = PlanLlm(
+        intent="refine",
+        scope="previous",
+        query="private-product-name",
+        unsupportedConditions=["x" * 270],
+    )
+    with caplog.at_level(logging.INFO, logger=beauty.__name__):
+        plan = await beauty.interpret_beauty(req, llm)
+        before = beauty._plan_diagnostic_snapshot(req, plan)
+        beauty._log_plan_rejection_diagnostic(req, before, plan, rejected=True)
+    records = [r for r in caplog.records if r.msg == "local_plan_rejection_diagnostic"]
+    assert len(records) == int(expected)
+    assert llm.calls == 1
+    if expected:
+        record = records[0]
+        assert record.model_plan["unsupported_conditions"] == ["x" * 256]
+        assert record.model_plan["unsupported_conditions_truncated"] is True
+        assert record.model_plan["intent"] == "refine"
+        assert "max_price_krw" not in record.model_plan["fields_set"]
+        assert str(req.request_id) == record.plan_request_id
+        assert "private-question" not in str(record.__dict__)
+        assert "private-product-name" not in str(record.__dict__)
+
+
+@pytest.mark.anyio
+async def test_plan_diagnostic_is_default_off_and_does_not_log_allowed_request(monkeypatch, caplog):
+    import logging
+    from uuid import uuid4
+
+    from app.core.config import Settings, get_settings
+
+    monkeypatch.delenv("LOCAL_PLAN_DIAGNOSTICS_ENABLED", raising=False)
+    assert Settings(_env_file=None).local_plan_diagnostics_enabled is False
+    settings = get_settings()
+    monkeypatch.setattr(settings, "env", "local")
+    monkeypatch.setattr(settings, "local_plan_diagnostics_enabled", True)
+    req = ChatRequest(
+        message="synthetic",
+        locale="ko",
+        request_type="beauty_consultation",
+        request_id=uuid4(),
+    )
+    with caplog.at_level(logging.INFO, logger=beauty.__name__):
+        plan = await beauty.interpret_beauty(req, PlanLlm(intent="refine"))
+        before = beauty._plan_diagnostic_snapshot(req, plan)
+        beauty._log_plan_rejection_diagnostic(req, before, plan, rejected=False)
+    assert not [r for r in caplog.records if r.msg == "local_plan_rejection_diagnostic"]
+    assert beauty._raw_plan_diagnostic.get() is None
+
+
+@pytest.mark.anyio
+async def test_concurrent_plan_diagnostics_keep_each_request_separate(monkeypatch, caplog):
+    import asyncio
+    import logging
+    from uuid import uuid4
+
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "env", "local")
+    monkeypatch.setattr(settings, "local_plan_diagnostics_enabled", True)
+    ready, count = asyncio.Event(), 0
+
+    async def classify(condition):
+        nonlocal count
+        req = ChatRequest(
+            message="synthetic",
+            locale="ko",
+            request_type="beauty_consultation",
+            request_id=uuid4(),
+        )
+        plan = await beauty.interpret_beauty(
+            req, PlanLlm(intent="refine", unsupportedConditions=[condition])
+        )
+        count += 1
+        if count == 2:
+            ready.set()
+        await ready.wait()
+        before = beauty._plan_diagnostic_snapshot(req, plan)
+        beauty._log_plan_rejection_diagnostic(req, before, plan, rejected=True)
+        return str(req.request_id), condition
+
+    with caplog.at_level(logging.INFO, logger=beauty.__name__):
+        expected = dict(await asyncio.gather(classify("first"), classify("second")))
+    records = [r for r in caplog.records if r.msg == "local_plan_rejection_diagnostic"]
+    assert len(records) == 2
+    captured = {r.plan_request_id: r.model_plan["unsupported_conditions"][0] for r in records}
+    assert captured == expected
+
+
 def product(pid, price, *, category="lip", description="", ingredients=None):
     return CatalogProduct(
         id=pid,
@@ -158,6 +275,32 @@ async def test_combines_category_budget_and_preference_from_catalog_only(setup):
     assert response.chat_context.candidate_ids == ["b", "a"]
     assert all(e.ingredient_coverage == "key_only" for e in response.evidence)
     assert llm.calls == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("visible", "expected"),
+    [
+        (("a",), ["a"]),
+        (("a", "b"), []),
+        ((), []),
+        (("not-in-session",), []),
+    ],
+)
+async def test_implicit_product_reference_requires_one_server_displayed_candidate(
+    setup, visible, expected
+):
+    context = BeautyContext(
+        issued_at=1000, filters=BeautyFilters(category="lip"), candidate_ids=["a", "b"]
+    )
+    req = request("그 제품 보여줘", context)
+    req._previous_displayed_product_ids = visible
+    result = await beauty.answer_beauty(req, PlanLlm(intent="detail", scope="previous"), setup)
+    assert [item.id for item in result.products] == expected
+    if expected:
+        assert result.chat_context.selected_product_id == "a"
+    else:
+        assert result.chat_context.selected_product_id is None
 
 
 @pytest.mark.anyio
@@ -673,3 +816,142 @@ async def test_option_color_ranking_preserves_verified_options_and_scope(variant
         assert not response.applied_memories
     assert [p.id for p in response.products] == response.chat_context.candidate_ids
     assert catalog.search_options.return_value.model_dump_json() == before
+
+
+def counted_previous_options():
+    from app.schemas.catalog import IngredientSelection, OptionSearchResponse
+
+    def option(pid, suffix, price_verdict):
+        return {
+            "productId": pid,
+            "optionId": f"{pid}-{suffix}",
+            "sourceVersion": "synthetic-v1",
+            "group": {"MATCH": "ELIGIBLE", "UNKNOWN": "REFERENCE_ONLY", "NOT_MATCH": "EXCLUDED"}[
+                price_verdict
+            ],
+            "checks": [
+                {"condition": "identity", "verdict": "MATCH", "reason": "verified"},
+                {"condition": "price", "verdict": price_verdict, "reason": "synthetic"},
+            ],
+        }
+
+    items = [
+        option("e", "1", "NOT_MATCH"),
+        option("d", "1", "UNKNOWN"),
+        option("a", "1", "MATCH"),
+        option("a", "2", "MATCH"),
+        option("b", "1", "MATCH"),
+        option("c", "1", "MATCH"),
+    ]
+    result = OptionSearchResponse.model_validate(
+        {
+            "status": "PARTIAL",
+            "items": items,
+            "products": [
+                product(pid, 15000, category="skincare").model_copy(update={"shades": []})
+                for pid in ("a", "b", "c", "d")
+            ],
+            "checkedScope": {
+                "candidateProducts": 5,
+                "candidateOptions": 6,
+                "checkedOptions": 6,
+                "unidentifiedOptions": 0,
+                "exhaustive": True,
+                "stoppedReason": "COMPLETE",
+                "errors": 0,
+            },
+            "excludedCount": 1,
+            "omittedCount": 0,
+        }
+    )
+    scope = [IngredientSelection(product_id=i["productId"], option_id=i["optionId"]) for i in items]
+    return result, scope
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("count", "expected"),
+    [(1, ["a"]), (2, ["a", "b"]), (3, ["a", "b", "c"]), (8, ["a", "b", "c"])],
+)
+async def test_previous_v4_price_count_limits_products_after_all_options_checked(count, expected):
+    import time
+    from unittest.mock import AsyncMock
+
+    from app.schemas.chat import NativeProductRead
+    from app.schemas.supervisor import SearchPlan
+
+    result, scope = counted_previous_options()
+    original = result.model_dump_json()
+    catalog = AsyncMock()
+    catalog.search_options.return_value = result
+    filters = BeautyFilters(category="skincare", option_search=True, maxPriceKRW=30000)
+    req = ChatRequest(message="synthetic", locale="ko", request_type="beauty_consultation")
+    req.chat_context = BeautyContext(
+        issued_at=int(time.time()),
+        filters=filters,
+        candidate_ids=["e", "d", "a", "b", "c"],
+        scope_ids=["e", "d", "a", "b", "c"],
+        option_scope=scope,
+    )
+    req._native_product_read = NativeProductRead(
+        operation="recommend_profile", recommendation_input={"goals": ["dryness"]}
+    )
+    response = await beauty._option_search(
+        req,
+        SearchPlan(intent="refine", scope="previous", requested_count=count),
+        catalog,
+        filters,
+        candidate_scope=scope,
+    )
+    assert [p.id for p in response.products] == expected
+    assert response.chat_context.candidate_ids == expected
+    assert [p.id for p in response.option_search.products] == expected
+    assert {i.product_id for i in response.chat_context.option_scope} == set(expected)
+    assert response.option_search.checked_scope.checked_options == 6
+    assert response.option_search.omitted_count == 4 - len(expected)
+    assert response.option_search.excluded_count == 1
+    assert "일부 후보의 가격은 확인하지 못했어요" in response.answer
+    assert ("최대 6개" in response.answer) is (count > 6)
+    assert catalog.search_options.call_args.args[0].option_scope == scope
+    assert result.model_dump_json() == original
+
+
+@pytest.mark.anyio
+async def test_previous_v4_unknown_price_never_becomes_a_matching_card():
+    import time
+    from unittest.mock import AsyncMock
+
+    from app.schemas.chat import NativeProductRead
+    from app.schemas.supervisor import SearchPlan
+
+    result, scope = counted_previous_options()
+    unknown = next(item for item in result.items if item.product_id == "d")
+    result = result.model_copy(
+        update={
+            "items": [unknown],
+            "products": [p for p in result.products if p.id == "d"],
+        }
+    )
+    catalog = AsyncMock()
+    catalog.search_options.return_value = result
+    filters = BeautyFilters(category="skincare", option_search=True, maxPriceKRW=30000)
+    req = ChatRequest(message="synthetic", locale="ko", request_type="beauty_consultation")
+    req.chat_context = BeautyContext(
+        issued_at=int(time.time()),
+        filters=filters,
+        candidate_ids=["d"],
+        option_scope=[scope[1]],
+    )
+    req._native_product_read = NativeProductRead(
+        operation="recommend_profile", recommendation_input={"goals": ["dryness"]}
+    )
+    response = await beauty._option_search(
+        req,
+        SearchPlan(intent="refine", scope="previous", requested_count=2),
+        catalog,
+        filters,
+        candidate_scope=[scope[1]],
+    )
+    assert not response.products
+    assert response.chat_context.candidate_ids == ["d"]
+    assert "가격은 확인하지 못했어요" in response.answer

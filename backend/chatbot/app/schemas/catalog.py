@@ -123,6 +123,15 @@ class CatalogStyleLook(_CatalogModel):
     recipe: ReviewedRecipe | None = None
 
 
+class CatalogLookTag(_CatalogModel):
+    video_id: str = Field(min_length=1, max_length=64)
+    youtube_id: str = Field(min_length=1, max_length=64)
+    look_id: str | None = None
+    review_status: Literal["ai_merged", "user_reviewed"]
+    rubric_version: str = Field(min_length=1, max_length=100)
+    attributes: dict[str, list[str]]
+
+
 class IngredientIdentity(_CatalogModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     mfds_ingredient_id: int = Field(strict=True, gt=0)
