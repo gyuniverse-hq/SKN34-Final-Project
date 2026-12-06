@@ -679,6 +679,34 @@ class ArControlFeedback(ArModel):
     result: str = Field(max_length=12000)
 
 
+class ArFeedbackShade(ArModel):
+    product_id: ArIdentifier
+    shade_id: ArIdentifier
+
+
+class ArFeedbackSelected(ArModel):
+    kind: Literal["selected"]
+    shade: ArFeedbackShade
+    display_mode: Literal["face", "swatches_only", "unavailable"]
+    render_pending: StrictBool
+
+
+class ArFeedbackLookup(ArModel):
+    kind: Literal["lookup"]
+    items: list[ArFeedbackShade] = Field(max_length=12)
+    count: int | None = Field(default=None, strict=True, ge=0, le=100_000)
+
+
+class ArFeedbackPalette(ArModel):
+    kind: Literal["palette"]
+    shade: ArFeedbackShade | None
+
+
+ArFeedbackDetails = Annotated[
+    ArFeedbackSelected | ArFeedbackLookup | ArFeedbackPalette, Field(discriminator="kind")
+]
+
+
 class ArAckResponse(ApiModel):
     received: bool
 

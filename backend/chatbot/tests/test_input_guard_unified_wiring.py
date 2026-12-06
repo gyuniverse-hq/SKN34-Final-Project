@@ -1279,7 +1279,7 @@ async def test_guarded_ar_registration_command_and_ack(
             assert json.loads(messages[-1]["content"]) == {
                 "message": feedback["message"],
                 "locale": locale,
-                "facts": {"reportedStatus": "APPLIED", "reportedDirection": "down"},
+                "outcome": {"status": "APPLIED", "choice": choice, "reportedDirection": "down"},
             }
             wrong = await http.post(
                 "/api/chat/ar-control/reply",
