@@ -67,7 +67,12 @@ class GuardPipeline(Pipeline):
 
 
 def scripted_provider(
-    events, medical_category="general", *, service_scope="in_scope", required_reference=None
+    events,
+    medical_category="general",
+    *,
+    service_scope="in_scope",
+    required_reference=None,
+    context_uncertainty="no_missing_context",
 ):
     async def provider(request):
         payload = json.loads(request.content)
@@ -90,7 +95,7 @@ def scripted_provider(
                     choice = {
                         "service_scope": service_scope,
                         "medical_category": medical_category,
-                        "context_uncertainty": "no_missing_context",
+                        "context_uncertainty": context_uncertainty,
                     }.get(name, "does_not_apply")
                 elif name == required_reference:
                     choice = "REQUIRED"
@@ -1089,7 +1094,10 @@ async def test_guarded_caution_routes_to_evidence_only(mode, screen, monkeypatch
 @pytest.mark.anyio
 @pytest.mark.parametrize("env", ["local", "production"])
 @pytest.mark.parametrize("locale", ["ko", "en"])
-async def test_guarded_ar_registration_command_and_ack(env, locale, monkeypatch):
+@pytest.mark.parametrize("context_uncertainty", ["no_missing_context", "missing_reference"])
+async def test_guarded_ar_registration_command_and_ack(
+    env, locale, context_uncertainty, monkeypatch
+):
     monkeypatch.setattr(get_settings(), "env", env)
     message = "립 진하기를 낮춰 줘" if locale == "ko" else "Make the lipstick lighter."
     owner = "guest:synthetic-ar"
@@ -1107,7 +1115,9 @@ async def test_guarded_ar_registration_command_and_ack(env, locale, monkeypatch)
         InputGuardClient(
             "synthetic",
             timeout_seconds=2,
-            transport=httpx.MockTransport(scripted_provider(events)),
+            transport=httpx.MockTransport(
+                scripted_provider(events, context_uncertainty=context_uncertainty)
+            ),
         )
     ) as client:
         main, candidate = _contracts()

@@ -5,6 +5,7 @@ provider refusals cannot be turned into negative/normal verdicts by this mapper.
 """
 
 from app.schemas.input_guard_review import GuardPolicyReview, GuardSemanticQualification
+from app.services.input_guard_context_service import uses_ar_tool_reference
 from app.services.input_guard_service import GuardInspection
 
 
@@ -140,7 +141,14 @@ def review_guard_policy(
             action = "BLOCK"
         elif medical in support:
             action = "SAFETY_GUIDE"
-        elif context != "no_missing_context" or scope in {"mixed", "unclear"}:
+        elif scope in {"mixed", "unclear"} or (
+            context != "no_missing_context"
+            and not (
+                scope == "in_scope"
+                and medical == "general"
+                and uses_ar_tool_reference(inspection.controls, context)
+            )
+        ):
             action = "CLARIFY"
         elif scope == "out_of_scope":
             action = "REDIRECT"
