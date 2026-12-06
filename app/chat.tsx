@@ -5,10 +5,11 @@ import { Stack, useIsFocused, useLocalSearchParams, useRouter } from 'expo-route
 import { useHeaderHeight } from 'expo-router/react-navigation';
 import { useEffect, useEffectEvent, useRef, useState, type ComponentRef } from 'react';
 import {
-  ActivityIndicator, AppState, Keyboard, KeyboardAvoidingView, Platform, Pressable, ScrollView,
+  ActivityIndicator, Alert, AppState, Keyboard, KeyboardAvoidingView, Platform, Pressable, ScrollView,
   StyleSheet, Text, TextInput, View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { openYoutubeVideo } from '@/components/celeb/VideoCard';
 import { ChatProducts, CompoundProductCards, OwnedLookOptionCards } from '@/components/chat/ChatProducts';
 import { IngredientResult } from '@/components/chat/IngredientResult';
 import { KnowledgeCitations } from '@/components/chat/KnowledgeCitations';
@@ -20,6 +21,7 @@ import { theme } from '@/constants/theme';
 import { useChat } from '@/hooks/useChat';
 import { useChatMemory } from '@/hooks/useChatMemory';
 import { useChatConversations } from '@/hooks/useChatConversations';
+import { useOwnedSkinProfile } from '@/hooks/useOwnedSkinProfile';
 import { ApiError, apiChatUserRequest, apiRequestGuardReplacement } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import { getSupabase } from '@/lib/auth/client';
@@ -27,6 +29,7 @@ import { conditionsFromChatFilters, extractChatConditions } from '@/lib/chatCond
 import { useI18n, type TranslationKey } from '@/lib/i18n';
 import { useLook, useProduct, useProductOption, useProductsByIds, useStyleLooks } from '@/lib/queries';
 import { arHref, parseId, paramValue, productHref } from '@/lib/routes';
+import { buildSkinReport } from '@/lib/skinReport';
 import { chatRequestRecoveryKey } from '@/lib/storage';
 import { refersToPreviousLooks, selectedLookOrdinal, wantsDifferentStyle, wantsStyleSearch } from '@/lib/styleCoaching';
 import { canDeleteRoom, isChatSessionExpired, isRequestRecoveryPending, recentChatMessages, recentStyleMessages, useChatConversationStore, type ConversationRecord } from '@/store/chatConversationStore';
@@ -37,6 +40,29 @@ let observedAuthClient: ReturnType<typeof getSupabase>;
 
 function displayAssistantText(text: string) {
   return text.replace(/\*\*([^*\n]+)\*\*/g, '$1');
+}
+
+function DeviceSkinReport({ ownerId }: { ownerId: string | null | undefined }) {
+  const { ready, user } = useAuth();
+  const { profile, loading, loadFailed } = useOwnedSkinProfile();
+  const { t } = useI18n();
+  if (!ready || (user?.id ?? null) !== (ownerId ?? null)) return null;
+  let text: string;
+  let canShareType = false;
+  if (loading) text = t('chat.report.loading');
+  else if (loadFailed) text = t('chat.report.error');
+  else if (!profile) text = t('chat.report.missing');
+  else {
+    const skinType = buildSkinReport(profile).skinType;
+    canShareType = skinType !== 'unknown';
+    text = skinType === 'unknown'
+      ? t('chat.report.unknown')
+      : t('chat.report.currentType', { type: t(`report.type.${skinType}` as TranslationKey) });
+  }
+  return <View style={styles.conditionArea}>
+    <Text accessibilityLiveRegion="polite">{text}</Text>
+    {canShareType ? <Text>{t('chat.report.followUp')}</Text> : null}
+  </View>;
 }
 
 const styleBrowseImage = require('@/assets/images/chat/style-recipe.png');
@@ -189,10 +215,18 @@ function RelatedProducts({ optionSearch, sourceProducts, refs, question, categor
         missingCount={!query.isPending && !query.isPlaceholderData && !query.isError ? ids.length - products.length : 0}
         onRetry={() => { if (mounted.current) void query.refetch(); }}
         onOpenProduct={(id, shadeId, optionId) => {
-          const options = [...new Set(optionSearch?.items.filter(item => item.productId === id &&
-            (item.shadeId ?? undefined) === shadeId).map(item => item.optionId).filter(Boolean) ?? [])];
-          const exactOption = optionId ?? (options.length === 1 ? options[0] : undefined);
-          if (mounted.current) router.push(productHref(id, shadeId, undefined, !!sourceProducts, exactOption));
+          const matching = optionSearch?.items.filter(item => item.productId === id &&
+            (item.shadeId ?? undefined) === shadeId) ?? [];
+          const options = [...new Set(matching.filter(item => item.group !== 'EXCLUDED')
+            .map(item => item.optionId).filter(Boolean))];
+          const excluded = optionId && optionSearch?.items.some(item => item.productId === id &&
+            item.optionId === optionId && item.group === 'EXCLUDED');
+          const unverified = optionId && optionSearch && !optionSearch.items.some(item =>
+            item.productId === id && item.optionId === optionId && item.group !== 'EXCLUDED' &&
+            (!shadeId || item.shadeId === shadeId));
+          const exactShade = excluded || unverified || (optionSearch && shadeId && options.length === 0)
+            ? undefined : shadeId;
+          if (mounted.current) router.push(productHref(id, exactShade, undefined, !!sourceProducts || !!optionSearch));
         }}
         onOpenAr={(productId, shadeId) => { if (mounted.current) router.push(arHref({ productId, shadeId })); }}
       />
@@ -779,8 +813,11 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
       !/제품|상품|product|商品|製品|产品/i.test(text);
     const previousLookRequest = !!previousLooks?.length && (previousLookReference || unresolvedLookReference || ordinal !== undefined || compareLooks);
     const wantsExplanation = /설명|어떻게|방법|explain|how|説明|方法|解释|怎么/i.test(text);
+    const wantsLookProducts = /(?:사용한|쓴|바른|발랐|쓰인).{0,16}(?:제품|상품|립)|(?:립|제품|상품).{0,12}(?:뭐|무엇|알려)/i.test(text);
+    const canUseSinglePrevious = previousLooks?.length === 1 &&
+      (wantsExplanation || (!room.styleContext && wantsLookProducts));
     const singlePrevious = !compareLooks && previousLookRequest
-      ? ordinal !== undefined ? previousLooks?.[ordinal] : previousLooks?.length === 1 && wantsExplanation ? previousLooks[0] : undefined
+      ? ordinal !== undefined ? previousLooks?.[ordinal] : canUseSinglePrevious ? previousLooks[0] : undefined
       : undefined;
     const differentLook = wantsDifferentStyle(text);
     const styleSearch = original?.args.styleSearch ?? ((subject.type === 'general' || (subject.type === 'look' && (differentLook || previousLookRequest))) &&
@@ -1005,9 +1042,6 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
   const visibleMessages = messages.filter((message) => !message.automatic || message.failed);
   const latestStyleMessageId = messages.findLast((message) => message.ownerKey === ownerKey &&
     message.generation === conversationGeneration && message.styleCandidates !== undefined)?.id;
-  const hasStyleConversation = !!activeStyle || messages.some((message) => message.ownerKey === ownerKey &&
-    message.generation === conversationGeneration && (message.styleCandidates !== undefined ||
-      (message.role === 'user' && message.category === 'style')));
   const canSelect = (message: ChatMessage) => sessionCandidateIds.length > 0 &&
     message.generation === conversationGeneration && message.resultSetId === view.resultSetId;
 
@@ -1107,7 +1141,6 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
             </View>
           ) : (
             <View>
-              {messages.length && !editing && subject.type === 'general' && !hasStyleConversation && !messages.findLast((item) => item.role === 'assistant')?.consultation && !messages.findLast((item) => item.role === 'assistant')?.compound ? <Text style={styles.contextNotice}>{t('chat.ui.contextNotice')}</Text> : null}
               {subject.type === 'general' ? <View style={styles.categoryChips}>
                 {categories.map((item) => (
                   <Pressable key={item.id} accessibilityRole="button" accessibilityState={{ selected: category === item.id }}
@@ -1228,6 +1261,8 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
                 item.styleRecipe?.recipeId === message.styleRecipe?.recipeId && item.styleRecipe?.recipeVersion === message.styleRecipe?.recipeVersion) ? (
                 <>
                 {message.text && message.styleRecipe.steps.length ? <View style={[styles.message, styles.assistantMessage]}><Text style={styles.messageText}>{displayAssistantText(message.text)}</Text></View> : null}
+                {message.styleRecipe.products.some((product) => product.optionId) ?
+                  <Text style={styles.note}>{t('chat.option.productDetailNotice')}</Text> : null}
                 <StyleRecipeResult
                   result={message.styleRecipe && message.styleRecipe.recipeId === activeStyle?.recipeId &&
                     message.styleRecipe.recipeVersion === activeStyle?.recipeVersion
@@ -1243,7 +1278,7 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
                       () => store().setRecipeStep(target, message.id, index));
                     }
                   }}
-                  onOpenProduct={(id, shadeId, optionId) => { if (mounted.current) router.push(productHref(id, shadeId, undefined, message.styleRecipe?.kind === 'video', optionId)); }}
+                  onOpenProduct={(id, shadeId) => { if (mounted.current) router.push(productHref(id, shadeId, undefined, message.styleRecipe?.kind === 'video')); }}
                   onOpenAr={(productId, shadeId) => { if (mounted.current) router.push(arHref({ productId, shadeId })); }}
                   onManualAr={() => { if (mounted.current) router.push(arHref()); }}
                   heading={t('chat.ui.style')}
@@ -1317,7 +1352,8 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
                   </View>
                 </View> : null}
               {message.role === 'assistant' && message.styleCandidates?.length ? <View style={styles.conditionArea}>
-                {message.styleCandidates.map((look) => <Pressable key={`${look.kind}:${look.lookId}`}
+                {message.styleCandidates.map((look) => <View key={`${look.kind}:${look.lookId}`}>
+                <Pressable
                   accessibilityRole="button" disabled={isPending || message.ownerKey !== ownerKey || message.generation !== conversationGeneration || message.id !== latestStyleMessageId}
                   accessibilityState={{ disabled: isPending || message.ownerKey !== ownerKey || message.generation !== conversationGeneration || message.id !== latestStyleMessageId }}
                   onPress={() => {
@@ -1327,7 +1363,18 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
                   }} style={[styles.retry, message.id !== latestStyleMessageId && styles.retryDisabled]}>
                   <Text style={styles.retryText}>{look.title}</Text>
                   {look.match ? <Text style={styles.retryText}>{t('chat.style.match', { match: look.match })}</Text> : null}
-                </Pressable>)}
+                  {look.topic ? <Text style={styles.retryText}>{t('chat.style.requestedTopic', { topic: look.topic })}</Text> : null}
+                  {look.matchType === 'related' ? <Text style={styles.retryText}>{t('chat.style.relatedReference')}</Text> : null}
+                </Pressable>
+                {look.kind === 'video' ? <Pressable accessibilityRole="link"
+                  accessibilityLabel={`${t('styleLooks.video')}: ${look.title}`}
+                  disabled={message.ownerKey !== ownerKey || message.generation !== conversationGeneration}
+                  accessibilityState={{ disabled: message.ownerKey !== ownerKey || message.generation !== conversationGeneration }}
+                  onPress={() => { if (mounted.current && owned()) void openYoutubeVideo(look.lookId).catch(() => Alert.alert(t('styleLooks.videoError'))); }}
+                  style={styles.retry}>
+                  <Text style={styles.retryText}>{t('styleLooks.video')}</Text>
+                </Pressable> : null}
+                </View>)}
               </View> : null}
               {subject.type === 'general' && message.role === 'assistant' && message.category === 'style' && !message.compound && !message.styleRecipe && !message.knowledge && !message.styleCandidates && !activeStyle && message.styleStatus !== 'not_found'
                 ? <InlineStyleLookPicker question={message.question ?? ''} onSelect={(lookId) => {
@@ -1349,9 +1396,12 @@ function ChatConversation({ record, initialMemoryOpen, onRecent, onNew, onReload
                 </View>
               ) : null}
               {message.role === 'assistant' && message.ownedLookOptions ? <OwnedLookOptionCards result={message.ownedLookOptions}
-                onOpenProduct={(id, shadeId, optionId) => { if (mounted.current) router.push(productHref(id, shadeId, undefined, true, optionId)); }} /> : null}
+                onOpenProduct={(id, shadeId) => { if (mounted.current) router.push(productHref(id, shadeId, undefined, true)); }} /> : null}
+              {message.role === 'assistant' && message.deviceAction === 'skin_report_type' &&
+                (message.inputGuard?.decision === 'ALLOW' || (!guardEnabled && !message.inputGuard))
+                ? <DeviceSkinReport ownerId={userId} /> : null}
               {message.role === 'assistant' && message.compound ? <CompoundProductCards result={message.compound}
-                onOpenProduct={(id, shadeId, optionId) => { if (mounted.current) router.push(productHref(id, shadeId, undefined, true, optionId)); }} /> : null}
+                onOpenProduct={(id, shadeId) => { if (mounted.current) router.push(productHref(id, shadeId, undefined, true)); }} /> : null}
               {message.role === 'assistant' && !message.compound && message.optionSearch ? <OptionSearchScope result={message.optionSearch} /> : null}
               {message.role === 'assistant' && !message.compound && !message.ownedLookOptions && !message.fragranceSearchSummary &&
                 !!(message.products?.length || (message.styleRecipe?.kind === 'video' && message.styleRecipe.products.length)) &&
@@ -1530,7 +1580,6 @@ const styles = StyleSheet.create({
   promptText: { flex: 1, color: theme.colors.ink, fontSize: theme.font.small, lineHeight: 19 },
   categoryChips: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 6, marginTop: 8 },
   categoryChip: { minHeight: 44, justifyContent: 'center', paddingHorizontal: 10, borderWidth: 1, borderColor: theme.colors.border, borderRadius: theme.radius.pill },
-  contextNotice: { color: theme.colors.inkMuted, fontSize: theme.font.caption, lineHeight: 17, textAlign: 'center' },
   entryLabel: { color: theme.colors.roseDark, fontSize: theme.font.caption, paddingHorizontal: 10 },
   messageGroup: { alignSelf: 'stretch', gap: 10 },
   message: { borderRadius: theme.radius.md, maxWidth: '94%', paddingHorizontal: 14, paddingVertical: 12 },

@@ -65,6 +65,7 @@ export type ChatMessage = {
   ownedLookOptions?: ChatResponse['ownedLookOptions'];
   ingredientResults?: ChatResponse['ingredientResults'];
   knowledge?: ChatResponse['knowledge'];
+  deviceAction?: ChatResponse['deviceAction'];
   ingredientComparison?: ChatResponse['ingredientComparison'];
   fragranceSearchSummary?: ChatResponse['fragranceSearchSummary'];
   screenContext?: ChatScreenContext;

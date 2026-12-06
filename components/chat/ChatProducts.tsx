@@ -120,6 +120,7 @@ export function CompoundProductCards({ result, onOpenProduct }: {
   const timedOut = scopes.some((scope) => scope.stoppedReason === 'TIMEOUT');
   return (
     <View style={styles.list}>
+      {cards.length ? <Text style={styles.notice}>{t('chat.option.productDetailNotice')}</Text> : null}
       {cards.map(({ candidate, verification }) => {
         const price = verification.price;
         return <View key={JSON.stringify([candidate.productId, candidate.optionId])} style={styles.card}>
@@ -180,6 +181,7 @@ export function OwnedLookOptionCards({ result, onOpenProduct }: {
     return [{ selection, item: matches[0] }];
   });
   return <View style={styles.list}>
+    {cards.length ? <Text style={styles.notice}>{t('chat.option.productDetailNotice')}</Text> : null}
     {cards.map(({ selection, item }) => <View key={JSON.stringify([selection.productId, selection.shadeId, selection.optionId])} style={styles.card}>
       <Text style={styles.brand}>{selection.brand}</Text>
       <Text style={styles.name}>{selection.productName} · {selection.shadeName}</Text>
@@ -344,6 +346,7 @@ export function ChatProducts({ optionSearch, sourceProducts, products, loading, 
                 <View style={styles.productBody}>
                   {optionSearch ? <View style={styles.conditionPanel}>
                     <Text style={styles.notice}>{t('chat.option.scopeNotice')}</Text>
+                    <Text style={styles.notice}>{t('chat.option.productDetailNotice')}</Text>
                     {fragranceUnknown ? <Text style={styles.notice}>{t('chat.option.fragranceUnknown')}</Text> : null}
                     {options.map((item) => (
                       <View key={item.optionId} style={styles.ingredientBlock}>
@@ -368,6 +371,7 @@ export function ChatProducts({ optionSearch, sourceProducts, products, loading, 
                           }
                           const label = check.condition === 'ingredient'
                             ? `${check.ingredientName} · ${t(check.operator === 'excludes' ? 'chat.option.excludes' : 'chat.option.includes')}`
+                            : check.condition.startsWith('quality:') ? t('chat.option.requestedQuality')
                             : t(({ price: 'chat.option.price', texture: 'chat.option.texture', fragrance_free: 'chat.option.fragrance', moisturizing: 'chat.option.moisturizing' } as Record<string, TranslationKey>)[check.condition] ?? 'chat.option.unsupported');
                           return <Text key={index} style={styles.notice}>{label}: {t(check.verdict === 'MATCH' ? 'chat.conditionMet' : check.verdict === 'NOT_MATCH' ? 'chat.conditionNotMet' : check.verdict === 'ERROR' ? 'chat.option.error' : 'chat.conditionUnknown')}{check.condition === 'ingredient' && check.verdict === 'UNKNOWN' ? ` · ${t(check.reason === 'absence_not_verifiable' ? 'chat.ingredient.partial' : check.reason === 'evidence_requires_review' ? 'chat.ingredient.review' : 'chat.ingredient.unknown')}` : ''}</Text>;
                         })}

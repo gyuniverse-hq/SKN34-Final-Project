@@ -30,7 +30,9 @@ export default function ProductDetailScreen() {
   const router = useRouter();
   const { t } = useI18n();
   const product = useProduct(id);
-  const feedback = useRecommendationProductFeedback(parseId(params.recommendation), id, product.isSuccess);
+  const feedback = useRecommendationProductFeedback(
+    parseId(params.recommendation), id, product.isSuccess && product.data?.id === id,
+  );
   const productVideos = useProductVideos(id);
   const addToCart = useCartStore((s) => s.add);
   const addToCompare = useCompareStore((s) => s.add);
@@ -54,12 +56,15 @@ export default function ProductDetailScreen() {
   if (!id) return <EmptyState icon="search-outline" title={t('common.notFound')} />;
   if (product.isPending) return <LoadingState />;
   if (product.isError) return <ErrorState error={product.error} onRetry={() => product.refetch()} />;
+  if (!product.data || product.data.id !== id)
+    return <EmptyState icon="search-outline" title={t('common.notFound')} />;
 
   if (optionId && sale.isPending) return <LoadingState />;
   if (optionId && (sale.isError || sale.data?.productId !== id || sale.data?.optionId !== optionId))
     return <EmptyState icon="search-outline" title={t('sale.unavailable')} />;
   const option = optionId ? sale.data : undefined;
   const p = product.data;
+  const productImageFallback = !!option && !option.image?.url && !!p.imageUrl;
   const selectedShade = optionId ? p.shades.find(s => s.id === option?.arShadeId) : params.requireShade === '1' ? p.shades.find((shade) => shade.id === pickedShadeId) : pickShade(p, pickedShadeId);
   const arShade = optionId ? selectedShade : p.shades.find((shade) => shade.id === pickedShadeId);
   const shadeMissing = !!requestedShadeId && pickedShadeId === requestedShadeId && !p.shades.some((s) => s.id === requestedShadeId);
@@ -95,7 +100,7 @@ export default function ProductDetailScreen() {
       <Stack.Screen options={{ title: p.brand }} />
       <View style={styles.scrollArea}>
         <ScrollView contentContainerStyle={styles.content}>
-          <ProductImage uri={optionId ? option?.image?.url ?? '' : p.imageUrl} category={p.category} style={styles.hero} recyclingKey={optionId ?? p.id} />
+          <ProductImage uri={option?.image?.url || p.imageUrl} category={p.category} style={styles.hero} recyclingKey={optionId ?? p.id} />
           <View style={styles.body}>
             {feedback.failed ? <Notice tone="warning" body={t('skincare.feedbackFailed')} /> : null}
             <Text style={styles.brand}>{p.brand}</Text>
@@ -105,7 +110,7 @@ export default function ProductDetailScreen() {
             <Text style={styles.nameKo}>{p.nameKo}</Text>
             {option ? <>
               <Text style={styles.sectionTitle}>{option.name}</Text>
-              <Text style={styles.hint}>{t(option.image ? `sale.image.${option.image.kind}` : 'sale.image.missing')}</Text>
+              <Text style={styles.hint}>{t(option.image?.url ? `sale.image.${option.image.kind}` : productImageFallback ? 'sale.image.productFallback' : 'sale.image.missing')}</Text>
               <Text style={styles.hint}>{t('sale.checkoutBlocked')}</Text>
               {option.observedAt ? <Text style={styles.hint}>{t('sale.observedAt', { date: option.observedAt })}</Text> : null}
             </> : null}

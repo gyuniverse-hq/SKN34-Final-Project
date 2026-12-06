@@ -4,6 +4,7 @@ import ProductDetail from '@/app/product/[id]';
 import { Button } from '@/components/ui/Button';
 import { HomeChatButton } from '@/components/chat/HomeChatButton';
 import { ShadePicker } from '@/components/ui/ShadePicker';
+import { ProductImage } from '@/components/ui/ProductImage';
 import { productHref } from '@/lib/routes';
 import { useCartStore } from '@/store/cartStore';
 import { useCompareStore } from '@/store/compareStore';
@@ -118,4 +119,52 @@ it('does not fall back to a product purchase for an unresolvable sale option', a
   expect(view.root.findAllByType(Button)).toHaveLength(0);
   await act(async () => { view.unmount(); });
   delete mockRoute.optionId;
+});
+
+it.each([
+  ['another-product', 'sale-02'],
+  ['lip', 'another-option'],
+])('does not display or purchase an option with mismatched identity', async (productId, optionId) => {
+  useCartStore.getState().reset();
+  mockRoute.optionId = 'sale-02';
+  mockSale = { productId, optionId, name: 'Mismatched option', priceKRW: null,
+    priceBasis: 'collected_snapshot', observedAt: null, sourceUrl: null, image: null, arShadeId: null };
+  let view!: ReactTestRenderer;
+  await act(async () => { view = create(createElement(ProductDetail)); });
+  expect(view.root.findAllByType(Button)).toHaveLength(0);
+  expect(useCartStore.getState().items).toEqual([]);
+  await act(async () => { view.unmount(); });
+  delete mockRoute.optionId;
+  mockSale = undefined;
+});
+
+it.each([
+  [null, 'https://catalog.test/product.jpg', 'https://catalog.test/product.jpg', 'sale.image.productFallback'],
+  [{ url: 'https://catalog.test/option.jpg', kind: 'option' as const }, 'https://catalog.test/product.jpg',
+    'https://catalog.test/option.jpg', 'sale.image.option'],
+  [null, '', '', 'sale.image.missing'],
+])('uses an explicitly labelled product image when the option has none', async (image, productImage, expected, label) => {
+  mockRoute.optionId = 'sale-02';
+  mockProduct.imageUrl = productImage;
+  mockSale = { productId: 'lip', optionId: 'sale-02', name: 'Sale 02', priceKRW: null,
+    priceBasis: 'collected_snapshot', observedAt: null, sourceUrl: null, image, arShadeId: null };
+  let view!: ReactTestRenderer;
+  await act(async () => { view = create(createElement(ProductDetail)); });
+  expect(view.root.findByType(ProductImage).props.uri).toBe(expected);
+  expect(JSON.stringify(view.toJSON())).toContain(label);
+  await act(async () => { view.unmount(); });
+  delete mockRoute.optionId;
+  mockProduct.imageUrl = '';
+  mockSale = undefined;
+});
+
+it('does not display or purchase a different product returned for the requested ID', async () => {
+  mockRoute.id = 'another-product';
+  useCartStore.getState().reset();
+  let view!: ReactTestRenderer;
+  await act(async () => { view = create(createElement(ProductDetail)); });
+  expect(view.root.findAllByType(Button)).toHaveLength(0);
+  expect(useCartStore.getState().items).toEqual([]);
+  await act(async () => { view.unmount(); });
+  mockRoute.id = mockProduct.id;
 });

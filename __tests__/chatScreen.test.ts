@@ -21,6 +21,7 @@ import { useChatConversationStore } from '@/store/chatConversationStore';
 jest.setTimeout(20000);
 
 const mockMutateAsync = jest.fn();
+const mockOpenYoutubeVideo = jest.fn(async (_videoId: string) => undefined);
 const mockMemoryRefresh = jest.fn();
 const mockMemoryProposalRefresh = jest.fn();
 const mockMemorySettingsRefresh = jest.fn();
@@ -32,6 +33,8 @@ const mockProductsByIds = jest.fn();
 const mockPush = jest.fn();
 const mockRefetch = jest.fn();
 const mockAuth = jest.fn((): { user: { id: string } | null; ready: boolean } => ({ user: null, ready: true }));
+const mockOwnedSkin = jest.fn();
+const mockBuildSkinReport = jest.fn();
 let mockAuthListener: ((event: string, session: { user: { id: string } } | null) => void) | undefined;
 let mockSupabaseEnabled = false;
 let mockScreenFocused = false;
@@ -45,6 +48,8 @@ const beautyContext: BeautyChatContext = {
 };
 
 jest.mock('@/hooks/useChat', () => ({ useChat: () => mockUseChat() }));
+jest.mock('@/hooks/useOwnedSkinProfile', () => ({ useOwnedSkinProfile: () => mockOwnedSkin() }));
+jest.mock('@/lib/skinReport', () => ({ buildSkinReport: (profile: unknown) => mockBuildSkinReport(profile) }));
 jest.mock('@/hooks/useChatMemory', () => ({
   useChatMemory: () => ({
     memories: [], busy: false,
@@ -70,6 +75,9 @@ jest.mock('@/lib/queries', () => ({
   useProduct: (id: string) => ({ data: { id, name: id, shades: [{ id: `${id}-01`, name: '01' }, { id: `${id}-02`, name: '02' }] } }),
 }));
 jest.mock('@/components/chat/ChatProducts', () => ({ ChatProducts: () => null, CompoundProductCards: () => null, OwnedLookOptionCards: () => null }));
+jest.mock('@/components/celeb/VideoCard', () => ({
+  openYoutubeVideo: (videoId: string) => mockOpenYoutubeVideo(videoId),
+}));
 jest.mock('@expo/vector-icons/Ionicons', () => () => null);
 const mockRouteParams: { recipeKind?: string; recipeLookId?: string; productId?: string; shadeId?: string; optionId?: string } = {};
 jest.mock('expo-router', () => ({
@@ -108,6 +116,7 @@ beforeEach(async () => {
   delete mockRouteParams.recipeKind; delete mockRouteParams.recipeLookId;
   delete mockRouteParams.productId; delete mockRouteParams.shadeId; delete mockRouteParams.optionId;
   mockMutateAsync.mockReset();
+  mockOpenYoutubeVideo.mockClear();
   mockMemoryRefresh.mockReset().mockRejectedValue(new ApiError('Memory unavailable', 503, 'memory_unavailable'));
   mockMemoryProposalRefresh.mockReset().mockResolvedValue(undefined);
   mockMemorySettingsRefresh.mockReset().mockResolvedValue(undefined);
@@ -119,6 +128,8 @@ beforeEach(async () => {
   mockPush.mockReset();
   mockRefetch.mockReset();
   mockAuth.mockReturnValue({ user: null, ready: true });
+  mockOwnedSkin.mockReset().mockReturnValue({ profile: null, loading: false, loadFailed: false });
+  mockBuildSkinReport.mockReset().mockReturnValue({ skinType: 'dry' });
   mockAuthListener = undefined;
   mockSupabaseEnabled = false;
   mockScreenFocused = false;
@@ -828,6 +839,27 @@ describe('selected Style recipe flow', () => {
     await act(async () => view.unmount());
   });
 
+  it.each([1, 2])('routes a look product follow-up with %i suggestions', async (count) => {
+    const candidates = [{ kind: 'video', lookId: '_video-1', title: 'Previous', tags: [] },
+      { kind: 'video', lookId: '_video-2', title: 'Another', tags: [] }].slice(0, count);
+    mockMutateAsync.mockResolvedValueOnce({ answer: 'Candidates', products: [], styleCandidates: candidates })
+      .mockResolvedValueOnce({ answer: 'Guide', products: [] });
+    const view = await renderScreen();
+    await submit(view, '내일 출근할 때 자연스러운 메이크업을 하고 싶어.');
+    await submit(view, '이 스타일에서 사용한 립 제품 뭐야?');
+    const request = mockMutateAsync.mock.calls[1][0];
+    if (count === 1) {
+      expect(request.styleContext).toEqual({ kind: 'video', lookId: '_video-1', currentStep: 0 });
+      expect(request.styleSearch).toBeUndefined();
+    } else {
+      expect(request.styleContext).toBeUndefined();
+      expect(request.previousStyleCandidates).toEqual([
+        { kind: 'video', lookId: '_video-1' }, { kind: 'video', lookId: '_video-2' },
+      ]);
+    }
+    await act(async () => view.unmount());
+  });
+
   it('keeps progress when the only previous suggestion is the selected look', async () => {
     const candidates = [{ kind: 'video', lookId: '_video-1', title: 'Previous', tags: [] }];
     mockMutateAsync.mockResolvedValueOnce({ answer: 'Candidates', products: [], styleCandidates: candidates })
@@ -928,7 +960,7 @@ describe('selected Style recipe flow', () => {
     expect(listChat.root.findAllByType(StyleRecipeResult)).toHaveLength(0);
     expect(listChat.root.findAllByType(Text).some((node) => node.props.children === 'chat.entry.context')).toBe(false);
     await submit(listChat, '그라데이션 립 어떻게 해?');
-    expect(listChat.root.findAllByType(Text).some((node) => node.props.children === 'chat.ui.contextNotice')).toBe(true);
+    expect(listChat.root.findAllByType(Text).some((node) => node.props.children === 'chat.ui.contextNotice')).toBe(false);
     expect(mockMutateAsync.mock.calls[1][0].category).toBeUndefined();
     expect(mockMutateAsync.mock.calls[1][0].styleContext).toBeUndefined();
     await act(async () => listChat.unmount());
@@ -1014,6 +1046,8 @@ describe('selected Style recipe flow', () => {
       styleRecipe: { ...recipe, currentStep: 0 }, styleContext: { ...context, currentStep: 0 }, styleStatus: 'ready' });
     const view = await renderScreen();
     expect(mockMutateAsync.mock.calls[0][0]).toMatchObject({ category: 'style', styleContext: { kind: 'video', lookId: '_video-1', currentStep: 0 } });
+    await act(async () => view.root.findByType(StyleRecipeResult).props.onOpenProduct('p1', 'shade-1', 'sale-1'));
+    expect(mockPush).toHaveBeenLastCalledWith({ pathname: '/product/[id]', params: { id: 'p1', shade: 'shade-1', requireShade: '1' } });
     const roomId = useChatConversationStore.getState().latest['look:video:_video-1'];
     const beforeStep = useChatConversationStore.getState().conversations[roomId];
     Object.freeze(beforeStep.conversation.styleContext);
@@ -1722,7 +1756,7 @@ describe('standalone chat input', () => {
       const cards = view.root.findByType(CompoundProductCards);
       expect(cards.props.result).toEqual(compound);
       expect(view.root.findAllByType(Text).map((item) => item.props.children)).not.toContain('chat.ui.contextNotice');
-      await act(async () => { cards.props.onOpenProduct('care', undefined); });
+      await act(async () => { cards.props.onOpenProduct('care', undefined, 'sale-1'); });
       expect(mockPush).toHaveBeenCalledWith({ pathname: '/product/[id]', params: { id: 'care', requireShade: '1' } });
       expect(view.root.findAllByType(ChatProducts)).toHaveLength(0);
       expect(mockProductsByIds).not.toHaveBeenCalled();
@@ -1739,7 +1773,7 @@ describe('standalone chat input', () => {
     expect(cards.props.result).toEqual(ownedLookOptions);
     expect(view.root.findAllByType(ChatProducts)).toHaveLength(0);
     expect(mockProductsByIds).not.toHaveBeenCalled();
-    await act(async () => { cards.props.onOpenProduct('p1', 'shade-1'); });
+    await act(async () => { cards.props.onOpenProduct('p1', 'shade-1', 'sale-1'); });
     expect(mockPush).toHaveBeenCalledWith({ pathname: '/product/[id]', params: { id: 'p1', shade: 'shade-1', requireShade: '1' } });
     await act(async () => { view.unmount(); });
   });
@@ -2268,7 +2302,7 @@ it('shows consultation completion and display selection separately from the answ
   await act(async()=>view.unmount());
 });
 
-it.each([['sale-a'],['sale-a','sale-b']])('keeps a unique restored option and does not guess among sale variants: %j', async (...ids) => {
+it.each([['sale-a'],['sale-a','sale-b']])('opens standard product details without forwarding sale options: %j', async (...ids) => {
   mockProductsByIds.mockReturnValue({data:[{id:'p1',shades:[{id:'shade-a'}]}],isPending:false,isError:false,refetch:mockRefetch});
   mockMutateAsync.mockResolvedValueOnce({answer:'결과',products:[{id:'p1',brand:'B',name:'P',category:'lip'}],optionSearch:{
     schemaVersion:1,status:'PARTIAL',items:ids.map(optionId=>({productId:'p1',shadeId:'shade-a',optionId,group:'ELIGIBLE'})),
@@ -2279,8 +2313,70 @@ it.each([['sale-a'],['sale-a','sale-b']])('keeps a unique restored option and do
   await act(async()=>view.root.findByType(ChatProducts).props.onOpenProduct('p1','shade-a'));
   const route=mockPush.mock.calls.at(-1)?.[0];
   expect(route.params.shade).toBe('shade-a');
-  expect(route.params.optionId).toBe(ids.length===1?'sale-a':undefined);
+  expect(route.params.optionId).toBeUndefined();
   await act(async()=>view.unmount());
+});
+
+it.each([
+  [[{ optionId: 'excluded', group: 'EXCLUDED' }], undefined, undefined],
+  [[{ optionId: 'eligible', group: 'ELIGIBLE' }, { optionId: 'excluded', group: 'EXCLUDED' }], undefined, 'shade-a'],
+  [[{ optionId: 'reference', group: 'REFERENCE_ONLY' }, { optionId: 'excluded', group: 'EXCLUDED' }], undefined, 'shade-a'],
+  [[{ optionId: 'eligible', group: 'ELIGIBLE' }, { optionId: 'excluded', group: 'EXCLUDED' }], 'excluded', undefined],
+  [[{ optionId: 'eligible', group: 'ELIGIBLE' }], 'different-option', undefined],
+  [[{ optionId: 'eligible', group: 'ELIGIBLE' }], 'eligible', 'shade-a'],
+])('uses only verified shade identities for standard product details', async (options, explicit, expectedShade) => {
+  mockProductsByIds.mockReturnValue({ data: [{ id: 'p1', shades: [{ id: 'shade-a' }] }],
+    isPending: false, isError: false, refetch: mockRefetch });
+  mockMutateAsync.mockResolvedValueOnce({ answer: '결과', products: [{ id: 'p1', brand: 'B', name: 'P', category: 'lip' }],
+    optionSearch: { schemaVersion: 1, status: 'PARTIAL',
+      items: options.map(option => ({ ...option, productId: 'p1', shadeId: 'shade-a' })), products: [],
+      excludedCount: 1, omittedCount: 0, checkedScope: { candidateProducts: 1, candidateOptions: options.length,
+        checkedOptions: options.length, unidentifiedOptions: 0, exhaustive: true, stoppedReason: 'COMPLETE', errors: 0 } } });
+  const view = await renderScreen();
+  await act(async () => view.root.findByType(TextInput).props.onChangeText('판매 옵션'));
+  await act(async () => view.root.findByProps({ accessibilityLabel: 'chat.ui.send' }).props.onPress());
+  await act(async () => view.root.findByType(ChatProducts).props.onOpenProduct('p1', 'shade-a', explicit));
+  const route = mockPush.mock.calls.at(-1)?.[0];
+  expect(route.params.id).toBe('p1');
+  expect(route.params.shade).toBe(expectedShade);
+  expect(route.params.optionId).toBeUndefined();
+  expect(route.params.requireShade).toBe('1');
+  await act(async () => view.unmount());
+});
+
+it('labels related look titles as unverified references', async () => {
+  mockDictionary = { 'chat.style.requestedTopic': '요청한 표현: {topic}' };
+  mockMutateAsync.mockResolvedValueOnce({ answer: '참고 후보', products: [], styleCandidates: [
+    { kind: 'video', lookId: 'eye', title: '눈확장', tags: [], match: '눈확장', matchType: 'related', topic: '눈화장' },
+    { kind: 'video', lookId: 'lip', title: '레드립', tags: [], match: '레드립', matchType: 'related', topic: '립' },
+    { kind: 'video', lookId: 'direct', title: '출근 룩', tags: [], match: '출근', matchType: 'exact', topic: '출근' },
+  ] });
+  const view = await renderScreen();
+  await act(async () => view.root.findByType(TextInput).props.onChangeText('눈화장 룩 보여줘'));
+  await act(async () => view.root.findByProps({ accessibilityLabel: 'chat.ui.send' }).props.onPress());
+  expect(view.root.findAllByType(Text).map(item => item.props.children)
+    .filter(value => value === 'chat.style.relatedReference')).toHaveLength(2);
+  expect(buttonWithText(view.root, '눈확장').findAllByType(Text).map(item => item.props.children)).toContain('요청한 표현: 눈화장');
+  expect(buttonWithText(view.root, '레드립').findAllByType(Text).map(item => item.props.children)).toContain('요청한 표현: 립');
+  expect(buttonWithText(view.root, '출근 룩').findAllByType(Text).map(item => item.props.children)).toContain('요청한 표현: 출근');
+  await act(async () => view.unmount());
+});
+
+it('opens a registered look video without starting another consultation', async () => {
+  mockMutateAsync.mockResolvedValueOnce({ answer: '참고 후보', products: [], styleCandidates: [
+    { kind: 'video', lookId: 'pNgxrvlyGXs', title: '앞트임 영상', tags: [] },
+    { kind: 'catalog', lookId: 'look-1', title: '카탈로그 룩', tags: [] },
+  ] });
+  const view = await renderScreen();
+  await act(async () => view.root.findByType(TextInput).props.onChangeText('룩 보여줘'));
+  await act(async () => view.root.findByProps({ accessibilityLabel: 'chat.ui.send' }).props.onPress());
+  const link = view.root.findByProps({ accessibilityLabel: 'styleLooks.video: 앞트임 영상' });
+  await act(async () => link.props.onPress());
+  expect(mockOpenYoutubeVideo).toHaveBeenCalledWith('pNgxrvlyGXs');
+  expect(mockMutateAsync).toHaveBeenCalledTimes(1);
+  expect(view.root.findAllByProps({ accessibilityLabel: 'styleLooks.video: 카탈로그 룩' })).toHaveLength(0);
+  expect(buttonWithText(view.root, '앞트임 영상')).toBeTruthy();
+  await act(async () => view.unmount());
 });
 
 it('does not present failed consultation reads as no matching products', async () => {
@@ -2290,4 +2386,112 @@ it('does not present failed consultation reads as no matching products', async (
   await act(async()=>view.root.findByProps({accessibilityLabel:'chat.ui.send'}).props.onPress());
   expect(view.root.findAllByType(Text).map(item=>item.props.children)).not.toContain('chat.ui.noProducts');
   await act(async()=>view.unmount());
+});
+
+it.each([
+  [{ profile: { marker: 'private-profile' }, loading: false, loadFailed: false }, 'chat.report.currentType'],
+  [{ profile: null, loading: false, loadFailed: false }, 'chat.report.missing'],
+  [{ profile: null, loading: false, loadFailed: true }, 'chat.report.error'],
+])('shows only the local skin report result for an allowed request', async (skin, expected) => {
+  mockUseChat.mockReturnValue({ mutateAsync: mockMutateAsync, isPending: false, guardEnabled: true });
+  mockOwnedSkin.mockReturnValue(skin);
+  mockMutateAsync.mockResolvedValueOnce({ answer: '리포트 확인', products: [], deviceAction: 'skin_report_type',
+    inputGuard: { decision: 'ALLOW', contextEligible: true } });
+  const view = await renderScreen();
+  await act(async () => view.root.findByType(TextInput).props.onChangeText('나 리포트에 건성으로 나온거 조회 가능해?'));
+  await act(async () => view.root.findByProps({ accessibilityLabel: 'chat.ui.send' }).props.onPress());
+  expect(view.root.findAllByType(Text).map(item => item.props.children)).toContain(expected);
+  expect(view.root.findAllByType(Text).map(item => item.props.children).includes('chat.report.followUp'))
+    .toBe(expected === 'chat.report.currentType');
+  expect(JSON.stringify(mockMutateAsync.mock.calls[0][0])).not.toContain('private-profile');
+  await act(async () => view.unmount());
+});
+
+it.each([undefined, { decision: 'SAFETY_GUIDE', contextEligible: false }])(
+  'does not display device report without an allow decision when guard is on', async (inputGuard) => {
+    mockUseChat.mockReturnValue({ mutateAsync: mockMutateAsync, isPending: false, guardEnabled: true });
+    mockOwnedSkin.mockReturnValue({ profile: { marker: 'private-profile' }, loading: false, loadFailed: false });
+    mockMutateAsync.mockResolvedValueOnce({ answer: '안내', products: [], deviceAction: 'skin_report_type', inputGuard });
+    const view = await renderScreen();
+    await act(async () => view.root.findByType(TextInput).props.onChangeText('내 리포트'));
+    await act(async () => view.root.findByProps({ accessibilityLabel: 'chat.ui.send' }).props.onPress());
+    expect(view.root.findAllByType(Text).map(item => item.props.children)).not.toContain('chat.report.currentType');
+    expect(mockBuildSkinReport).not.toHaveBeenCalled();
+    await act(async () => view.unmount());
+  },
+);
+
+it('keeps a locally displayed skin type out of a follow-up request', async () => {
+  mockUseChat.mockReturnValue({ mutateAsync: mockMutateAsync, isPending: false, guardEnabled: true });
+  mockOwnedSkin.mockReturnValue({ profile: { marker: 'private-profile' }, loading: false, loadFailed: false });
+  mockDictionary = { 'chat.report.currentType': '기기 현재 {type}', 'report.type.dry': '건성' };
+  mockMutateAsync.mockResolvedValueOnce({ answer: '리포트 확인', products: [], deviceAction: 'skin_report_type',
+    inputGuard: { decision: 'ALLOW', contextEligible: true } })
+    .mockResolvedValueOnce({ answer: '추가 확인', products: [], inputGuard: { decision: 'ALLOW', contextEligible: true } });
+  const view = await renderScreen();
+  await act(async () => view.root.findByType(TextInput).props.onChangeText('내 리포트 보여줘'));
+  await act(async () => view.root.findByProps({ accessibilityLabel: 'chat.ui.send' }).props.onPress());
+  expect(view.root.findAllByType(Text).map(item => item.props.children)).toContain('기기 현재 건성');
+  await act(async () => view.root.findByType(TextInput).props.onChangeText('그 결과를 바탕으로 알려줘'));
+  await act(async () => view.root.findByProps({ accessibilityLabel: 'chat.ui.send' }).props.onPress());
+  const sent = JSON.stringify(mockMutateAsync.mock.calls[1][0]);
+  expect(sent).not.toContain('private-profile');
+  expect(sent).not.toContain('건성');
+  expect(sent).not.toContain('"dry"');
+  await act(async () => view.unmount());
+});
+
+it('does not carry the previous owner skin report into a new account chat', async () => {
+  mockAuth.mockReturnValue({ user: { id: 'A' }, ready: true });
+  mockUseChat.mockReturnValue({ mutateAsync: mockMutateAsync, isPending: false, guardEnabled: true });
+  mockOwnedSkin.mockReturnValue({ profile: { marker: 'private-A' }, loading: false, loadFailed: false });
+  mockDictionary = { 'chat.report.currentType': '기기 현재 {type}', 'report.type.dry': '건성', 'report.type.oily': '지성' };
+  mockBuildSkinReport.mockImplementation(profile => ({ skinType: profile.marker === 'private-A' ? 'dry' : 'oily' }));
+  mockMutateAsync.mockResolvedValue({ answer: '리포트 확인', products: [], deviceAction: 'skin_report_type',
+    inputGuard: { decision: 'ALLOW', contextEligible: true } });
+  const view = await renderScreen();
+  await act(async () => view.root.findByType(TextInput).props.onChangeText('내 리포트 보여줘'));
+  await act(async () => view.root.findByProps({ accessibilityLabel: 'chat.ui.send' }).props.onPress());
+  expect(view.root.findAllByType(Text).map(item => item.props.children)).toContain('기기 현재 건성');
+  mockAuth.mockReturnValue({ user: { id: 'B' }, ready: true });
+  mockOwnedSkin.mockReturnValue({ profile: { marker: 'private-B' }, loading: false, loadFailed: false });
+  await act(async () => { view.update(createElement(ChatScreen)); });
+  expect(view.root.findAllByType(Text).map(item => item.props.children)).not.toContain('기기 현재 건성');
+  await act(async () => view.root.findByType(TextInput).props.onChangeText('내 리포트 보여줘'));
+  await act(async () => view.root.findByProps({ accessibilityLabel: 'chat.ui.send' }).props.onPress());
+  expect(view.root.findAllByType(Text).map(item => item.props.children)).toContain('기기 현재 지성');
+  expect(JSON.stringify(mockMutateAsync.mock.calls)).not.toContain('private-A');
+  expect(JSON.stringify(mockMutateAsync.mock.calls)).not.toContain('private-B');
+  await act(async () => view.unmount());
+});
+
+it.each([
+  [{ decision: 'ALLOW', contextEligible: true }, true],
+  [undefined, false],
+  [{ decision: 'SAFETY_GUIDE', contextEligible: false }, false],
+])('restores a device report from owned history only with an allow marker', async (inputGuard, visible) => {
+  mockAuth.mockReturnValue({ user: { id: 'A' }, ready: true });
+  mockUseChat.mockReturnValue({ mutateAsync: mockMutateAsync, isPending: false, guardEnabled: true });
+  mockOwnedSkin.mockReturnValue({ profile: { marker: 'private-profile' }, loading: false, loadFailed: false });
+  const summary = { conversationId: 'saved-report', conversationVersion: 1, subject: { type: 'general' },
+    updatedAt: '2026-01-01T00:00:00Z' };
+  const server = jest.spyOn(chatApi, 'apiChatUserRequest').mockClear().mockImplementation(async (path, method) => {
+    if (path === '/api/chat/conversations' && method === 'GET') return { conversations: [summary], nextCursor: null };
+    if (path === '/api/chat/conversations/saved-report' && method === 'GET') return {
+      ...summary, context: {}, nextMessageCursor: null, messages: [
+        { id: 'question', role: 'user', text: '내 피부 유형' },
+        { id: 'answer', role: 'assistant', text: '확인해 볼게요.',
+          displayPayload: { deviceAction: 'skin_report_type', inputGuard } },
+      ],
+    };
+    throw new Error('Unexpected chat request');
+  });
+  const view = await renderScreen();
+  await act(async () => view.root.findByProps({ accessibilityLabel: 'chat.room.recent' }).props.onPress());
+  await act(async () => view.root.findByType(RecentConversations).props.onSelect('saved-report'));
+  expect(view.root.findAllByType(Text).map(item => item.props.children).includes('chat.report.currentType')).toBe(visible);
+  expect(mockBuildSkinReport).toHaveBeenCalledTimes(visible ? 1 : 0);
+  expect(mockMutateAsync).not.toHaveBeenCalled();
+  await act(async () => view.unmount());
+  server.mockRestore();
 });

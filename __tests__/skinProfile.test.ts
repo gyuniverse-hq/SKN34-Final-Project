@@ -1,9 +1,3 @@
-import type { SkinSurveyV3 } from '@/types/skin';
-const COMPLETE_SKIN_SURVEY: SkinSurveyV3 = {
-  version: 'skin-support-1', postWashDryness: 'unknown', afternoonTzoneOil: 'marked',
-  cheekState: 'variable', oilOnset: 'unknown', cosmeticReaction: 'repeated', priority: 'dryness',
-};
-
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { appendSkinTiming, clearSkinTimings, comparableSkinTimings, readSkinProfile, readSkinTimings, summarizeSkinTimings, validateSkinAnalysis } from '@/lib/skinProfile';
 import * as auth from '@/lib/auth';
@@ -11,16 +5,22 @@ import * as api from '@/lib/api';
 import { registerSkinReport } from '@/lib/skinRegistration';
 import { STORAGE_KEYS } from '@/lib/storage';
 import { useSkinProfileStore } from '@/store/skinProfileStore';
-import type { SkinAnalysisResult, LegacySkinProfile, SkinTiming } from '@/types/skin';
+import type { SkinAnalysisResult, LegacySkinProfile, SkinTiming, SkinSurveyV3 } from '@/types/skin';
 import { createElement } from 'react';
 import { act, create } from 'react-test-renderer';
 import { useSkinAnalysis } from '@/hooks/useSkinAnalysis';
+import { useOwnedSkinProfile } from '@/hooks/useOwnedSkinProfile';
 import { analyzeSkin } from '@/lib/skinAnalysis';
 import * as skinRuntime from '@/lib/skinAnalysis';
 import { uploadSkinPhoto } from '@/lib/skinServer';
 import { skinWebAssetsUrl, skinWebHtml } from '@/lib/skinWebHtml';
 import { summarizeSkinResult } from '@/lib/skinResult';
 import { useSkinPreviewStore } from '@/store/skinPreviewStore';
+
+const COMPLETE_SKIN_SURVEY: SkinSurveyV3 = {
+  version: 'skin-support-1', postWashDryness: 'unknown', afternoonTzoneOil: 'marked',
+  cheekState: 'variable', oilOnset: 'unknown', cosmeticReaction: 'repeated', priority: 'dryness',
+};
 
 jest.mock('@/lib/skinAnalysis', () => ({
   __esModule: true,
@@ -55,6 +55,43 @@ beforeEach(async () => {
   await AsyncStorage.clear();
   useSkinProfileStore.getState().reset();
   jest.clearAllMocks();
+});
+
+it('never exposes a previous owner’s report while the new owner is loading', async () => {
+  const previous = profile();
+  const current = profile();
+  current.analysis.timing.runId = 'other-owner';
+  const originalHydrate = useSkinProfileStore.getState().hydrate;
+  let owner = 'owner-a';
+  let finishLoad!: () => void;
+  const authHook = jest.spyOn(auth, 'useAuth').mockImplementation(() => ({
+    user: { id: owner }, ready: true, session: null,
+  } as ReturnType<typeof auth.useAuth>));
+  useSkinProfileStore.setState({ owner, profile: previous, hydrate: async (requested) => {
+    if (requested === 'owner-a') return;
+    await new Promise<void>(resolve => { finishLoad = () => {
+      useSkinProfileStore.setState({ owner: 'owner-b', profile: current });
+      resolve();
+    }; });
+  } });
+  let observed!: ReturnType<typeof useOwnedSkinProfile>;
+  function Harness() { observed = useOwnedSkinProfile(); return null; }
+  let view!: ReturnType<typeof create>;
+  try {
+    await act(async () => { view = create(createElement(Harness)); });
+    expect(observed.profile).toEqual(previous);
+    owner = 'owner-b';
+    await act(async () => { view.update(createElement(Harness)); });
+    expect(observed.profile).toBeNull();
+    expect(observed.loading).toBe(true);
+    await act(async () => { finishLoad(); });
+    expect(observed.profile).toEqual(current);
+    expect(observed.loading).toBe(false);
+  } finally {
+    await act(async () => { view.unmount(); });
+    useSkinProfileStore.setState({ hydrate: originalHydrate });
+    authHook.mockRestore();
+  }
 });
 
 it.each([0, 1, 2, 3, 4, 5, 6])('labels grade %i at the good/care boundary without changing model values', grade => {

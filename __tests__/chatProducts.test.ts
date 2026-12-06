@@ -98,6 +98,7 @@ describe('chat product cards', () => {
     let renderer!: ReactTestRenderer;
     await act(async () => { renderer = create(createElement(CompoundProductCards, { result, onOpenProduct })); });
     const rows = textRows(renderer);
+    expect(rows).toContain('chat.option.productDetailNotice');
     expect(rows.filter((row) => row.startsWith('Care product · '))).toEqual(['Care product · Bottle 8', 'Care product · Bottle 10']);
     expect(rows).toContain('18,000원');
     expect(rows).toContain('전성분표에 향료 표기 없음');
@@ -257,6 +258,19 @@ describe('chat product cards', () => {
     const button = renderer.root.findByProps({ accessibilityLabel: 'Brand Care product, chat.openProduct' });
     await act(async () => { button.props.onPress(); });
     expect(onOpenProduct).toHaveBeenCalledWith('care-1', undefined);
+    await act(async () => { renderer.unmount(); });
+  });
+
+  it('opens the selected product when two similar cream and ampoule cards appear together', async () => {
+    const cream = { ...care, id: 'oy-a000000172207', brand: '수페', name: '수페 버치 리치 오리진 크림 50ml' };
+    const ampoule = { ...care, id: 'oy-a000000172208', brand: '수페', name: '수페 버치 리치 오리진 앰플 100ml' };
+    const { renderer, onOpenProduct } = await renderProducts({ products: [cream, ampoule] });
+    const openCream = renderer.root.findByProps({ accessibilityLabel: '수페 수페 버치 리치 오리진 크림 50ml, chat.openProduct' });
+    const openAmpoule = renderer.root.findByProps({ accessibilityLabel: '수페 수페 버치 리치 오리진 앰플 100ml, chat.openProduct' });
+    await act(async () => { openAmpoule.props.onPress(); });
+    expect(onOpenProduct).toHaveBeenLastCalledWith('oy-a000000172208', undefined);
+    await act(async () => { openCream.props.onPress(); });
+    expect(onOpenProduct).toHaveBeenLastCalledWith('oy-a000000172207', undefined);
     await act(async () => { renderer.unmount(); });
   });
 
@@ -458,6 +472,22 @@ test('G4 explains identity counts, texture source and recorded price without inv
   await act(async () => renderer.unmount());
 });
 
+test('labels an unverified quality on a reference option without calling it a match', async () => {
+  const { renderer } = await renderProducts({ products: [lip], optionSearch: {
+    schemaVersion: 1, status: 'PARTIAL', products: [lip], excludedCount: 0, omittedCount: 0,
+    checkedScope: { candidateProducts: 1, candidateOptions: 1, checkedOptions: 1, unidentifiedOptions: 0,
+      exhaustive: true, stoppedReason: 'COMPLETE', errors: 0 },
+    items: [{ productId: lip.id, shadeId: 'shade-1', optionId: 'option', sourceVersion: 'v1',
+      synthetic: false, group: 'REFERENCE_ONLY',
+      checks: [{ condition: 'quality:R1', verdict: 'UNKNOWN', reason: 'unverified' }] }],
+  } });
+  const rows = textRows(renderer).join(' ');
+  expect(rows).toContain('Rose · chat.option.reference');
+  expect(rows).toContain('chat.option.requestedQuality: chat.conditionUnknown');
+  expect(rows).not.toContain('chat.conditionMet');
+  await act(async () => renderer.unmount());
+});
+
 test('G4 shows a confirmed option finish and its timezone-qualified snapshot', async () => {
   const { renderer } = await renderProducts({ products: [lip], optionSearch: {
     schemaVersion: 1, status: 'SUCCESS', products: [lip], excludedCount: 0, omittedCount: 0,
@@ -552,6 +582,7 @@ test('G4 does not reinterpret a snapshot as a current price and preserves shade 
     },
   });
   const rows = textRows(renderer);
+  expect(rows).toContain('chat.option.productDetailNotice');
   expect(rows.join(' ')).not.toContain('5,900');
   expect(rows.join(' ')).not.toContain('7,600');
   expect(rows.filter((row) => row === 'chat.option.fragranceUnknown')).toHaveLength(1);
@@ -632,6 +663,7 @@ test('N02 renders the verified option price and shade, not the product headline 
   let renderer!: ReactTestRenderer;
   const onOpenProduct = jest.fn();
   await act(async () => { renderer = create(createElement(OwnedLookOptionCards, { result, onOpenProduct })); });
+  expect(textRows(renderer)).toContain('chat.option.productDetailNotice');
   expect(textRows(renderer)).toContain('7,600원');
   expect(textRows(renderer).join(' ')).not.toContain('5,900');
   expect(textRows(renderer)).toContain('Lip product · Rose');
