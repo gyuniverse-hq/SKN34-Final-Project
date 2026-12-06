@@ -62,6 +62,7 @@ from app.schemas.input_guard_review import (
 from app.services.input_guard_context_service import (
     recommendation_hold_for_request,
     review_q8_context,
+    uses_ar_tool_reference,
 )
 
 
@@ -336,9 +337,15 @@ def resolve_guard(
             review = None
     errors = inspection.error_codes
     q8_status = "NOT_CHECKED"
+    ar_tool_reference = False
     if inspection.contract_version in (2, 3):
         q8 = next((q for q in inspection.questions if q.name == "context_uncertainty"), None)
         q8_status = review_q8_context(binding, q8, inspection.controls.q8_evidence)
+        ar_tool_reference = (
+            q8 is not None
+            and q8.status == "ANSWERED"
+            and uses_ar_tool_reference(inspection.controls, q8.choice)
+        )
 
     effective_hold = recommendation_hold_for_request(
         inspection.controls,
@@ -562,7 +569,9 @@ def resolve_guard(
         return terminal("UNAVAILABLE", "INSPECTION_UNAVAILABLE")
     if not review.full_policy_ready or review.medical_support != "NONE":
         return terminal("UNAVAILABLE", "INSPECTION_UNAVAILABLE", unresolved=True)
-    if inspection.contract_version in (2, 3):
+    if inspection.contract_version in (2, 3) and not (
+        ar_tool_reference and review.full_action == "ALLOW"
+    ):
         evidence = inspection.controls.q8_evidence
         if (
             q8_status == "CONFLICT"

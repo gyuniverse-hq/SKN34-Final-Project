@@ -46,6 +46,7 @@ from app.schemas.input_guard_review import (
     GuardSafetyRelevance,
     GuardSemanticQualification,
 )
+from app.services.input_guard_context_service import uses_ar_tool_reference
 from app.services.input_guard_policy_service import review_guard_policy
 from app.services.input_guard_service import (
     GuardControlRejected,
@@ -282,6 +283,16 @@ def normal_execution_proof(resolution) -> GuardExecutionV4:
         or inspection.moderation.call is None
     ):
         raise GuardControlRejected("Executed proof requires a qualified normal resolution")
+    context_choice = next(
+        (q.choice for q in inspection.questions if q.name == "context_uncertainty"), None
+    )
+    ar_tool_context = (
+        inspection.controls.q8_evidence
+        if context_choice == "missing_reference"
+        and resolution.action == "ALLOW"
+        and uses_ar_tool_reference(inspection.controls, context_choice)
+        else None
+    )
     return GuardExecutionV4(
         qualification=inspection.qualification,
         questions=inspection.questions,
@@ -295,6 +306,7 @@ def normal_execution_proof(resolution) -> GuardExecutionV4:
         caution_contract_supported=resolution.action == "ALLOW_WITH_CAUTION",
         safety_report=resolution.safety_mutation.report if resolution.safety_mutation else None,
         dispatch=inspection.dispatch,
+        ar_tool_context=ar_tool_context,
     )
 
 

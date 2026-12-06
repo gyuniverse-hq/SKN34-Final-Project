@@ -194,6 +194,7 @@ class GuardControlSnapshot(GuardModel):
 
     binding: GuardBinding
     context_verified: StrictBool = False
+    ar_tool_context: StrictBool = False
     recommendation_on_hold: StrictBool = False
     server_support: tuple[CrisisKind, ...] = ()
     q8_evidence: GuardContextEvidence | None = None

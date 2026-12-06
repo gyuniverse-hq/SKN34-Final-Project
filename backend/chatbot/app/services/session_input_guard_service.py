@@ -750,6 +750,14 @@ class SessionInputGuardAdapter:
         )
         style_status = dict(self._baseline.references).get("style")
         style_scope = ""
+        if self._uses_ar_tool_context(self._baseline):
+            selection_scope += (
+                "서버에 등록된 현재 AR 화면에서 지원하는 조작은 서비스 범위에 속한다. "
+                "현재 화면·팔레트·시착 이력을 가리키는 표현에서 "
+                "실제 조작 대상 선택은 AR 도구가 담당한다. 상품명이나 위치가 대화에서 "
+                "확정되지 않았다는 이유만으로 참조 결손으로 보지 않는다. "
+                "조작 범위 밖 요청과 위험·이상 반응에 필요한 문맥은 계속 독립적으로 분류한다.\n"
+            )
         if (
             self._baseline.source_ready
             and not self._baseline.additional_context_required
@@ -811,6 +819,19 @@ class SessionInputGuardAdapter:
             {"role": "user", "content": self._request.message},
         ]
 
+    def _uses_ar_tool_context(self, source: SessionGuardContext) -> bool:
+        return (
+            self._request.request_type == "ar_command"
+            and not self._request.guard_safety_only
+            and not source.inspection_only
+            and source.source_ready
+            and not source.additional_context_required
+            and dict(source.references).get("ar") == "AVAILABLE"
+            and self._request.ar_context is not None
+            and self._request.ar_context.control is not None
+            and "ar_control" in self._request.ar_context.supported_actions
+        )
+
     async def validate_control(self, *, require_current_ar=False) -> GuardControlSnapshot:
         """Recheck core controls; admitted AR facts alone never authorize execution."""
         current = await self.validate_context(require_current_ar=require_current_ar)
@@ -821,6 +842,7 @@ class SessionInputGuardAdapter:
         )
         return GuardControlSnapshot(
             binding=current.binding,
+            ar_tool_context=self._uses_ar_tool_context(current),
             context_verified=(
                 current.source_ready
                 and not current.additional_context_required
