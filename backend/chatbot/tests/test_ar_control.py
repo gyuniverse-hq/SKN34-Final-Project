@@ -1,6 +1,9 @@
 import asyncio
 import json
 import os
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -15,6 +18,7 @@ from app.schemas.chat import (
     ArCatalogNameMatch,
     ArCatalogProductMatch,
     ArControlFeedback,
+    ArControlProposal,
     ArControlSelection,
     ChatRequest,
 )
@@ -22,6 +26,140 @@ from app.schemas.supervisor import ToolResult
 from app.services.ar_control_service import ArControlAgent, _lookup_facts, _recommendation_facts
 from app.services.chat_service import ChatService, get_chat_service, verify_response
 from tests.test_chat_sessions import RedisDouble
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("choice", "status", "details", "expected"),
+    [
+        (
+            "find_shades/lip/red",
+            "OK",
+            {"kind": "lookup", "items": [{"productId": "lip-1", "shadeId": "07"}], "count": 1},
+            {
+                "available": True,
+                "examples": [{"brand": "Brand", "product": "Tint", "shade": "Rose"}],
+            },
+        ),
+        (
+            "step_shade/next",
+            "APPLIED",
+            {
+                "kind": "selected",
+                "shade": {"productId": "lip-1", "shadeId": "07"},
+                "renderPending": False,
+                "displayMode": "face",
+            },
+            {
+                "brand": "Brand",
+                "product": "틴트",
+                "colorFamily": "red",
+                "shadeNumber": "07",
+                "shade": "Rose",
+            },
+        ),
+        (
+            "step_shade/next",
+            "OK",
+            {
+                "kind": "selected",
+                "shade": {"productId": "lip-1", "shadeId": "07"},
+                "renderPending": True,
+                "displayMode": "face",
+            },
+            {
+                "brand": "Brand",
+                "product": "틴트",
+                "colorFamily": "red",
+                "shadeNumber": "07",
+                "shade": "Rose",
+            },
+        ),
+        (
+            "step_shade/next",
+            "UNKNOWN",
+            {
+                "kind": "selected",
+                "shade": {"productId": "lip-1", "shadeId": "07"},
+                "renderPending": False,
+                "displayMode": "face",
+            },
+            None,
+        ),
+        (
+            "step_shade/next",
+            "APPLIED",
+            {
+                "kind": "selected",
+                "shade": {"productId": "lip-1", "shadeId": "unknown"},
+                "renderPending": False,
+                "displayMode": "face",
+            },
+            None,
+        ),
+    ],
+)
+async def test_guarded_reply_narrates_only_verified_catalog_details(
+    choice, status, details, expected, monkeypatch
+):
+    request_id, command_id, session_id = uuid4(), uuid4(), uuid4()
+    proposal = ArControlProposal(
+        action="ar_control",
+        choice=choice,
+        command_id=command_id,
+        expected_state_version=0,
+        session_id=session_id,
+    )
+    ack = ArAckRequest(
+        request_id=request_id, command_id=command_id, session_id=session_id, status=status
+    )
+    repo = SimpleNamespace(
+        ar_feedback_source=AsyncMock(return_value=("binding", proposal, ack)),
+        reserve_ar_reply=AsyncMock(return_value=("ticket", True)),
+        complete_ar_reply=AsyncMock(),
+    )
+    monkeypatch.setattr(
+        "app.services.ar_control_service.SessionInputGuardRepository", lambda *_: repo
+    )
+    narrator = AsyncMock(return_value="답변")
+    product = SimpleNamespace(
+        id="lip-1",
+        brand="Brand",
+        name="Tint",
+        name_ko="틴트",
+        makeup_zone="lip",
+        shades=[SimpleNamespace(id="07", name="Rose", color_family="red")],
+    )
+    agent = ArControlAgent(
+        SimpleNamespace(complete=narrator),
+        MemoryArRequestRepository(),
+        ChatSessionRepository(RedisDouble()),
+        SimpleNamespace(get_product=AsyncMock(return_value=product)),
+    )
+    feedback = ArControlFeedback.model_validate(
+        {
+            "requestId": request_id,
+            "commandId": command_id,
+            "locale": "ko",
+            "message": "색을 골라줘",
+            "guardContext": {
+                "sessionId": uuid4(),
+                "sessionToken": "x" * 40,
+                "version": 1,
+                "expiresAt": int(time.time()) + 50,
+            },
+            "result": json.dumps({"choice": choice, "status": status, "details": details}),
+        }
+    )
+    assert await agent.answer_guarded(feedback, "guest:ar-test") == "답변"
+    prompt = json.loads(narrator.await_args.args[0][-1]["content"])
+    if expected is None:
+        assert prompt["outcome"] == {"status": status, "choice": choice}
+    elif choice.startswith("find_shades/"):
+        assert prompt["outcome"]["data"] == expected
+    else:
+        assert prompt["outcome"]["selectedShade"] == expected
+        assert prompt["outcome"].get("renderPending", False) == details["renderPending"]
 
 
 def request(message, zone):

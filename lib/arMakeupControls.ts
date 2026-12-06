@@ -19,6 +19,8 @@ function featuredShade(item: ColorSwatch) {
   const care = item.product.makeupZone === 'lip' && lipCareKind(item.product);
   const tone = !care && usableShadeTone(item);
   return {
+    productId: item.product.id,
+    shadeId: item.shade.id,
     brand: item.product.brand,
     product: item.product.name,
     productKo: item.product.nameKo,
