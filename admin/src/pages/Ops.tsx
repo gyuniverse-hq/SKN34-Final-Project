@@ -17,6 +17,7 @@ import type {
   SkincareServingSummary,
 } from "../api/types";
 import { LoadingError } from "./Commerce";
+import { RecommendationValidation } from "./RecommendationValidation";
 import { RefreshStatus } from "../components/RefreshStatus";
 
 function ProbeStatus({ probe }: { probe: OpsChatbot["healthz"] }) {
@@ -332,6 +333,7 @@ export function OpsRecommendationsPage() {
         <h2 id="recommendation-mlflow-title">추천 모델 이력</h2>
         <LoadingError pending={mlflow.isPending} error={mlflow.error} onRetry={() => void mlflow.refetch()} />
         {mlflow.data && <MlflowResults {...mlflow.data} />}
+        <RecommendationValidation />
         <MlflowHistory />
       </section>
       <section className="panel">

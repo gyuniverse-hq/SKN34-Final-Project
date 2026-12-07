@@ -15,12 +15,17 @@
 
 ## MLflow에서 모델별 평가 결과 조회
 
-`archived-evaluations.json`은 v3와 v4의 번들 보고서에서 확인한 ROI 단위 Test 집계다. 버전별로 모공·색소침착·주름·피부 타입의 체크포인트 SHA-256, 평가 대상, 표본 수, 정확도, Macro F1을 담는다. v3의 세 등급 모델과 v4의 세 이진 분류 모델은 정답 정의와 Test 분할이 다르다. 피부 타입은 두 번들이 같은 가중치와 평가를 사용한다.
+[평가 집계 파일](../../admin/src/data/archived-skin-evaluations.json)은 v3·v4·v4.1의 보고서에서 확인한 Test 집계다. 버전별로 모공·색소침착·주름·피부 타입의 체크포인트 SHA-256, 평가 대상, 표본 수, 정확도, Macro F1을 담는다. v3의 세 등급 모델과 v4의 세 이진 분류 모델은 정답 정의와 Test 분할이 다르다. 피부 타입은 v3와 v4가 같은 가중치와 평가를 사용한다. 관리자 화면은 버전별로 MLflow 기록이 있으면 우선 표시하고, 연결 없이도 보고서 보관본을 조회할 수 있다.
 
 기존 MLflow 포트 포워딩을 열고 `backend/api` 디렉터리에서 아래 명령을 실행한다. 포트가 다르면 주소를 실제 로컬 주소로 바꾼다.
 
 ```powershell
-uv run --locked --group tracking python -m app.jobs.import_skin_evaluations --tracking-uri http://127.0.0.1:5000 ../../reports/skin-analysis/archived-evaluations.json
+uv run --locked --group tracking python -m app.jobs.import_skin_evaluations --tracking-uri http://127.0.0.1:5000 ../../admin/src/data/archived-skin-evaluations.json
 ```
 
-출력되는 두 실행 ID를 MLflow의 `skin-analysis` 실험에서 확인할 수 있다. 같은 보고서를 다시 가져오면 완료된 실행 ID를 재사용한다. 관리자 페이지의 **품질 관리 → 피부 분석 모델 평가**에서 버전을 선택하면 API가 같은 실험에서 해당 버전의 최근 완료 기록을 읽는다. 관리자 API 연결에는 기존 `ADMIN_MLFLOW_INTERNAL_URL`을 사용한다.
+출력되는 버전별 실행 ID를 MLflow의 `skin-analysis` 실험에서 확인할 수 있다. 같은 보고서를 다시 가져오면 완료된 실행 ID를 재사용한다. 관리자 페이지의 **품질 관리 → 피부 분석 모델 평가**에서 버전을 선택하면 API가 같은 실험에서 해당 버전의 최근 완료 기록을 읽는다. 관리자 API 연결에는 기존 `ADMIN_MLFLOW_INTERNAL_URL`을 사용한다.
+
+### v4.1 평가 출처
+
+- 모공·색소침착·주름·피부 타입은 v4.1 번들의 네 체크포인트 SHA-256이 v4 평가 기록과 모두 일치해 기존 ROI 집계를 재사용했다.
+- 여드름은 로컬 번들의 `reports/acne/report.md`와 `metrics.json`에 기록된 V3 LDL 이진 변환 평가를 사용했다. v4.1 번들에 포함된 이진 TorchScript 가중치의 해시가 보고서와 일치한다. ACNE04 fold 0 전체 이미지 283장, 임계값 0.50에서 정확도 88.34%, Macro F1 0.8738이다. 이 평가의 원본 0등급은 경증 여드름이며, 정상 피부 클래스는 없다.
