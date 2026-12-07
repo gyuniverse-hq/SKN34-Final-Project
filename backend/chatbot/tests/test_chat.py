@@ -166,6 +166,13 @@ def test_prompt_uses_locale_skin_hint_and_only_retrieved_products():
     assert user == {"role": "user", "content": "tint"}
 
 
+def test_general_korean_answer_keeps_polite_tone_when_user_is_casual():
+    system, user = build_messages(ChatRequest(message="아이라인 생략해도 돼?", locale="ko"), [])
+    assert "해요체" in system["content"]
+    assert "반말" in system["content"]
+    assert user["content"] == "아이라인 생략해도 돼?"
+
+
 @pytest.mark.parametrize(
     "question", ["소프트 로즈 메이크업 방법 알려줘", "판테놀은 어떤 성분이야?", "립 제품 추천해줘"]
 )

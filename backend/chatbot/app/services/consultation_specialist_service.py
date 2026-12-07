@@ -57,7 +57,7 @@ from app.services.consultation_task_adapter import (
     validate_results,
 )
 from app.services.g1_model_service import explain_general_question
-from app.services.general_consultation_service import SYSTEM_PROMPT as GENERAL_SYSTEM_PROMPT
+from app.services.general_consultation_service import GUIDANCE_ONLY_SYSTEM_PROMPT
 from app.services.ingredient_evidence_policy import ingredient_condition_verdict
 from app.services.knowledge_service import Consultation, KnowledgeService
 from app.services.memory_registry import normalize
@@ -98,6 +98,7 @@ _CATALOG_READS = {
     "fetch_style_looks",
     "fetch_consultation_style_looks",
     "fetch_looks",
+    "fetch_look_tags",
 }
 _STATUS = {
     "fulfilled": "completed",
@@ -718,8 +719,15 @@ async def _dispatch(execution, compiled, runtime, observations):
                         "limit": 6,
                     }
                 )
-                if scoped_profile and any(
-                    row.product.id not in profile_ids for row in facts.products
+                allowed_fact_ids = (
+                    profile_ids
+                    if scoped_profile
+                    else request.chat_context.candidate_ids
+                    if compiled.plan.scope == "previous" and request.chat_context
+                    else None
+                )
+                if allowed_fact_ids is not None and any(
+                    row.product.id not in allowed_fact_ids for row in facts.products
                 ):
                     raise ReadUnavailable("error", "profile_review_outside_scope")
                 if facts.products:
@@ -741,7 +749,14 @@ async def _dispatch(execution, compiled, runtime, observations):
 
             async def search_options(value):
                 if fact_scope is not None:
-                    value = value.model_copy(update={"product_ids": fact_scope})
+                    allowed = set(value.product_ids) if value.product_ids is not None else None
+                    value = value.model_copy(
+                        update={
+                            "product_ids": [
+                                pid for pid in fact_scope if allowed is None or pid in allowed
+                            ]
+                        }
+                    )
                 preferred = []
                 memory = None
                 if (
@@ -887,6 +902,7 @@ async def _dispatch(execution, compiled, runtime, observations):
                 search_catalog = SimpleNamespace(
                     fetch_looks=catalog.fetch_looks,
                     fetch_style_looks=catalog.fetch_consultation_style_looks,
+                    fetch_look_tags=catalog.fetch_look_tags,
                 )
             references = [
                 StyleCandidateRef(
@@ -1291,6 +1307,8 @@ def adapt_native_read_result(execution, compiled, original, observations):
                 "catalog:style-and-celebrity-video-registry",
                 fingerprint(result),
             )
+        elif method == "fetch_look_tags":
+            source("catalog_api", "/api/look-consult/look-tags", fingerprint(result))
         elif method == "get_product" and result is not None:
             source("catalog_api", f"/api/products/{args[0]}", fingerprint(result))
         elif (
@@ -1312,7 +1330,7 @@ def adapt_native_read_result(execution, compiled, original, observations):
         source(
             "general_guidance",
             "general-guidance",
-            fingerprint(GENERAL_SYSTEM_PROMPT)
+            fingerprint(GUIDANCE_ONLY_SYSTEM_PROMPT)
             if task.capability == "general"
             else fingerprint([compiled.focus, payload.answer]),
         )
@@ -1501,6 +1519,19 @@ def adapt_native_read_result(execution, compiled, original, observations):
         )
     ):
         outcome, reason = "partial", "native_evidence_incomplete"
+    elif (
+        task.capability == "style"
+        and task.operation == "search"
+        and any(c.match_type == "related" for c in payload.style_candidates or [])
+    ):
+        outcome, reason = "partial", "style_related_reference_unverified"
+    elif (
+        task.capability == "style"
+        and task.operation == "search"
+        and payload.style_status == "not_found"
+        and payload.style_candidates == []
+    ):
+        outcome, reason = "partial", "style_metadata_no_verified_match"
     elif (
         task.capability == "style"
         and task.operation in {"guide", "step"}

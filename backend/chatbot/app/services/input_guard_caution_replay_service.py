@@ -1,15 +1,18 @@
 """Read-only caution replay checks; never regenerate or rewrite a committed turn."""
 
 import asyncio
+import json
 from time import time
 
 import httpx
 
+from app.clients.catalog_client import CatalogClient
 from app.clients.knowledge_client import KnowledgeClient
 from app.core.config import get_settings
 from app.core.errors import ApiError, UpstreamError
 from app.schemas.input_guard_caution import CautionEvidenceReceipt
 from app.services.input_guard_caution_service import (
+    CAUTION_CATALOG_NOTE,
     caution_answer_only,
     caution_fingerprint,
     caution_knowledge_fingerprint,
@@ -30,22 +33,69 @@ def check_caution_replay(response, binding, input_text_fingerprint):
             return None
         raise ValueError("Legacy caution answer has no evidence receipt")
     receipt = CautionEvidenceReceipt.model_validate(receipt.model_dump(mode="json"))
+    catalog_view = response
+    if receipt.version == 3:
+        search = response.option_search
+        if (
+            search is None
+            or search.effective_request is None
+            or not response.products
+            or not search.items
+            or any(item.group != "ELIGIBLE" for item in search.items)
+            or {item.product_id for item in search.items} != {p.id for p in response.products}
+            or {product.id for product in search.products} != {p.id for p in response.products}
+            or len({p.id for p in response.products}) != len(response.products)
+            or len({product.id for product in search.products}) != len(search.products)
+            or len({(item.product_id, item.shade_id, item.option_id) for item in search.items})
+            != len(search.items)
+        ):
+            raise ValueError("Caution catalog result is incomplete")
+        catalog_products = {product.id: product for product in search.products}
+        if any(
+            (product.id, product.brand, product.name, product.category)
+            != (
+                catalog_products[product.id].id,
+                catalog_products[product.id].brand,
+                catalog_products[product.id].name,
+                catalog_products[product.id].category,
+            )
+            for product in response.products
+        ):
+            raise ValueError("Caution displayed product changed")
+        material = {
+            "products": [p.model_dump(mode="json") for p in response.products],
+            "optionSearch": search.model_dump(mode="json"),
+        }
+        fingerprint = caution_fingerprint(
+            json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        )
+        if fingerprint != receipt.catalog_fingerprint:
+            raise ValueError("Caution catalog result changed")
+        if not response.answer.endswith(CAUTION_CATALOG_NOTE):
+            raise ValueError("Caution catalog notice missing")
+        catalog_view = response.model_copy(
+            update={
+                "answer": response.answer.removesuffix(CAUTION_CATALOG_NOTE),
+                "products": [],
+                "option_search": None,
+            }
+        )
     if (
-        not caution_answer_only(response)
+        not caution_answer_only(catalog_view)
         or receipt.binding != binding
         or receipt.input_text_fingerprint != input_text_fingerprint
         or receipt.answer_fingerprint != caution_fingerprint(response.answer)
         or response.knowledge is None
         or receipt.knowledge_fingerprint
         != caution_knowledge_fingerprint(response.knowledge, version=receipt.version)
-        or response.products
+        or (receipt.version != 3 and (response.products or response.option_search is not None))
         or response.ar_result is not None
         or response.memory_proposal is not None
         or response.applied_memories
     ):
         raise ValueError("Caution answer no longer matches its receipt")
     if receipt.kind == "LIMITED":
-        if not limited_caution_response(response):
+        if not limited_caution_response(catalog_view):
             raise ValueError("Limited caution answer changed")
         return receipt
     evidence = response.knowledge.evidence
@@ -90,10 +140,49 @@ def check_caution_replay(response, binding, input_text_fingerprint):
     return receipt
 
 
-async def revalidate_caution_replay(response, binding, input_text_fingerprint, *, retrieval=None):
+async def revalidate_caution_replay(
+    response, binding, input_text_fingerprint, *, retrieval=None, catalog=None
+):
     """Only the internal original-passage endpoint is called; no embedding or paid model."""
     try:
         receipt = check_caution_replay(response, binding, input_text_fingerprint)
+        if receipt is not None and receipt.version == 3:
+            catalog = catalog or CatalogClient(get_settings().catalog_api_url)
+            saved = response.option_search
+            async with asyncio.timeout(3):
+                current = await catalog.search_options(saved.effective_request)
+            if current.status == "ERROR" or current.effective_request != saved.effective_request:
+                raise ValueError("Caution catalog query changed")
+            current_items = {
+                (item.product_id, item.shade_id, item.option_id): item for item in current.items
+            }
+            current_products = {product.id: product for product in current.products}
+            for item in saved.items:
+                fresh = current_items.get((item.product_id, item.shade_id, item.option_id))
+                old_product = next(
+                    product for product in saved.products if product.id == item.product_id
+                )
+                product = current_products.get(item.product_id)
+                if (
+                    fresh is None
+                    or fresh.group != "ELIGIBLE"
+                    or fresh.source_version != item.source_version
+                    or fresh.checks != item.checks
+                    or (fresh.option_name, fresh.product_type, fresh.synthetic)
+                    != (item.option_name, item.product_type, item.synthetic)
+                    or (fresh.price.model_dump(exclude={"checked_at"}) if fresh.price else None)
+                    != (item.price.model_dump(exclude={"checked_at"}) if item.price else None)
+                    or product is None
+                    or (product.id, product.brand, product.name, product.name_ko, product.category)
+                    != (
+                        old_product.id,
+                        old_product.brand,
+                        old_product.name,
+                        old_product.name_ko,
+                        old_product.category,
+                    )
+                ):
+                    raise ValueError("Caution catalog evidence changed")
         if receipt is None or receipt.kind == "LIMITED":
             return
         if retrieval is None:
@@ -111,6 +200,7 @@ async def revalidate_caution_replay(response, binding, input_text_fingerprint, *
                     binding,
                     input_text_fingerprint,
                     retrieval=KnowledgeClient(local),
+                    catalog=catalog,
                 )
         locations = [source.location for source in receipt.sources]
         async with asyncio.timeout(3):

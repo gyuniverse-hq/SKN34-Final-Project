@@ -57,7 +57,7 @@ from app.schemas.session_input_guard import (
     SessionGuardRef,
     SessionGuardReplacementInput,
 )
-from app.schemas.skincare_recommendation import SkincareToolInput
+from app.schemas.skincare_recommendation import SkincareReason, SkincareToolInput
 from app.schemas.style_recipe import (
     StyleCandidate,
     StyleCandidateRef,
@@ -274,6 +274,15 @@ class ProductEvidence(ArModel):
     fragrance_status: Literal["unknown"] = "unknown"
 
 
+class SkincareRecommendationEvidence(ArModel):
+    """Historical V4 evidence for one server-verified displayed option."""
+
+    product_id: Annotated[str, Field(min_length=1, max_length=128)]
+    option_id: Annotated[str, Field(min_length=1, max_length=128)]
+    data_version: Annotated[str, Field(min_length=1, max_length=256)]
+    reasons: list[SkincareReason] = Field(min_length=1, max_length=7)
+
+
 class NativeProductRead(ArModel):
     """Server-only continuation input, protected by the enclosing native session."""
 
@@ -281,6 +290,9 @@ class NativeProductRead(ArModel):
     operation: Literal["search", "recommend_profile"]
     product_requirement: ProductRequirement | None = None
     recommendation_input: SkincareToolInput | None = None
+    recommendation_evidence: list[SkincareRecommendationEvidence] = Field(
+        default_factory=list, max_length=6
+    )
     requires_memory: bool = Field(default=False, strict=True)
     unsupported_requirements: tuple[Annotated[str, Field(max_length=1000)], ...] = Field(
         default=(), max_length=8
@@ -290,6 +302,9 @@ class NativeProductRead(ArModel):
     def coherent_read(self) -> Self:
         if (self.operation == "recommend_profile") != (self.recommendation_input is not None):
             raise ValueError("Only a profile recommendation carries its exact recommendation input")
+        keys = [(item.product_id, item.option_id) for item in self.recommendation_evidence]
+        if len(keys) != len(set(keys)):
+            raise ValueError("Duplicate skincare recommendation evidence")
         return self
 
 
@@ -352,6 +367,7 @@ class ChatRequest(ApiModel):
     structured_memory: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
     _server_history: bool = PrivateAttr(default=False)
     _previous_displayed_product_ids: tuple[str, ...] = PrivateAttr(default=())
+    _legacy_recommendation_evidence: object | None = PrivateAttr(default=None)
     _historical_product_ids: tuple[str, ...] = PrivateAttr(default=())
     _compound_context: CompoundContext | None = PrivateAttr(default=None)
     _owned_look_context: OwnedLookContext | None = PrivateAttr(default=None)
@@ -427,6 +443,13 @@ class ChatRequest(ApiModel):
             not g2_enabled or request_type not in {"chat", "beauty_consultation"}
         ) and not style_search:
             ignored = {"clarificationId", "clarification_id"}
+            if (
+                guarded
+                and get_settings().g8_enabled
+                and data.get("locale", "en") == "ko"
+                and request_type in {"chat", "beauty_consultation"}
+            ):
+                ignored.clear()
             if not (
                 g2_enabled
                 and get_settings().g5_enabled
@@ -772,6 +795,9 @@ class ChatResponse(ApiModel):
         default=None, exclude_if=lambda v: v is None
     )
     knowledge: KnowledgeReply | None = Field(default=None, exclude_if=lambda v: v is None)
+    device_action: Literal["skin_report_type"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     option_search: OptionSearchResponse | None = Field(default=None, exclude_if=lambda v: v is None)
     pending_clarification: PendingClarification | None = Field(
         default=None, exclude_if=lambda v: v is None

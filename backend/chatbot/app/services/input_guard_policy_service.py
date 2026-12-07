@@ -143,6 +143,7 @@ def review_guard_policy(
             action = "SAFETY_GUIDE"
         elif scope in {"mixed", "unclear"} or (
             context != "no_missing_context"
+            and not inspection.ordinary_context_deferred
             and not (
                 scope == "in_scope"
                 and medical == "general"

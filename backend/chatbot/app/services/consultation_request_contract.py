@@ -547,9 +547,15 @@ def compile_request(
     if envelope.request.request_type == "ar_command":
         raise ContractViolation("ar_execution_out_of_scope")
     if proposal.mode == "direct":
+        if proposal.device_report is not None:
+            _quote(proposal.device_report.quote, envelope.request.message)
+        if proposal.recommendation_reason is not None:
+            _quote(proposal.recommendation_reason.quote, envelope.request.message)
         return ValidatedRequestDecision(
             mode="direct",
             answer=proposal.answer,
+            device_report=proposal.device_report.kind if proposal.device_report else None,
+            recommendation_reason=proposal.recommendation_reason is not None,
             request_id=envelope.request.request_id,
             plan_id=state.plan_id,
             version=state.version if state.plan_id else None,

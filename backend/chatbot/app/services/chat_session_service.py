@@ -231,6 +231,28 @@ async def store_session_reply(
                 "evidenceId": r.evidence_id,
                 "sourceVersion": r.source_version,
             }
+    native_read = response._native_product_read
+    if native_read is not None:
+        native_read = native_read.model_copy(deep=True)
+        previous_read = state.native_product_read if state else None
+        if (
+            previous_read is not None
+            and not native_read.recommendation_evidence
+            and native_read.operation == previous_read.operation == "recommend_profile"
+            and native_read.recommendation_input == previous_read.recommendation_input
+            and set(ctx.candidate_ids).issubset(state.context.candidate_ids)
+        ):
+            native_read.recommendation_evidence = previous_read.recommendation_evidence
+        allowed_options = {
+            (item.product_id, item.option_id)
+            for item in (ctx.option_scope or [])
+            if item.product_id in ctx.candidate_ids and item.option_id is not None
+        }
+        native_read.recommendation_evidence = [
+            item
+            for item in native_read.recommendation_evidence
+            if (item.product_id, item.option_id) in allowed_options
+        ]
     snapshot = ChatSessionState(
         conversation_id=conversation_id,
         pending_clarification=next_pending,
@@ -243,7 +265,7 @@ async def store_session_reply(
         result_set_id=session_ref.result_set_id,
         state_version=session_ref.state_version,
         context=canonical,
-        native_product_read=response._native_product_read,
+        native_product_read=native_read,
         evidence_refs=list(evidence_refs.values()),
         created_at=state.created_at if state else now,
         result_created_at=created,
@@ -276,6 +298,7 @@ async def store_session_reply(
                 expected_safety_fingerprint=commit.safety_fingerprint,
                 safety_mutation=commit.safety_mutation,
                 execution=commit.execution,
+                history_text=(req._input_guard_original or req).message,
             )
         response.guard_context = completed.reference
         response.input_guard = InputGuardMarker(decision=commit.action, context_eligible=True)

@@ -166,6 +166,7 @@ class GuardInspection:
     current_text_fingerprint: str | None = None
     dispatch: GuardDispatch | None = None
     adverse_status_receipt_enabled: bool = False
+    ordinary_context_deferred: bool = False
 
     @property
     def questions(self) -> tuple[GuardQuestionResult, ...]:
@@ -570,7 +571,8 @@ def resolve_guard(
     if not review.full_policy_ready or review.medical_support != "NONE":
         return terminal("UNAVAILABLE", "INSPECTION_UNAVAILABLE", unresolved=True)
     if inspection.contract_version in (2, 3) and not (
-        ar_tool_reference and review.full_action == "ALLOW"
+        review.full_action == "ALLOW"
+        and (ar_tool_reference or (inspection.ordinary_context_deferred and not effective_hold))
     ):
         evidence = inspection.controls.q8_evidence
         if (

@@ -790,6 +790,7 @@ export interface ChatResponse {
   memoryProposal?: ChatMemoryProposal | null;
   appliedMemories?: ChatAppliedMemory[];
   knowledge?: KnowledgeReply;
+  deviceAction?: 'skin_report_type';
   optionSearch?: ChatOptionSearch;
   pendingClarification?: PendingClarification | null;
   styleRecipe?: ChatStyleRecipe;
@@ -884,6 +885,8 @@ export interface ChatStyleCandidate {
   title: string;
   tags: string[];
   match?: string | null;
+  matchType?: 'exact' | 'related';
+  topic?: string | null;
 }
 
 export interface ChatStyleCondition {

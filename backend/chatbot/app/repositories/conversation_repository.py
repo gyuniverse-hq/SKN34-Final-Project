@@ -94,6 +94,8 @@ _DISPLAY_KEYS = {
     "ingredientResults",
     "evidence",
     "knowledge",
+    "deviceAction",
+    "inputGuard",
     "ingredientComparison",
     "fragranceSearchSummary",
     "resultType",
@@ -118,6 +120,16 @@ def _check_safe(value: object) -> None:
 def _check_display(value: dict) -> None:
     if set(value) - _DISPLAY_KEYS:
         raise ValueError("Unknown display field")
+    if "inputGuard" in value:
+        marker = value["inputGuard"]
+        if (
+            value.get("deviceAction") != "skin_report_type"
+            or not isinstance(marker, dict)
+            or set(marker) != {"decision", "contextEligible"}
+            or marker["decision"] != "ALLOW"
+            or marker["contextEligible"] is not True
+        ):
+            raise ValueError("Invalid device action guard marker")
     _check_safe(value)
 
 

@@ -18,8 +18,13 @@ from app.schemas.conversation import (
     StoredStyleContext,
     UpdateConversationStateRequest,
 )
+from app.schemas.input_guard_caution import CautionEvidenceReceipt
 from app.schemas.style_recipe import StyleCandidateRef, StyleContext
 from app.schemas.supervisor import ScreenContext
+from app.services.input_guard_caution_replay_service import (
+    CAUTION_HISTORY_UNAVAILABLE,
+    caution_history_text,
+)
 from app.services.style_recipe_service import execute_style
 
 _DISPLAY_FIELDS = {
@@ -34,6 +39,7 @@ _DISPLAY_FIELDS = {
     "ingredientResults",
     "evidence",
     "knowledge",
+    "deviceAction",
     "ingredientComparison",
     "fragranceSearchSummary",
     "resultType",
@@ -111,6 +117,28 @@ def public_context(raw):
     return _sanitize(context.model_dump(mode="json", by_alias=True, exclude_none=True))
 
 
+def _model_history_text(message):
+    proof = getattr(message, "_caution_execution", None)
+    if message.role != "assistant":
+        return message.text
+    if proof is None:
+        payload = getattr(message, "display_payload", None)
+        return (
+            CAUTION_HISTORY_UNAVAILABLE
+            if isinstance(payload, dict) and "cautionEvidence" in payload
+            else message.text
+        )
+    try:
+        payload = dict(message.display_payload)
+        evidence = payload.pop("cautionEvidence", None)
+        response = restore_response(message.text, payload)
+        if evidence is not None:
+            response._caution_evidence = CautionEvidenceReceipt.model_validate(evidence)
+        return caution_history_text(response, proof.binding, proof.input_text_fingerprint)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return CAUTION_HISTORY_UNAVAILABLE
+
+
 def prepare_request(
     request: ChatRequest,
     raw: dict,
@@ -143,7 +171,9 @@ def prepare_request(
             for ref in (getattr(item, "memory_refs", None) or [])
         ):
             continue
-        texts = [item.text[: 1000 if item.role == "user" else 2000] for item in pair]
+        texts = [
+            _model_history_text(item)[: 1000 if item.role == "user" else 2000] for item in pair
+        ]
         if not all(texts) or sum(map(len, texts)) > budget:
             continue
         budget -= sum(map(len, texts))
@@ -479,7 +509,7 @@ async def apply_state_update(
     return context.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
-def display_payload(response: ChatResponse) -> dict:
+def display_payload(response: ChatResponse, *, guard_decision: str | None = None) -> dict:
     payload = response.model_dump(mode="json", by_alias=True, exclude_none=True)
     if response.compound is not None:
         # Persist the same nullable evidence fields that the live card received.
@@ -494,6 +524,11 @@ def display_payload(response: ChatResponse) -> dict:
             item.model_dump(mode="json", by_alias=True) for item in response.ingredient_results
         ]
     result = _sanitize({key: value for key, value in payload.items() if key in _DISPLAY_FIELDS})
+    if response.device_action:
+        if guard_decision == "ALLOW":
+            result["inputGuard"] = {"decision": "ALLOW", "contextEligible": True}
+        elif guard_decision is not None:
+            result.pop("deviceAction", None)
     for item in result.get("ingredientResults", []):
         item.setdefault("shadeId", None)
     # Catalog products require the texture field even when the value is unknown.

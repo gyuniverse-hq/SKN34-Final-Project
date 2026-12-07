@@ -7,7 +7,10 @@ from app.schemas.chat import ChatResponse
 from app.schemas.input_guard import parse_guard_receipt, parse_guard_safety_state
 from app.schemas.input_guard_support import pending_support
 from app.schemas.session_input_guard import InputGuardMarker
-from app.services.input_guard_qualification_service import FOLLOWUP_CONTEXT_QUESTION_VERSION
+from app.services.input_guard_qualification_service import (
+    CAUTION_CONTEXT_QUESTION_VERSION,
+    FOLLOWUP_CONTEXT_QUESTION_VERSION,
+)
 from app.services.input_guard_service import GuardControlRejected
 
 _RESPONSE_TEXT = json.loads(
@@ -19,7 +22,10 @@ _RESPONSE_TEXT = json.loads(
 
 def _needs_reaction_status(receipt) -> bool:
     # Use receipt evidence so the original response and same-request replay agree.
-    if receipt.question_version != FOLLOWUP_CONTEXT_QUESTION_VERSION:
+    if receipt.question_version not in {
+        FOLLOWUP_CONTEXT_QUESTION_VERSION,
+        CAUTION_CONTEXT_QUESTION_VERSION,
+    }:
         return False
     qualification = getattr(receipt, "qualification", None)
     if qualification is None or any(value != "ANSWERED" for value in receipt.providers.values()):

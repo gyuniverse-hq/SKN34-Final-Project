@@ -98,6 +98,7 @@ describe('chat product cards', () => {
     let renderer!: ReactTestRenderer;
     await act(async () => { renderer = create(createElement(CompoundProductCards, { result, onOpenProduct })); });
     const rows = textRows(renderer);
+    expect(rows).toContain('chat.option.productDetailNotice');
     expect(rows.filter((row) => row.startsWith('Care product · '))).toEqual(['Care product · Bottle 8', 'Care product · Bottle 10']);
     expect(rows).toContain('18,000원');
     expect(rows).toContain('전성분표에 향료 표기 없음');
@@ -138,7 +139,7 @@ describe('chat product cards', () => {
       evidence: [{ productId: lip.id, source: 'catalog_api', ingredientCoverage: 'key_only', fragranceStatus: 'unknown' }] });
     const rows = textRows(renderer);
     expect(rows).toContain('chat.candidateNumber:2');
-    expect(rows).toContain('chat.catalogEvidence');
+    expect(rows).not.toContain('chat.catalogEvidence');
     expect(rows).toContain('chat.keyOnlyEvidence');
     expect(rows).toContain('chat.option.registeredPrice ₩15,000');
     expect(conditionRows(renderer).some((row) => row.includes('chat.conditionUnknown'))).toBe(true);
@@ -257,6 +258,19 @@ describe('chat product cards', () => {
     const button = renderer.root.findByProps({ accessibilityLabel: 'Brand Care product, chat.openProduct' });
     await act(async () => { button.props.onPress(); });
     expect(onOpenProduct).toHaveBeenCalledWith('care-1', undefined);
+    await act(async () => { renderer.unmount(); });
+  });
+
+  it('opens the selected product when two similar cream and ampoule cards appear together', async () => {
+    const cream = { ...care, id: 'oy-a000000172207', brand: '수페', name: '수페 버치 리치 오리진 크림 50ml' };
+    const ampoule = { ...care, id: 'oy-a000000172208', brand: '수페', name: '수페 버치 리치 오리진 앰플 100ml' };
+    const { renderer, onOpenProduct } = await renderProducts({ products: [cream, ampoule] });
+    const openCream = renderer.root.findByProps({ accessibilityLabel: '수페 수페 버치 리치 오리진 크림 50ml, chat.openProduct' });
+    const openAmpoule = renderer.root.findByProps({ accessibilityLabel: '수페 수페 버치 리치 오리진 앰플 100ml, chat.openProduct' });
+    await act(async () => { openAmpoule.props.onPress(); });
+    expect(onOpenProduct).toHaveBeenLastCalledWith('oy-a000000172208', undefined);
+    await act(async () => { openCream.props.onPress(); });
+    expect(onOpenProduct).toHaveBeenLastCalledWith('oy-a000000172207', undefined);
     await act(async () => { renderer.unmount(); });
   });
 
@@ -425,7 +439,7 @@ test('G4 displays option verdicts without reclassifying current price from produ
     ] }],
   } });
   const rows = textRows(renderer).join(' ');
-  expect(rows).toContain('Rose · chat.option.reference');
+  expect(rows).toContain('chat.option.reference');
   expect(rows).toContain('chat.option.price: chat.conditionUnknown');
   expect(rows).toContain('chat.option.textureUnverified');
   expect(rows).toContain('chat.option.error');
@@ -448,12 +462,28 @@ test('G4 explains identity counts, texture source and recorded price without inv
   } });
   await act(async () => buttonWithText(renderer.root, '가격 정보').props.onPress());
   const rows = textRows(renderer).join(' ');
-  expect(rows).toContain('chat.option.identities');
+  expect(rows).not.toContain('chat.option.identities');
   expect(rows).not.toContain('₩15,000');
   expect(rows).toContain('7,600원');
   expect(rows).toContain('chat.option.textureReview');
   expect(rows).toContain('2026-10-27T17:23:57 · chat.option.timezoneUnknown');
   expect(rows).not.toContain('2026-10-27T17:23:57Z');
+  expect(rows).not.toContain('chat.conditionMet');
+  await act(async () => renderer.unmount());
+});
+
+test('labels an unverified quality on a reference option without calling it a match', async () => {
+  const { renderer } = await renderProducts({ products: [lip], optionSearch: {
+    schemaVersion: 1, status: 'PARTIAL', products: [lip], excludedCount: 0, omittedCount: 0,
+    checkedScope: { candidateProducts: 1, candidateOptions: 1, checkedOptions: 1, unidentifiedOptions: 0,
+      exhaustive: true, stoppedReason: 'COMPLETE', errors: 0 },
+    items: [{ productId: lip.id, shadeId: 'shade-1', optionId: 'option', sourceVersion: 'v1',
+      synthetic: false, group: 'REFERENCE_ONLY',
+      checks: [{ condition: 'quality:R1', verdict: 'UNKNOWN', reason: 'unverified' }] }],
+  } });
+  const rows = textRows(renderer).join(' ');
+  expect(rows).toContain('chat.option.reference');
+  expect(rows).toContain('chat.option.requestedQuality: chat.conditionUnknown');
   expect(rows).not.toContain('chat.conditionMet');
   await act(async () => renderer.unmount());
 });
@@ -471,7 +501,7 @@ test('G4 shows a confirmed option finish and its timezone-qualified snapshot', a
   } });
   await act(async () => buttonWithText(renderer.root, '가격 정보').props.onPress());
   const rows = textRows(renderer).join(' ');
-  expect(rows).toContain('Rose · chat.option.eligible');
+  expect(rows).toContain('Rose');
   expect(rows).toContain('chat.option.textureOfficial');
   expect(rows).toContain('chat.option.texture: chat.conditionMet');
   expect(rows).toContain('2026-10-27T17:59:38+09:00');
@@ -552,6 +582,7 @@ test('G4 does not reinterpret a snapshot as a current price and preserves shade 
     },
   });
   const rows = textRows(renderer);
+  expect(rows).not.toContain('chat.option.productDetailNotice');
   expect(rows.join(' ')).not.toContain('5,900');
   expect(rows.join(' ')).not.toContain('7,600');
   expect(rows.filter((row) => row === 'chat.option.fragranceUnknown')).toHaveLength(1);
@@ -632,6 +663,7 @@ test('N02 renders the verified option price and shade, not the product headline 
   let renderer!: ReactTestRenderer;
   const onOpenProduct = jest.fn();
   await act(async () => { renderer = create(createElement(OwnedLookOptionCards, { result, onOpenProduct })); });
+  expect(textRows(renderer)).toContain('chat.option.productDetailNotice');
   expect(textRows(renderer)).toContain('7,600원');
   expect(textRows(renderer).join(' ')).not.toContain('5,900');
   expect(textRows(renderer)).toContain('Lip product · Rose');
@@ -653,4 +685,81 @@ test('N02 renders the verified option price and shade, not the product headline 
   await act(async () => { renderer.update(createElement(OwnedLookOptionCards, { result: { ...result, batches: [liveBasisBatch] }, onOpenProduct })); });
   expect(textRows(renderer)).not.toContain('7,600원');
   await act(async () => { renderer.unmount(); });
+});
+
+test('shared unverified option checks are shown once without claiming every condition matches', async () => {
+  const product = { ...lip, shades: [...lip.shades, { id: 'shade-2', name: 'Coral', hex: '#ee7755' }] };
+  const item = (shadeId: string) => ({
+    productId: product.id, shadeId, optionId: 'option-' + shadeId, sourceVersion: 'v1',
+    synthetic: false, group: 'REFERENCE_ONLY' as const,
+    checks: [{ condition: 'quality:R1', verdict: 'UNKNOWN' as const, reason: 'unverified' }],
+  });
+  const { renderer } = await renderProducts({ products: [product], optionSearch: {
+    schemaVersion: 1, status: 'PARTIAL', products: [product], excludedCount: 0, omittedCount: 0,
+    checkedScope: { candidateProducts: 1, candidateOptions: 2, checkedOptions: 2, unidentifiedOptions: 0,
+      exhaustive: true, stoppedReason: 'COMPLETE', errors: 0 },
+    items: [item('shade-1'), item('shade-2')],
+  } });
+  const rows = textRows(renderer);
+  expect(rows.filter((row) => row === 'chat.option.requestedQuality: chat.conditionUnknown')).toHaveLength(1);
+  expect(rows.filter((row) => row === 'chat.option.reference')).toHaveLength(1);
+  for (const shade of ['Rose', 'Coral']) {
+    expect(buttonWithText(renderer.root, shade).props.accessibilityLabel)
+      .toContain('chat.option.reference');
+  }
+  expect(rows).not.toContain('chat.option.showChecks');
+  expect(rows).not.toContain('chat.option.eligible');
+  await act(async () => renderer.unmount());
+});
+
+test('unverified shades remain visible when option search returns no entries', async () => {
+  const product = { ...lip, shades: [...lip.shades, { id: 'shade-2', name: 'Coral', hex: '#ee7755' }] };
+  const { renderer } = await renderProducts({ products: [product], optionSearch: {
+    schemaVersion: 1, status: 'PARTIAL', products: [product], excludedCount: 0, omittedCount: 0,
+    checkedScope: { candidateProducts: 1, candidateOptions: 2, checkedOptions: 0, unidentifiedOptions: 2,
+      exhaustive: false, stoppedReason: 'WORK_LIMIT', errors: 0 }, items: [],
+  } });
+  expect(textRows(renderer).filter((row) => row === 'chat.conditionUnknown')).toHaveLength(2);
+  for (const shade of ['Rose', 'Coral']) {
+    expect(buttonWithText(renderer.root, shade).props.accessibilityLabel).toContain('chat.conditionUnknown');
+  }
+  await act(async () => renderer.unmount());
+});
+
+test('different option results expose unknowns, errors and prices before optional details', async () => {
+  const product = { ...lip, shades: [...lip.shades,
+    { id: 'shade-2', name: 'Coral', hex: '#ee7755' },
+    { id: 'shade-3', name: 'Berry', hex: '#771133' }] };
+  const checks: ChatOptionSearch['items'][number]['checks'][] = [
+    [{ condition: 'ingredient', ingredientName: 'Water', operator: 'includes', verdict: 'MATCH', reason: 'verified' }],
+    [{ condition: 'ingredient', ingredientName: 'Water', operator: 'includes', verdict: 'UNKNOWN', reason: 'unverified' }],
+    [{ condition: 'ingredient', ingredientName: 'Water', operator: 'includes', verdict: 'ERROR', reason: 'timeout' }],
+  ];
+  const items: ChatOptionSearch['items'] = checks.map((entry, index) => ({
+    productId: product.id, shadeId: 'shade-' + (index + 1), optionId: 'opt-' + index, sourceVersion: 'v1',
+    synthetic: false, group: index === 0 ? 'ELIGIBLE' : 'REFERENCE_ONLY', checks: entry,
+    price: { requestedBasis: 'collected_snapshot', observedBasis: 'collected_snapshot', amountKRW: 11000 + index * 1000,
+      checkedAt: '2026-11-18T00:00:00Z', sourceRef: 'fixture://price', sourceVersion: 'v1' },
+  }));
+  const { renderer } = await renderProducts({ products: [product], optionSearch: {
+    schemaVersion: 1, status: 'PARTIAL', products: [product], excludedCount: 0, omittedCount: 0,
+    checkedScope: { candidateProducts: 1, candidateOptions: 3, checkedOptions: 3, unidentifiedOptions: 0,
+      exhaustive: true, stoppedReason: 'COMPLETE', errors: 0 }, items,
+  } });
+  let rows = textRows(renderer).join(' ');
+  expect(rows).toContain('chat.option.resultsDiffer');
+  expect(rows).toContain('chat.option.someUnverified');
+  expect(rows).toContain('chat.option.someError');
+  expect(rows).toContain('11,000원');
+  expect(rows).toContain('12,000원');
+  expect(rows).toContain('13,000원');
+  const toggle = buttonWithText(renderer.root, 'chat.option.showChecks');
+  expect(toggle.props.accessibilityState.expanded).toBe(false);
+  await act(async () => toggle.props.onPress());
+  rows = textRows(renderer).join(' ');
+  expect(rows).toContain('Water · chat.option.includes: chat.conditionMet');
+  expect(rows).toContain('Water · chat.option.includes: chat.conditionUnknown');
+  expect(rows).toContain('Water · chat.option.includes: chat.option.error');
+  expect(buttonWithText(renderer.root, 'chat.option.hideChecks').props.accessibilityState.expanded).toBe(true);
+  await act(async () => renderer.unmount());
 });

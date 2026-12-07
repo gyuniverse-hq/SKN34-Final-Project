@@ -45,6 +45,7 @@ from app.services.consultation_memory import (
 )
 from app.services.consultation_state_contract import (
     StateContractViolation,
+    bind_recommendation_evidence,
     bind_server_context,
     state_writing_enabled,
 )
@@ -91,7 +92,11 @@ from app.services.memory_service import (
     memory_request_prompt,
     replay_candidate,
 )
-from app.services.persistent_input_guard_service import PersistentInputGuardAdapter
+from app.services.persistent_input_guard_service import (
+    PersistentInputGuardAdapter,
+    _verified_v2_recommendation_evidence,
+    verified_legacy_recommendation_evidence,
+)
 from app.services.structured_memory_service import enabled as structured_memory_enabled
 from app.services.structured_memory_service import issue_group
 
@@ -846,6 +851,21 @@ class ConversationService:
                         checkpoint_id=None,
                     )
                     prepared._g7_execution = execution
+                    if (
+                        room.context_json.get("schemaVersion", 1) == 1
+                        and getattr(self.chat, "_input_guard", None) is not None
+                    ):
+                        prepared._legacy_recommendation_evidence = (
+                            await verified_legacy_recommendation_evidence(
+                                repo,
+                                room,
+                                SimpleNamespace(owner_id=owner_id),
+                                raw_context,
+                                messages,
+                                {item.id for item in prepared.recent_messages},
+                                request_id,
+                            )
+                        )
                     if room.context_json.get("schemaVersion", 1) == 2:
                         try:
                             prepared._server_consultation_state = bind_server_context(
@@ -860,6 +880,24 @@ class ConversationService:
                                 ),
                                 empty_restart=room.context_json.get("schemaVersion", 1) == 2,
                             )
+                            if getattr(self.chat, "_input_guard", None) is not None:
+                                evidence = await _verified_v2_recommendation_evidence(
+                                    repo,
+                                    room,
+                                    SimpleNamespace(
+                                        owner_id=owner_id, revocation_epoch=memory_epoch
+                                    ),
+                                    raw_context,
+                                    versions,
+                                    messages,
+                                    {item.id for item in prepared.recent_messages},
+                                )
+                                if evidence is not None:
+                                    prepared._server_consultation_state = (
+                                        bind_recommendation_evidence(
+                                            prepared._server_consultation_state, evidence
+                                        )
+                                    )
                         except StateContractViolation as exc:
                             raise ApiError(
                                 409,
@@ -981,7 +1019,12 @@ class ConversationService:
                     elif guard_proof.decision == "ALLOW_WITH_CAUTION":
                         with caution_model_context(guard_proof, prepared, owner_id):
                             response = await consult_guard_caution(
-                                prepared, request_id, deadline, guard_adapter.validate_control
+                                prepared,
+                                request_id,
+                                deadline,
+                                guard_adapter.validate_control,
+                                product_model=getattr(self.chat, "_llm", None),
+                                catalog=getattr(self.chat, "_catalog", None),
                             )
                     else:
                         response = await self.chat._answer_consultation(prepared, principal_key)
@@ -1082,7 +1125,9 @@ class ConversationService:
                 combined = {(ref["memoryId"], ref["version"]): ref for ref in memory_refs}
             context["memoryRevocationEpoch"] = memory_epoch
             context["memoryRefs"] = list(combined.values())
-            display = display_payload(response)
+            display = display_payload(
+                response, guard_decision=guard_proof.decision if guard_proof else None
+            )
             # Ensure the stored, token-free reply can be replayed before committing it.
             restore_response(response.answer, display)
             if response._caution_evidence is not None:
