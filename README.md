@@ -122,10 +122,23 @@ K-뷰티는 SNS로 **쉽게 발견**되지만, “내 피부에 맞는지 / 무�
 | 챗봇 | 상담 화면 | 성분·상품 질문, AR 명령 제안 |
 | 장바구니 · 결제 | 장바구니 | 세트 담기, Toss 테스트 결제 |
 | 파트너 문의 | 웹 `/partners` | B2B AR 위젯 문의 |
+| 관리자 페이지 | 웹 `/admin` · 직원 로그인 | 주문·상품 관리, AR·피부 분석 모델 평가, 추천·챗봇·시스템 운영 상태, 룩 카탈로그, 직원 권한·감사 로그 |
 
 파트너 데모 이미지 예시:
 
 ![Partner AR widget demo](web/public/images/partner-widget-demo.png)
+
+#### 관리자 페이지
+
+> **① 대시보드 · 쇼핑 운영** - 오늘 처리할 일, 주문 관리, 상품 관리
+
+![관리자 페이지 - 대시보드·쇼핑 운영](docs/screenshots/admin-dashboard-shopping.gif)
+
+<br>
+
+> **② 품질 관리 · 운영 상태** - AR 평가, 피부 분석 모델 평가, 추천 집계
+
+![관리자 페이지 - 품질 관리·운영 상태](docs/screenshots/admin-quality-ops.gif)
 
 ---
 
