@@ -1,3 +1,7 @@
+<div align="center">
+  <img src="assets/images/readme-banner.png" width="100%" alt="VISHUE" />
+</div>
+
 # VISHUE
 
 ### 피부 분석부터 AR 메이크업, 제품 추천까지 한 번에 해 주는 K-뷰티 플랫폼
