@@ -9,7 +9,7 @@ from pydantic import TypeAdapter
 from app.schemas.admin import SkinEvaluation
 from app.services import skin_evaluation_service as service
 
-ARCHIVE = Path(__file__).resolve().parents[3] / "reports/skin-analysis/archived-evaluations.json"
+ARCHIVE = Path(__file__).resolve().parents[3] / "admin/src/data/archived-skin-evaluations.json"
 
 
 @pytest.mark.anyio
