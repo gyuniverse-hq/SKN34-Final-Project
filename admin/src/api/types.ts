@@ -337,7 +337,7 @@ export interface SkinEvaluationHistory {
     version: string;
     report: string;
     results: {
-      task: "pore" | "pigmentation" | "wrinkle" | "skin_type_roi";
+      task: "pore" | "pigmentation" | "wrinkle" | "skin_type_roi" | "acne";
       dataset: string;
       target: string;
       samples: number;

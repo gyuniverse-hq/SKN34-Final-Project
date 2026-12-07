@@ -578,7 +578,7 @@ class OpsMlflowRun(Contract):
 
 
 class SkinEvaluationResult(Contract):
-    task: Literal["pore", "pigmentation", "wrinkle", "skin_type_roi"]
+    task: Literal["pore", "pigmentation", "wrinkle", "skin_type_roi", "acne"]
     target: str = Field(min_length=1)
     dataset: str = Field(min_length=1)
     checkpoint_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
