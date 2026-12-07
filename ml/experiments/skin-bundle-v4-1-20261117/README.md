@@ -1,35 +1,52 @@
-# skin-analysis-v4.1 학습 기록과 재실행
+# skin-analysis-v4.1 재학습
 
-v4.1은 모공·주름·색소침착 이진 모델, 피부타입 ROI 모델, 여드름 LDL fold 0으로 구성된다. 각각의 원래 설정은 `training-setup.json`과 `MODEL_SPEC.md`를 참조한다. 데이터, 전처리 캐시, 학습 체크포인트와 가중치는 이 저장소에 포함하지 않는다.
+원본 데이터와 학습 환경을 준비해 모공·주름·색소침착·피부타입 ROI 및 여드름 모델을 다시 학습하고, 다섯 가중치로 v4.1 형식의 Python 추론 번들을 생성한다. 재학습 가중치와 평가지표는 기존 v4.1과 다를 수 있다.
 
-## 환경과 데이터
+## 사전 준비
 
-`ml/pyproject.toml`에 정의한 Python 3.12 및 의존성을 사용한다. 원래 실험은 Windows, CUDA와 RTX 4070 Ti SUPER에서 수행했다. 일부 기존 실행기는 GPU UUID와 GPU 모델을 고정하므로 다른 장비에서는 해당 제한을 조정해야 한다. 전체 학습은 시간이 오래 걸리며 재학습 결과가 원래 가중치와 바이트 단위로 같다고 보장하지 않는다.
+- Python 3.12, `ml/pyproject.toml`에 명시된 PyTorch CUDA 환경 및 ImageNet 사전학습 가중치.
+- 피부 데이터 원본 `TS.zip`, `VS.zip`, `TL.zip`, `VL.zip`: `smartphone-root` 아래 원본 디렉터리 계층 유지. 개인정보가 담긴 데이터와 캐시는 Git에 넣지 않는다.
+- 피부 메타데이터 CSV: `subject_no`, `얼굴피부타입` 컬럼이 필요하다.
+- ACNE04: `JPEGImages` 디렉터리와 `NNEW_trainval_0.txt`~`4.txt`, `NNEW_test_0.txt`~`4.txt`를 포함한 `acne-root`.
+- 학습은 CUDA GPU가 있으면 사용하고 없으면 CPU를 사용한다. 필요하면 `--device cpu` 또는 `--device cuda:1`로 지정한다. CPU 학습은 많은 시간이 걸린다.
 
-스마트폰 피부 이미지·라벨과 ACNE04 이미지·목록 파일은 별도로 준비한다. 중간 manifest는 절대 경로와 지문을 포함하므로 새 환경의 데이터에 맞게 준비하고, 기존 캐시를 사용할 때는 기록된 지문을 확인한다. 학습과 평가를 위해 원본 데이터 접근 권한이 필요하다.
-
-## 모공·색소침착·주름
-
-1. `ml/experiments/pore-preprocessing-ablation-20261101/prepare_split.py`는 기존 모공 원본 manifest와 픽셀 캐시를 읽어 0427번의 모공 ROI를 제외하고 인물 단위 분할을 만든다. 분할 기준과 입력 경로는 해당 디렉터리의 `PLAN.md`를 확인한다.
-2. 같은 디렉터리의 `train_pair.py`는 고정 전처리 적용·미적용을 모두 학습한다. v4.1은 `fixed-texture` 결과를 사용한다. `setup`, `preflight`, `train`, `report` 명령이 있다.
-3. `ml/experiments/skin-binary-bundle-20261101/experiment.py`의 `setup`, `train --task all`, `evaluate --task all`은 기존 공통 분할을 사용해 색소침착과 주름을 학습·평가한다. 상세 설정과 필요한 중간 산출물은 그 디렉터리의 `PLAN.md`를 참조한다.
-
-## 피부타입과 여드름
-
-피부타입 ROI 학습 코드는 `ml/experiments/selected-models-20261030/skin-type-roi-mobilenet-20261030/`에 있다. 이 모델의 원래 인물 분할은 세 이진 모델과 다르다.
-
-여드름은 `ml/src/skin_analysis/acne04/audit.py`로 기존 5-fold 감사 데이터와 256px 캐시를 준비한다. `ml/experiments/acne-mobilenet-ldl-20261030/train_experiments.py --stage severity`는 MobileNetV3-Large의 LDL 두 head를 학습한다. 원래 실험처럼 5개 fold를 실행하며 v4.1은 사전 선택한 fold 0을 사용한다. 학습 결과는 `ml/runs/acne-mobilenet-comparison-20261030/severity/fold-0/inference.pt`에 저장된다. GPU 모델이 고정되어 있고 기존 결과가 있으면 덮어쓰지 않는다.
-
-학습된 fold 0을 점수 모델로 변환하려면 저장소 루트에서 다음을 실행한다.
+명령은 저장소 루트의 PowerShell에서 실행한다. 실행 결과는 `ml/runs/`에 생기며, 기존 결과는 덮어쓰지 않는다. 새 실험은 깨끗한 `ml/runs/`에서 수행한다.
 
 ```powershell
-ml/.venv/Scripts/python.exe ml/experiments/acne-mobilenet-ldl-20261030/export_binary.py ml/runs/acne-mobilenet-comparison-20261030/severity/fold-0/inference.pt ml/runs/acne-v3-ldl-binary-v4-20261117/binary_model.pt
+$py = 'ml/.venv/Scripts/python.exe'
+$env:PYTHONPATH = 'ml/src;.'
+$base = 'ml/experiments/skin-bundle-v4-1-20261117'
+& $py "$base/configure.py" --smartphone-root '<스마트폰 원본 디렉터리>' --acne-root '<ACNE04 디렉터리>'
+& $py -m skin_analysis.smartphone.prepare --config ml/runs/v41-local-config/smartphone.toml
+& $py -m skin_analysis.smartphone.cache --config ml/runs/v41-local-config/smartphone.toml
+& $py "$base/prepare_inputs.py" --source-manifest ml/runs/pore-unsharp75-contrast40-20261028/manifest/manifest.json --metadata '<메타데이터 CSV>'
+& $py ml/experiments/pore-preprocessing-ablation-20261101/prepare_split.py
+& $py ml/experiments/pore-preprocessing-ablation-20261101/train_pair.py setup
+& $py ml/experiments/pore-preprocessing-ablation-20261101/train_pair.py train
+& $py ml/experiments/skin-binary-bundle-20261101/experiment.py setup
+& $py ml/experiments/skin-binary-bundle-20261101/experiment.py train --task all
+& $py ml/experiments/skin-binary-bundle-20261101/experiment.py evaluate --task all
+& $py ml/experiments/selected-models-20261030/skin-type-roi-mobilenet-20261030/prepare.py
+& $py ml/experiments/selected-models-20261030/skin-type-roi-mobilenet-20261030/train.py train --model mobilenet_v3_large --sampling sqrt_extra
+& $py -m skin_analysis.acne04.audit --config ml/runs/v41-local-config/acne.toml
+& $py ml/experiments/acne-mobilenet-ldl-20261030/train_experiments.py --stage severity
+& $py ml/experiments/acne-mobilenet-ldl-20261030/export_binary.py ml/runs/acne-mobilenet-comparison-20261030/severity/fold-0/inference.pt ml/runs/acne-v3-ldl-binary-v4-20261117/binary_model.pt
 ```
 
-여드름 점수는 두 head를 합친 분포의 `1 - P(0)`이다. ACNE04의 0등급은 경증 여드름이며 정상 피부를 뜻하지 않는다.
+각 명령의 종료 상태를 확인한 뒤 다음 명령을 실행한다. 모공 비교 스크립트는 두 전처리 조건을 학습하며 `fixed-texture`가 v4.1 조건이다. 여드름은 5-fold를 학습하고 원래 사전 선택한 fold 0을 사용한다. 피부타입은 이진 세 모델과 원래 인물 분할이 다르다.
 
-## 번들 생성의 제한
+## 새 가중치로 번들 생성
 
-`build.py`는 2026-11-17에 선정된 **기존** 체크포인트와 비교 기록의 SHA-256을 검증해 원래 번들을 조립한다. 새로 학습한 가중치는 해시가 달라 이 검증을 통과하지 않는다. 원래 번들 재조립에는 당시 4개 모델 번들, 여드름 TorchScript, 비교 결과, 원본 체크포인트와 감사 캐시가 필요하다. 새 가중치를 적용한 번들의 조립·검증 절차는 별도 구현과 검증이 필요하다.
+```powershell
+& $py "$base/rebuild_bundle.py" `
+  --pore ml/runs/pore-preprocessing-ablation-20261101/fixed-texture/best.pt `
+  --wrinkle ml/runs/skin-binary-bundle-20261101/wrinkle/best.pt `
+  --pigmentation ml/runs/skin-binary-bundle-20261101/pigmentation/best.pt `
+  --skin-type-roi ml/runs/skin-type-roi-mobilenet-20261030/results/mobilenet_v3_large/sqrt_extra/best.pt `
+  --acne ml/runs/acne-v3-ldl-binary-v4-20261117/binary_model.pt `
+  --output ml/runs/skin-analysis-v4.1-retrained
+```
 
-원본 데이터에서 모든 중간 manifest와 캐시를 깨끗한 환경에 다시 만드는 전체 절차 및 재학습된 다섯 모델의 번들 조립은 아직 종단 간 검증하지 않았다. 이 기록은 원래 실행 경로와 설정을 보존한 것이며, 동일 결과 재현을 검증했다는 의미는 아니다.
+생성기는 각 체크포인트의 모델 구조와 합성 입력에 대한 다섯 추론을 확인하고 가중치 해시를 기록한다. 이 확인은 데이터셋 성능 평가를 대체하지 않는다. 출력에는 기존 v4.1의 시험 성적을 붙이지 않는다. `build.py`는 기존 가중치를 검증하는 역사적 실행기이며 새 가중치에는 위 `rebuild_bundle.py`를 사용한다.
+
+여드름 점수는 `1 - P(0)`이다. ACNE04 0등급은 경증 여드름이며 정상 피부를 의미하지 않는다. 모델 사양은 `MODEL_SPEC.md`, 원래 설정은 `training-setup.json`을 참조한다.

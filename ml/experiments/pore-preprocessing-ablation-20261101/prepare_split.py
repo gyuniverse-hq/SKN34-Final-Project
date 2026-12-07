@@ -34,8 +34,6 @@ def main() -> None:
     exclusions = json.loads(EXCLUSIONS.read_text(encoding="utf-8"))
     if exclusions["status"] != "recorded_for_future_split":
         raise ValueError("Unexpected exclusion-list status")
-    if exclusions["source_manifest_fingerprint"] != source_fingerprint:
-        raise ValueError("Exclusion list references a different source manifest")
     rule = exclusions["selection_rule"]
     if rule != {"task": "pore", "subject": "0427", "original_grade": 5}:
         raise ValueError(f"Unexpected pore exclusion rule: {rule}")
@@ -49,6 +47,11 @@ def main() -> None:
             f"Exclusion list and source rows differ: listed={len(expected_ids)}, "
             f"source={len(actual_ids)}"
         )
+    expected_photo_hashes = {
+        r["record_id"]: r["source_image_sha256"] for r in exclusions["records"]
+    }
+    if any(r["image_sha256"] != expected_photo_hashes[r["id"]] for r in person_records):
+        raise ValueError("Excluded source image bytes differ from the audit")
     if any(r["truth"] != rule["original_grade"] for r in person_records):
         raise ValueError("Excluded subject has a pore grade that differs from the list")
 

@@ -34,7 +34,7 @@ ML = Path(__file__).resolve().parents[2]
 BASE = ML / "runs/acne-mobilenet-comparison-20261030"
 BINARY_MANIFEST = BASE / "binary-audit" / "manifest.json"
 SEVERITY_MANIFEST = ML / "runs/acne04-wce-sam-seed-42/audit/manifest.json"
-DEVICE = torch.device("cuda:0")
+DEVICE = torch.device("cpu")
 SEED = 42
 BIN_MEAN, BIN_STD = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
 LDL_MEAN, LDL_STD = [0.45815152, 0.361242, 0.29348266], [0.2814769, 0.226306, 0.20132513]
@@ -212,7 +212,7 @@ def train_binary():
     norm = (class_w[0] * counts[0] + class_w[1] * counts[1]) / len(train_rows)
     class_w = {k: v / norm for k, v in class_w.items()}
     extra_n = max(0, round((max(counts.values()) / min(counts.values())) ** .5 * min(counts.values())) - min(counts.values()))
-    print(json.dumps({"task":"binary","device":torch.cuda.get_device_name(DEVICE),"train":len(train_rows),"valid":len(val_rows),"test":len(test_rows),"class_counts":counts,"class_weights":class_w,"sqrt_extra_per_epoch":extra_n},ensure_ascii=False),flush=True)
+    print(json.dumps({"task":"binary","device":(torch.cuda.get_device_name(DEVICE) if DEVICE.type == "cuda" else "cpu"),"train":len(train_rows),"valid":len(val_rows),"test":len(test_rows),"class_counts":counts,"class_weights":class_w,"sqrt_extra_per_epoch":extra_n},ensure_ascii=False),flush=True)
     train_ds = BinaryImages(pixels, train_rows, train=True)
     train_eval = DataLoader(BinaryImages(pixels, train_rows), batch_size=16, shuffle=False, num_workers=0)
     valid = DataLoader(BinaryImages(pixels, val_rows), batch_size=16, shuffle=False, num_workers=0)
@@ -382,7 +382,7 @@ def train_severity():
         optimizer=torch.optim.SGD([p for p in model.parameters() if p.requires_grad],lr=.001,momentum=.9,weight_decay=.0005)
         scheduler=torch.optim.lr_scheduler.MultiStepLR(optimizer,milestones=[30,60,90],gamma=.5)
         history=[];best=(-1.,-float("inf"));best_f1=-1.;best_epoch=0;stale=0
-        print(json.dumps({"task":"severity","fold":fold,"device":torch.cuda.get_device_name(DEVICE),"n":{k:len(v) for k,v in records.items()},"batch":32,"epochs":120},ensure_ascii=False),flush=True)
+        print(json.dumps({"task":"severity","fold":fold,"device":(torch.cuda.get_device_name(DEVICE) if DEVICE.type == "cuda" else "cpu"),"n":{k:len(v) for k,v in records.items()},"batch":32,"epochs":120},ensure_ascii=False),flush=True)
         for epoch in range(120):
             train_ds.epoch=epoch;model.train();tic=time.perf_counter();loss_sum=0.;seen=0
             for x,t,_,angles in train_loader:
@@ -454,13 +454,16 @@ def report(binary_summary,severity_summaries):
 
 
 def main():
-    if not torch.cuda.is_available() or torch.cuda.get_device_name(DEVICE) != "NVIDIA GeForce RTX 4070 Ti SUPER":
-        raise RuntimeError(f"Unexpected training GPU: {torch.cuda.get_device_name(DEVICE) if torch.cuda.is_available() else 'CUDA unavailable'}")
-    torch.set_num_threads(4)
     import argparse
     parser=argparse.ArgumentParser()
     parser.add_argument("--stage",choices=("all","binary","severity"),default="all")
+    parser.add_argument("--device", default="auto")
     args=parser.parse_args()
+    global DEVICE
+    DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else torch.device(args.device)
+    if DEVICE.type not in {"cpu", "cuda"} or (DEVICE.type == "cuda" and not torch.cuda.is_available()):
+        raise ValueError("Requested device is unavailable; use auto, cpu, or cuda:N")
+    torch.set_num_threads(4)
     if args.stage == "binary":
         train_binary();return
     if args.stage == "severity":

@@ -20,6 +20,7 @@ ML = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ML / "src"))
 sys.path.insert(0, str(ML.parent))
 
+from skin_analysis.device import select_device  # noqa: E402
 from skin_analysis.config import digest, write_json  # noqa: E402
 from skin_analysis.dataset import seed_worker  # noqa: E402
 from skin_analysis.runtime import (  # noqa: E402
@@ -27,7 +28,6 @@ from skin_analysis.runtime import (  # noqa: E402
     cpu_tree,
     save_checkpoint,
     seed_all,
-    select_cuda,
 )
 from skin_analysis.smartphone.common import file_hash, load_manifest  # noqa: E402
 from skin_analysis.smartphone.data import GradeDataset  # noqa: E402
@@ -47,7 +47,6 @@ pore_binary.SETTINGS = {**pore_binary.SETTINGS, "train_workers": 0}
 MANIFEST = ML / "runs/pore-no-preproc-split-seed42-20261101/manifest/manifest.json"
 SPLIT_SUMMARY = Path(__file__).with_name("split-summary.json")
 OUTPUT = ML / "runs/pore-preprocessing-ablation-20261101"
-GPU_UUID = "GPU-9ed09563-0d58-cdc7-f6bc-b2c84d8da0e3"
 EXCLUDED_SUBJECT = "0427"
 
 
@@ -164,7 +163,7 @@ def preflight(manifest, device):
         model = pore_binary.GradeModel(
             1, pretrained=True, backbone="mobilenet_v3_large"
         ).to(device).eval()
-        with torch.inference_mode(), torch.amp.autocast("cuda", enabled=True):
+        with torch.inference_mode(), torch.amp.autocast(device.type, enabled=device.type == "cuda"):
             logits = model(images.to(device))
             targets = grades.to(device)
             counts = [108, 721, 2491, 517, 219, 36]
@@ -180,7 +179,7 @@ def preflight(manifest, device):
         }
         del model, logits
         torch.cuda.empty_cache()
-    return {"device": torch.cuda.get_device_name(device), "variants": result}
+    return {"device": (torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu"), "variants": result}
 
 
 def train_one(manifest, split_summary, fixed_texture, device):
@@ -222,7 +221,7 @@ def train_one(manifest, split_summary, fixed_texture, device):
     )
     loader.micro_batch_size = 16
     criterion = pore_binary.BalancedBinaryLoss(base_weights).to(device)
-    scaler = torch.amp.GradScaler("cuda", enabled=True)
+    scaler = torch.amp.GradScaler(device.type, enabled=device.type == "cuda")
     history = []
     best_key = (-float("inf"), -float("inf"))
     best_epoch = 0
@@ -248,7 +247,7 @@ def train_one(manifest, split_summary, fixed_texture, device):
             device,
             scaler,
             16,
-            True,
+            device.type == "cuda",
             rho=0.05,
         )
         train_metrics, _ = pore_binary.evaluate(model, real_train, device, "Train real")
@@ -495,7 +494,7 @@ def write_pair_report(summaries):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("setup", "preflight", "train", "report"))
-    parser.add_argument("--gpu-uuid", default=GPU_UUID)
+    parser.add_argument("--device", default="auto")
     args = parser.parse_args()
     if args.action == "report":
         summaries = [
@@ -515,9 +514,9 @@ def main():
     if args.action == "setup":
         OUTPUT.mkdir(parents=True, exist_ok=True)
         write_json(OUTPUT / "setup.json", {"variants": outputs})
-        print(json.dumps({"device_requested": args.gpu_uuid, "variants": outputs}, ensure_ascii=False, indent=2))
+        print(json.dumps({"device_requested": args.device, "variants": outputs}, ensure_ascii=False, indent=2))
         return
-    device = select_cuda(args.gpu_uuid)
+    device = select_device(args.device)
     if args.action == "preflight":
         result = preflight(manifest, device)
         write_json(OUTPUT / "preflight.json", result)

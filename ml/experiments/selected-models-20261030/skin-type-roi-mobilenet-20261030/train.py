@@ -22,6 +22,7 @@ from PIL import ImageEnhance, ImageFilter
 from torch.utils.data import DataLoader
 from torchvision import transforms
 
+from skin_analysis.device import select_device  # noqa: E402
 from skin_analysis.config import write_json
 from skin_analysis.dataset import seed_worker
 from skin_analysis.runtime import (
@@ -30,7 +31,6 @@ from skin_analysis.runtime import (
     restore_rng,
     save_checkpoint,
     seed_all,
-    select_cuda,
 )
 from skin_analysis.smartphone.backbones import BACKBONES, head_for
 from skin_analysis.smartphone.common import file_hash, load_config, load_manifest
@@ -50,7 +50,6 @@ from skin_analysis.smartphone.train import (
 
 BASE = ML_ROOT / "runs/skin-type-roi-mobilenet-20261030"
 CONFIG = ML_ROOT / "runs/pore-unsharp75-contrast40-20261028/config.toml"
-DEVICE_UUID = "GPU-9ed09563-0d58-cdc7-f6bc-b2c84d8da0e3"
 MODELS = ("resnet50", "efficientnet_b3", "mobilenet_v3_large")
 EXPECTED_COUNTS = [114, 721, 2486, 519, 224, 48]
 PIPELINE = {"radius": 1.0, "percent": 75, "threshold": 0, "contrast_factor": 1.4}
@@ -205,7 +204,7 @@ def preflight(model_name, sampling, device, optimizer_name):
     images, labels, _ = next(iter(train_loader))
     if len(images) != SETTINGS["batch_size"] or len(labels) != SETTINGS["batch_size"]:
         raise ValueError("Data loader did not produce the configured batch")
-    with torch.inference_mode(), torch.amp.autocast("cuda", enabled=True):
+    with torch.inference_mode(), torch.amp.autocast(device.type, enabled=device.type == "cuda"):
         result = model(images.to(device))
     if result.shape != (SETTINGS["batch_size"], CLASSES) or not torch.isfinite(result).all():
         raise ValueError("Invalid model output")
@@ -220,7 +219,7 @@ def preflight(model_name, sampling, device, optimizer_name):
         json.dumps(
             {
                 "model": model_name,
-                "device": torch.cuda.get_device_name(0),
+                "device": (torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu"),
                 "train_original": sum(counts),
                 "valid": len(valid),
                 "test": len(test),
@@ -291,7 +290,7 @@ def train(model_name, sampling, device, resume, optimizer_name):
     ]
     weights = class_weights(labels, CLASSES, None, exponent=SETTINGS["weight_exponent"])
     criterion = TaskLoss(weights.to(device), CLASSES)
-    scaler = torch.amp.GradScaler("cuda", enabled=SETTINGS["amp"])
+    scaler = torch.amp.GradScaler(device.type, enabled=SETTINGS["amp"] and device.type == "cuda")
     start = state["epoch"] if state else 0
     history = state["history"] if state else []
     best = tuple(state["best_key"]) if state else (-float("inf"), -float("inf"))
@@ -325,7 +324,7 @@ def train(model_name, sampling, device, resume, optimizer_name):
             device,
             scaler,
             SETTINGS["effective_batch"],
-            SETTINGS["amp"],
+            SETTINGS["amp"] and device.type == "cuda",
             rho=SETTINGS["sam_rho"],
         )
         truth, scores = predictions(model, valid_loader, device)
@@ -452,13 +451,14 @@ def main():
     parser.add_argument("--sampling", choices=["all_once", "sqrt_extra"], required=True)
     parser.add_argument("--optimizer", choices=["adamw", "rmsprop"], default="adamw")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--device", default="auto")
     args = parser.parse_args()
     if args.action == "preflight" and args.resume:
         parser.error("--resume is only for training")
     global TASK, CLASSES, BASE
     TASK="skin_type"; CLASSES=3
     os.chdir(ML_ROOT)
-    device = select_cuda(DEVICE_UUID)
+    device = select_device(args.device)
     torch.set_num_threads(4)
     if args.action == "preflight":
         preflight(args.model, args.sampling, device, args.optimizer)

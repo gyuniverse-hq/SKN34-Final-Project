@@ -21,6 +21,7 @@ HERE = Path(__file__).resolve().parent
 ML = HERE.parents[1]
 sys.path[:0] = [str(ML / "src"), str(ML.parent)]
 
+from skin_analysis.device import select_device  # noqa: E402
 from skin_analysis.config import digest, write_json  # noqa: E402
 from skin_analysis.dataset import seed_worker  # noqa: E402
 from skin_analysis.runtime import (  # noqa: E402
@@ -29,7 +30,6 @@ from skin_analysis.runtime import (  # noqa: E402
     restore_rng,
     save_checkpoint,
     seed_all,
-    select_cuda,
 )
 from skin_analysis.smartphone.common import (  # noqa: E402
     TASKS,
@@ -319,7 +319,7 @@ def train(task, device):
     )
     loader.micro_batch_size = 16
     criterion = reference.BalancedBinaryLoss(contract["class_weights"]).to(device)
-    scaler = torch.amp.GradScaler("cuda", enabled=True)
+    scaler = torch.amp.GradScaler(device.type, enabled=device.type == "cuda")
     optimizer, scheduler = reference.optimizer_for(model, True), None
     best_key, best_epoch, stale, history = (-float("inf"), -float("inf")), 0, 0, []
     for epoch in range(100):
@@ -338,7 +338,7 @@ def train(task, device):
             device,
             scaler,
             16,
-            True,
+            device.type == "cuda",
             rho=0.05,
         )
         state = capture_rng(generator)
@@ -454,7 +454,7 @@ def main():
         "action", choices=("setup", "train", "evaluate"), nargs="?", default="setup"
     )
     parser.add_argument("--task", choices=(*NEW_TASKS, "all"), default="all")
-    parser.add_argument("--gpu-uuid", default=reference.DEFAULT_GPU)
+    parser.add_argument("--device", default="auto")
     args = parser.parse_args()
     if args.action == "setup":
         contracts = setup()
@@ -466,7 +466,7 @@ def main():
             )
         )
         return
-    device = select_cuda(args.gpu_uuid)
+    device = select_device(args.device)
     for task in NEW_TASKS if args.task == "all" else (args.task,):
         (train if args.action == "train" else evaluate_test)(task, device)
 
