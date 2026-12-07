@@ -1,5 +1,9 @@
 # VISHUE
 
+<div align="center">
+  <img src="assets/images/readme-banner.png" width="100%" alt="VISHUE" />
+</div>
+
 ### 피부 분석부터 AR 메이크업, 제품 추천까지 한 번에 해 주는 K-뷰티 플랫폼
 
 **Vision + Hue** — SNS에서 발견한 K-뷰티를 *내 피부*에서 이해하고, *내 얼굴*에서 확인한 뒤, *실제 제품*으로 고르게 합니다.
@@ -32,13 +36,43 @@
 
 ## 1. 팀 소개
 
-| 이름      | 역할                    | 주요 담당                              | GitHub                                           |
-| ------- | --------------------- | ---------------------------------- | ------------------------------------------------ |
-| **김대호** | PM · System Architect | 서비스 구조, 백엔드·인프라, AR 품질, 통합·리뷰      | [@jjhok6389](https://github.com/jjhok6389)       |
-| **이홍규** | LLM Engineer          | 기획·여정, 챗봇 Supervisor, 성분 상담 | [@4hglee-ops](https://github.com/4hglee-ops)     |
-| **황호순** | APM · ML Engineer     | 피부 분석 서비스, 추천 시스템과 MLOps 구축, <br>음성 AR제어 툴 제작, UI/UX     | [@Amber8800](https://github.com/Amber8800)       |
-| **김현지** | Data Engineer         | DB스키마 설계, 올리브영·식약처·AI-Hub 적재, <br>성분 매칭, 카탈로그 | [@HJK013](https://github.com/HJK013)             |
-| **전진영** | AR Engineer           | AR 렌더러, 제형·조명·가림, 오프라인 평가          | [@msi67811-jpg](https://github.com/msi67811-jpg) |
+<table>
+  <tr>
+    <th align="center" width="160">김대호</th>
+    <th align="center" width="160">이홍규</th>
+    <th align="center" width="160">황호순</th>
+    <th align="center" width="160">김현지</th>
+    <th align="center" width="160">전진영</th>
+  </tr>
+  <tr>
+    <td align="center" width="160"><a href="https://github.com/jjhok6389"><img src="https://img.shields.io/badge/GitHub-181717?style=flat-square&logo=github&logoColor=white" alt="김대호 GitHub" /></a></td>
+    <td align="center" width="160"><a href="https://github.com/4hglee-ops"><img src="https://img.shields.io/badge/GitHub-181717?style=flat-square&logo=github&logoColor=white" alt="이홍규 GitHub" /></a></td>
+    <td align="center" width="160"><a href="https://github.com/Amber8800"><img src="https://img.shields.io/badge/GitHub-181717?style=flat-square&logo=github&logoColor=white" alt="황호순 GitHub" /></a></td>
+    <td align="center" width="160"><a href="https://github.com/HJK013"><img src="https://img.shields.io/badge/GitHub-181717?style=flat-square&logo=github&logoColor=white" alt="김현지 GitHub" /></a></td>
+    <td align="center" width="160"><a href="https://github.com/msi67811-jpg"><img src="https://img.shields.io/badge/GitHub-181717?style=flat-square&logo=github&logoColor=white" alt="전진영 GitHub" /></a></td>
+  </tr>
+  <tr>
+    <td align="center" width="160"><img src="assets/images/team/kurimanju.png" width="120" alt="김대호 프로필 이미지" /></td>
+    <td align="center" width="160"><img src="assets/images/team/chiikawa.png" width="120" alt="이홍규 프로필 이미지" /></td>
+    <td align="center" width="160"><img src="assets/images/team/rakko.png" width="120" alt="황호순 프로필 이미지" /></td>
+    <td align="center" width="160"><img src="assets/images/team/hachiware.png" width="120" alt="김현지 프로필 이미지" /></td>
+    <td align="center" width="160"><img src="assets/images/team/usagi.png" width="120" alt="전진영 프로필 이미지" /></td>
+  </tr>
+  <tr>
+    <td align="center" width="160"><b>PM · System Architect</b></td>
+    <td align="center" width="160"><b>LLM Engineer</b></td>
+    <td align="center" width="160"><b>APM · ML Engineer</b></td>
+    <td align="center" width="160"><b>Data Engineer</b></td>
+    <td align="center" width="160"><b>AR Engineer</b></td>
+  </tr>
+  <tr>
+    <td align="center" width="160">서비스 구조, 백엔드·인프라,<br>AR 품질, 통합·리뷰</td>
+    <td align="center" width="160">기획·여정, 챗봇 Supervisor,<br>성분 상담</td>
+    <td align="center" width="160">피부 분석 서비스, 추천 시스템과 MLOps 구축,<br>음성 AR제어 툴 제작, UI/UX</td>
+    <td align="center" width="160">DB스키마 설계, 올리브영·식약처·AI-Hub 적재,<br>성분 매칭, 카탈로그</td>
+    <td align="center" width="160">AR 렌더러, 제형·조명·가림,<br>오프라인 평가</td>
+  </tr>
+</table>
 
 협업 규칙 [`CONTRIBUTING.md`](CONTRIBUTING.md)
 
@@ -88,10 +122,23 @@ K-뷰티는 SNS로 **쉽게 발견**되지만, “내 피부에 맞는지 / 무�
 | 챗봇 | 상담 화면 | 성분·상품 질문, AR 명령 제안 |
 | 장바구니 · 결제 | 장바구니 | 세트 담기, Toss 테스트 결제 |
 | 파트너 문의 | 웹 `/partners` | B2B AR 위젯 문의 |
+| 관리자 페이지 | 웹 `/admin` · 직원 로그인 | 주문·상품 관리, AR·피부 분석 모델 평가, 추천·챗봇·시스템 운영 상태, 룩 카탈로그, 직원 권한·감사 로그 |
 
 파트너 데모 이미지 예시:
 
 ![Partner AR widget demo](web/public/images/partner-widget-demo.png)
+
+#### 관리자 페이지
+
+> **① 대시보드 · 쇼핑 운영** - 오늘 처리할 일, 주문 관리, 상품 관리
+
+![관리자 페이지 - 대시보드·쇼핑 운영](docs/screenshots/admin-dashboard-shopping.gif)
+
+<br>
+
+> **② 품질 관리 · 운영 상태** - AR 평가, 피부 분석 모델 평가, 추천 집계
+
+![관리자 페이지 - 품질 관리·운영 상태](docs/screenshots/admin-quality-ops.gif)
 
 ---
 
