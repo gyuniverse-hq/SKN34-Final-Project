@@ -66,10 +66,35 @@ it("관리자 추천 집계에서 MLflow의 최근 학습과 구매 A/B 결과�
   expect(panel.getByText("판정 대기")).toBeInTheDocument();
   expect(panel.getByText("10 / 0.00%")).toBeInTheDocument();
   expect(panel.getByText("15 / 미집계")).toBeInTheDocument();
+
+  const archive = within(panel.getByRole("region", { name: "합성 데이터 검증 결과" }));
+  expect(archive.getByText("추천 요청 1,000건 · 색상칩 노출 2,590행")).toBeInTheDocument();
+  expect(archive.getByText("42.31% (33/78) → 46.15% (36/78)")).toBeInTheDocument();
+  const ab = within(archive.getByRole("table", { name: "합성 구매 A/B 그룹별 집계" }));
+  expect(within(ab.getByRole("row", { name: /A · 기준 모델/ })).getByText("18.75%")).toBeInTheDocument();
+  expect(within(ab.getByRole("row", { name: /B · 후보 모델/ })).getByText("75.00%")).toBeInTheDocument();
 });
 
 it("학습 실행 상세와 구매 A/B 이력을 전환한다", async () => {
-  vi.mocked(api).mockImplementation(async path => demoResponse(path));
+  vi.mocked(api).mockImplementation(async path => {
+    if (!path.startsWith("/ops/mlflow/history?")) return demoResponse(path);
+    const training = path.endsWith("=train") ? {
+      startedAtMs: 1795597200000, status: "candidate_created", offlineResult: "failed",
+      dataAsOf: null, rows: 2590, datasetSha256: null, modelSha256: null,
+      developmentRows: 1810, validationRows: 392, evaluationRows: 388,
+      baselineNdcgAt3: null, candidateNdcgAt3: null, baselineHitAt1: 33 / 78, candidateHitAt1: 36 / 78,
+    } : null;
+    const ab = training ? null : {
+      startedAtMs: 1795584000000, experimentId: "pilot", result: "pending",
+      start: null, end: null, aSessions: 24, bSessions: 27, aPurchases: null, bPurchases: null,
+      aPurchaseRate: null, bPurchaseRate: null, purchaseLift: null,
+      purchaseLiftCiLow: null, purchaseLiftCiHigh: null,
+    };
+    return {
+      status: "ready", nextPageToken: null,
+      runs: [{ runId: training ? "training" : "ab", source: training ? "synthetic" : "db", training, ab }],
+    };
+  });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(<QueryClientProvider client={client}><OpsRecommendationsPage /></QueryClientProvider>);
 
@@ -82,7 +107,7 @@ it("학습 실행 상세와 구매 A/B 이력을 전환한다", async () => {
   expect(within(trainingDetails).getByText("1위 적중률")).toBeInTheDocument();
 
   fireEvent.click(screen.getByRole("button", { name: "구매 A/B" }));
-  const abDetails = (await screen.findByText("demo-ab")).closest("details")!;
+  const abDetails = (await screen.findByText("pilot")).closest("details")!;
   fireEvent.click(abDetails.querySelector("summary")!);
   expect(within(abDetails).getByText("판정 대기")).toBeInTheDocument();
   expect(within(abDetails).getByText("24 / 미기록 / 미집계")).toBeInTheDocument();
