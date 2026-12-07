@@ -1,0 +1,83 @@
+{
+  "schema": "pore-exclusion-list-v1",
+  "created": "2026-11-01",
+  "status": "recorded_for_future_split",
+  "selection_rule": {
+    "task": "pore",
+    "subject": "0427",
+    "original_grade": 5
+  },
+  "scope_note": "모공 5등급 ROI에만 적용. 다른 작업 또는 다른 등급에 자동 적용하지 않음.",
+  "reason": "사용자가 흔들림으로 인한 질감 저하와 시각적 등급의 불확실성을 지적함; 등급 오류는 독립 검증되지 않음.",
+  "source_manifest_fingerprint": "862b15c9ded6d749738fa2d9e8a0881d647d0d45ca7115bc68d9274d4907abe3",
+  "photo_count": 3,
+  "roi_count": 6,
+  "records": [
+    {
+      "photo_filename": "0427_03_F.jpg",
+      "view": "F",
+      "facepart": 5,
+      "annotation_key": "l_cheek_pore",
+      "annotation_value": 5,
+      "record_id": "39c62645b29eb52a8add5174af5953714009ae03308787f4b24269b5ab337220:pore",
+      "source_image_sha256": "f71cfe9e7b9b823ac079feabae58beedf2ccab16c4c21c6c4dfaceaa79692b3b",
+      "source_image": "R:\\SKN34\\SKN34-Final-Project\\ml\\data\\028.한국인 피부상태 측정 데이터\\3.개방데이터\\1.데이터\\Training\\01.원천데이터\\TS\\3. 스마트폰\\0427\\0427_03_F.jpg",
+      "source_label": "R:\\SKN34\\SKN34-Final-Project\\ml\\data\\028.한국인 피부상태 측정 데이터\\3.개방데이터\\1.데이터\\Training\\02.라벨링데이터\\TL\\3. 스마트폰\\0427\\0427_03_F_05.json"
+    },
+    {
+      "photo_filename": "0427_03_F.jpg",
+      "view": "F",
+      "facepart": 6,
+      "annotation_key": "r_cheek_pore",
+      "annotation_value": 5,
+      "record_id": "1cd5ec81cceb5dc88f2f554c2bcfc7d04837032bc86e3bcd356c9249f83b2c05:pore",
+      "source_image_sha256": "f71cfe9e7b9b823ac079feabae58beedf2ccab16c4c21c6c4dfaceaa79692b3b",
+      "source_image": "R:\\SKN34\\SKN34-Final-Project\\ml\\data\\028.한국인 피부상태 측정 데이터\\3.개방데이터\\1.데이터\\Training\\01.원천데이터\\TS\\3. 스마트폰\\0427\\0427_03_F.jpg",
+      "source_label": "R:\\SKN34\\SKN34-Final-Project\\ml\\data\\028.한국인 피부상태 측정 데이터\\3.개방데이터\\1.데이터\\Training\\02.라벨링데이터\\TL\\3. 스마트폰\\0427\\0427_03_F_06.json"
+    },
+    {
+      "photo_filename": "0427_03_L.jpg",
+      "view": "L",
+      "facepart": 5,
+      "annotation_key": "l_cheek_pore",
+      "annotation_value": 5,
+      "record_id": "fa51733f210ad56eade6b56a295a5828e4f827fd6def49e64cd8260241e63fba:pore",
+      "source_image_sha256": "f528d5222a182b739e27131115cda541e9e5a216780dfe08733d7531ec9610f2",
+      "source_image": "R:\\SKN34\\SKN34-Final-Project\\ml\\data\\028.한국인 피부상태 측정 데이터\\3.개방데이터\\1.데이터\\Training\\01.원천데이터\\TS\\3. 스마트폰\\0427\\0427_03_L.jpg",
+      "source_label": "R:\\SKN34\\SKN34-Final-Project\\ml\\data\\028.한국인 피부상태 측정 데이터\\3.개방데이터\\1.데이터\\Training\\02.라벨링데이터\\TL\\3. 스마트폰\\0427\\0427_03_L_05.json"
+    },
+    {
+      "photo_filename": "0427_03_L.jpg",
+      "view": "L",
+      "facepart": 6,
+      "annotation_key": "r_cheek_pore",
+      "annotation_value": 5,
+      "record_id": "80a097746c0ca4e226cb874c7c3780f34d58a863a6f81153ff650db6c82cdc6b:pore",
+      "source_image_sha256": "f528d5222a182b739e27131115cda541e9e5a216780dfe08733d7531ec9610f2",
+      "source_image": "R:\\SKN34\\SKN34-Final-Project\\ml\\data\\028.한국인 피부상태 측정 데이터\\3.개방데이터\\1.데이터\\Training\\01.원천데이터\\TS\\3. 스마트폰\\0427\\0427_03_L.jpg",
+      "source_label": "R:\\SKN34\\SKN34-Final-Project\\ml\\data\\028.한국인 피부상태 측정 데이터\\3.개방데이터\\1.데이터\\Training\\02.라벨링데이터\\TL\\3. 스마트폰\\0427\\0427_03_L_06.json"
+    },
+    {
+      "photo_filename": "0427_03_R.jpg",
+      "view": "R",
+      "facepart": 5,
+      "annotation_key": "l_cheek_pore",
+      "annotation_value": 5,
+      "record_id": "54510144de7447b47ff24750eac84cc3b466199149aac9d635a1e7dec945f150:pore",
+      "source_image_sha256": "2049255b7f60ea6a0e7a609254cc8c10aca31ab44449a27e4a34fee546f70462",
+      "source_image": "R:\\SKN34\\SKN34-Final-Project\\ml\\data\\028.한국인 피부상태 측정 데이터\\3.개방데이터\\1.데이터\\Training\\01.원천데이터\\TS\\3. 스마트폰\\0427\\0427_03_R.jpg",
+      "source_label": "R:\\SKN34\\SKN34-Final-Project\\ml\\data\\028.한국인 피부상태 측정 데이터\\3.개방데이터\\1.데이터\\Training\\02.라벨링데이터\\TL\\3. 스마트폰\\0427\\0427_03_R_05.json"
+    },
+    {
+      "photo_filename": "0427_03_R.jpg",
+      "view": "R",
+      "facepart": 6,
+      "annotation_key": "r_cheek_pore",
+      "annotation_value": 5,
+      "record_id": "81e1c5ff442bae11c80d613c57c515de6c8c041f8b3dc821792124f414c1e9fc:pore",
+      "source_image_sha256": "2049255b7f60ea6a0e7a609254cc8c10aca31ab44449a27e4a34fee546f70462",
+      "source_image": "R:\\SKN34\\SKN34-Final-Project\\ml\\data\\028.한국인 피부상태 측정 데이터\\3.개방데이터\\1.데이터\\Training\\01.원천데이터\\TS\\3. 스마트폰\\0427\\0427_03_R.jpg",
+      "source_label": "R:\\SKN34\\SKN34-Final-Project\\ml\\data\\028.한국인 피부상태 측정 데이터\\3.개방데이터\\1.데이터\\Training\\02.라벨링데이터\\TL\\3. 스마트폰\\0427\\0427_03_R_06.json"
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+[data]
+root = "data/Classification/Classification"
+output = "runs/acne04-wce-sam-seed-42/audit"
+seed = 42
+folds = 5
+validation_folds = 6
+phash_distance = 6
+
+[train]
+output = "runs/acne-mobilenet-comparison-20261030/severity"
+seed = 42
+device_uuid = "GPU-9ed09563-0d58-cdc7-f6bc-b2c84d8da0e3"
+batch_size = 32
+max_epochs = 120
+early_stopping_patience = 12
+num_workers = 4
+precision = "fp32"
+optimizer = "sgd"
+learning_rate = 0.001
+momentum = 0.9
+weight_decay = 0.0005
+lr_milestones = [30, 60, 90]
+lr_gamma = 0.5
+batch_norm_frozen = true
+selected_fold = 0
+
+[loss]
+name = "label_distribution_learning"
+grade_bins = 4
+count_bins = 65
+gaussian_sigma = 3.0
+count_loss_weight = 0.6
+epsilon = 0.0001
