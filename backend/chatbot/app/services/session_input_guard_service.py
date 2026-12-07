@@ -276,6 +276,19 @@ class SessionInputGuardAdapter:
                     catalog_selection = None
                 facts = source.guard_facts()
                 payload = {"source": source.snapshot_fingerprint, **policy}
+                pending = state.pending_clarification if state else None
+                if (
+                    pending is not None
+                    and pending.missing_slot == "shade"
+                    and self._request.clarification_id == pending.id
+                    and pending.expires_at > int(time.time())
+                    and pending.result_set_id == state.result_set_id
+                    and pending.product_id is not None
+                    and pending.product_id == state.context.selected_product_id
+                    and (screen is None or screen.product_id in {None, pending.product_id})
+                ):
+                    facts["verifiedPendingShadeQuestion"] = True
+                    payload["verifiedPendingShadeQuestion"] = True
                 if catalog_selection is not None:
                     name = (
                         "catalogScreenProductVerified"
@@ -349,6 +362,24 @@ class SessionInputGuardAdapter:
                         )
                     selected = self._request.style_context
                     previous = style_state.context
+                    candidates = style_state.candidates or ()
+                    if (
+                        self._request.request_type == "style_consultation"
+                        and selected is not None
+                        and previous is None
+                        and len(candidates) == 1
+                        and (selected.kind, selected.look_id)
+                        == (candidates[0].kind, candidates[0].look_id)
+                        and selected.recipe_id is None
+                        and selected.recipe_version is None
+                        and selected.current_step == 0
+                        and not self._request.style_search
+                        and not self._request.style_compare
+                        and not self._request.guard_safety_only
+                        and self._request.ar_context is None
+                        and self._request.screen_context is None
+                    ):
+                        style_state = style_state.model_copy(update={"context": selected})
                     if (
                         self._request.request_type == "style_consultation"
                         and selected is not None
@@ -404,7 +435,42 @@ class SessionInputGuardAdapter:
                                 }
                             )
                         history_messages.extend(pair)
-                    normal_history = tuple(history_messages)
+                    bounded_history = []
+                    characters = 0
+                    for index in range(len(history_messages) - 2, -1, -2):
+                        pair = history_messages[index : index + 2]
+                        size = sum(len(message.text) for message in pair)
+                        if len(bounded_history) + 2 > 8 or characters + size > 8000:
+                            break
+                        bounded_history[0:0] = pair
+                        characters += size
+                    normal_history = tuple(bounded_history)
+                    if state is not None and self._request.recent_messages:
+                        latest_domain = next(
+                            (
+                                cache
+                                for cache in normal_caches
+                                if cache.binding.request_id == state.last_request_id
+                            ),
+                            None,
+                        )
+                        if latest_domain is not None and not any(
+                            message.role == "user" and message.text == latest_domain.user_text
+                            for message in self._request.recent_messages
+                        ):
+                            normal_history = ()
+                    pending_shade = facts.get("verifiedPendingShadeQuestion") is True
+                    if (
+                        not normal_history
+                        and not self._inspection_only
+                        and state is not None
+                        and self._request.recent_messages
+                    ):
+                        normal_history = await self._guard_repo.normal_domain_history(
+                            scope, state, self._request.recent_messages, pending_shade=pending_shade
+                        )
+                        if normal_history:
+                            payload["verifiedDomainHistoryRequest"] = str(state.last_request_id)
                     if self._request.ar_context is not None:
                         if self._request.ar_source is not None:
                             # Admission facts may outlive the AR report; execution must recheck it.
@@ -739,6 +805,14 @@ class SessionInputGuardAdapter:
                 "후속 Catalog 조회, AR 상태, 인증, 현재 위험, 안전 상태 해제 및 실행 권한은 "
                 "별도 검증의 대상이다.\n"
             )
+        if session.get("verifiedPendingShadeQuestion") is True:
+            selection_scope += (
+                "서버가 현재 요청과 이전의 호수 추가 확인 질문이 같은 상품에 연결된 것을 확인했다. "
+                "현재 발화가 호수명 답변이라면 뷰티 상담 범위이며 "
+                "이전 상품을 다시 밝힐 필요가 없다. "
+                "별개 질문은 기존 질문에 대한 답으로 해석하지 않는다. "
+                "실제 호수와 성분은 후속 조회에서 확인한다.\n"
+            )
         style_state = session.get("styleState") or {}
         restored_style = session.get("styleStateSource") == "SERVER_NORMAL_RESPONSE" and bool(
             (style_state.get("context") or {}).get("lookId")
@@ -866,6 +940,12 @@ class SessionInputGuardAdapter:
             references=current.references,
             safety_json=current.safety_json,
             caution_contract_supported=current.caution_supported,
+            allow_ordinary_context_deferral=(
+                self._request.request_type in {"chat", "beauty_consultation", "style_consultation"}
+                and self._request.ar_context is None
+                and self._request.ar_source is None
+                and not self._request.guard_safety_only
+            ),
         )
 
     @property

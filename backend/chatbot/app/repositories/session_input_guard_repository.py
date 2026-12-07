@@ -16,7 +16,13 @@ from uuid import UUID, uuid4
 from redis.exceptions import RedisError, WatchError
 
 from app.core.errors import ApiError
-from app.schemas.chat import ArAckRequest, ArControlProposal, ChatResponse, ChatSessionState
+from app.schemas.chat import (
+    ArAckRequest,
+    ArControlProposal,
+    ChatResponse,
+    ChatSessionState,
+    RecentChatMessage,
+)
 from app.schemas.input_guard import parse_guard_receipt, safety_state_fingerprint
 from app.schemas.input_guard_ar_source import (
     AR_SELECTION_ZONES,
@@ -318,14 +324,27 @@ class SessionInputGuardRepository:
         result = record.normal_result
         if (
             record.phase != "NORMAL"
-            or not isinstance(result, SessionGuardStandaloneResult)
+            or not isinstance(result, (SessionGuardStandaloneResult, SessionGuardNormalResult))
+            or result.execution is None
             or record.binding != cache.binding
             or record.binding.owner_id != scope.owner_id
             or record.binding.scope_id != scope.session_id
             or record.binding.request_id != request_id
             or record.completed_version > scope.version
             or record.expires_at <= int(time.time())
-            or result.response_fingerprint != self._cache_fingerprint(cache)
+            or result.response_fingerprint
+            != (
+                self._cache_fingerprint(cache)
+                if isinstance(result, SessionGuardStandaloneResult)
+                else sha256(
+                    json.dumps(
+                        cache.response.model_dump(mode="json"),
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        allow_nan=False,
+                    ).encode()
+                ).hexdigest()
+            )
             or result.execution.input_text_fingerprint
             != sha256(cache.user_text.encode()).hexdigest()
         ):
@@ -336,17 +355,103 @@ class SessionInputGuardRepository:
 
     async def normal_history(self, scope):
         try:
-            return tuple(
-                [
-                    await self._cached_normal(self.client, scope, request_id)
-                    for request_id in scope.response_sources
-                ]
-            )
+            history = []
+            for request_id in scope.response_sources:
+                request = await self.client.get(self.request_key(scope.owner_id, request_id))
+                cached = await self.client.get(self.response_key(scope.owner_id, request_id))
+                if request is None and cached is None:
+                    history.clear()
+                    continue
+                history.append(await self._cached_normal(self.client, scope, request_id))
+            return tuple(history)
         except (RedisError, OSError, ValueError, TypeError) as exc:
             raise ApiError(
                 503,
                 "Guard normal source unavailable",
                 "guard_storage_unavailable",
+            ) from exc
+
+    async def normal_domain_history(self, scope, state, recent_messages, *, pending_shade):
+        """Recover the last domain turn without treating the client transcript as authority."""
+        pending = state.pending_clarification
+        now = int(time.time())
+        if (
+            state.expires_at <= now
+            or state.owner != scope.owner_id
+            or state.conversation_id is not None
+            or state.memory_epoch is not None
+            or state.memory_generation is not None
+            or state.last_response.get("applied_memories")
+            or state.last_response.get("appliedMemories")
+            or state.last_response.get("memory_proposal")
+            or state.last_response.get("memoryProposal")
+        ):
+            return ()
+        if pending_shade and (
+            pending is None
+            or pending.missing_slot != "shade"
+            or pending.created_request_id != state.last_request_id
+            or pending.created_state_version != state.state_version
+            or pending.expires_at <= now
+            or pending.result_set_id != state.result_set_id
+            or pending.product_id is None
+            or pending.product_id != state.context.selected_product_id
+        ):
+            return ()
+        try:
+            raw = await self.client.get(self.request_key(scope.owner_id, state.last_request_id))
+            if raw is None:
+                return ()
+            record = SessionGuardRequest.model_validate_json(raw)
+            bound, result = record.binding, record.normal_result
+            if (
+                record.phase != "NORMAL"
+                or not isinstance(result, SessionGuardNormalResult)
+                or result.execution is None
+                or result.action != "ALLOW"
+                or bound.owner_id != scope.owner_id
+                or bound.scope_id != scope.session_id
+                or bound.request_id != state.last_request_id
+                or bound.input_fingerprint != state.last_fingerprint
+                or result.execution.binding != bound
+                or record.completed_version > scope.version
+                or record.expires_at <= now
+                or result.domain_session_id != state.session_id
+                or result.domain_state_version != state.state_version
+                or result.domain_token_hash != state.token_hash
+            ):
+                return ()
+            response_hash = sha256(
+                json.dumps(
+                    state.last_response, sort_keys=True, separators=(",", ":"), allow_nan=False
+                ).encode()
+            ).hexdigest()
+            if not hmac.compare_digest(response_hash, result.response_fingerprint):
+                return ()
+            question = next(
+                (
+                    item.text
+                    for item in recent_messages
+                    if item.role == "user"
+                    and hmac.compare_digest(
+                        sha256(item.text.encode()).hexdigest(),
+                        result.execution.input_text_fingerprint,
+                    )
+                ),
+                None,
+            )
+            answer = state.last_response.get("answer")
+            if question is None or not isinstance(answer, str) or not 1 <= len(answer) <= 2000:
+                return ()
+            return (
+                RecentChatMessage(id=f"{bound.request_id}:user", role="user", text=question),
+                RecentChatMessage(
+                    id=f"{bound.request_id}:assistant", role="assistant", text=answer
+                ),
+            )
+        except (RedisError, OSError, ValueError, TypeError) as exc:
+            raise ApiError(
+                503, "Guard normal source unavailable", "guard_storage_unavailable"
             ) from exc
 
     async def ar_feedback_source(self, owner, body):
@@ -916,7 +1021,7 @@ class SessionInputGuardRepository:
         self._available()
         if deadline_failure and domain is not None:
             raise ValueError("Deadline cleanup cannot write domain state")
-        if cache is not None and (domain is not None or deadline_failure):
+        if cache is not None and deadline_failure:
             raise ValueError("Ambiguous normal cache completion")
         if reservation.replay:
             raise _conflict()
@@ -963,12 +1068,20 @@ class SessionInputGuardRepository:
                 if pending_keys:
                     await pipe.watch(*pending_keys)
                     await self._validate_pending_sources(pipe, scope)
+                live_sources = []
                 for source_id in scope.response_sources:
                     await pipe.watch(
                         self.request_key(scope.owner_id, source_id),
                         self.response_key(scope.owner_id, source_id),
                     )
+                    source_request = await pipe.get(self.request_key(scope.owner_id, source_id))
+                    source_cache = await pipe.get(self.response_key(scope.owner_id, source_id))
+                    if source_request is None and source_cache is None:
+                        live_sources.clear()
+                        continue
                     await self._cached_normal(pipe, scope, source_id)
+                    live_sources.append(source_id)
+                scope.response_sources = tuple(live_sources)
                 now = int(time.time())
                 self._authorized(scope, ref, binding.owner_id, now)
                 if (
@@ -1269,6 +1382,7 @@ class SessionInputGuardRepository:
         contract_version,
         safety_mutation=None,
         execution=None,
+        history_text=None,
     ):
         """Commit one existing beauty snapshot and its raw-free Guard result in one EXEC."""
         bound = reservation.request.binding
@@ -1305,6 +1419,27 @@ class SessionInputGuardRepository:
         ):
             raise ValueError("Normal semantic source or safety mutation mismatch")
 
+        history = None
+        if (
+            action == "ALLOW"
+            and execution is not None
+            and isinstance(history_text, str)
+            and 0 < len(history_text) <= 1000
+            and state.memory_epoch is None
+            and state.memory_generation is None
+            and not (state.native_product_read and state.native_product_read.requires_memory)
+        ):
+            response = ChatResponse.model_validate(state.last_response)
+            if (
+                not response.applied_memories
+                and response.memory_proposal is None
+                and 0 < len(response.answer) <= 2000
+                and execution.input_text_fingerprint == sha256(history_text.encode()).hexdigest()
+            ):
+                history = SessionGuardCachedResponse(
+                    binding=bound, user_text=history_text, response=response
+                )
+
         def change(scope, record, now):
             record.validate_dispatch_completion(execution)
             if pending_support(scope.safety):
@@ -1326,6 +1461,9 @@ class SessionInputGuardRepository:
                 scope.safety = mutation.apply(scope.safety, datetime.fromtimestamp(now, UTC))
                 scope.source_kinds = session_safety_sources(scope.safety)
             record.phase, record.normal_result = "NORMAL", result
+            scope.response_sources = (
+                (*scope.response_sources, bound.request_id)[-4:] if history is not None else ()
+            )
             record.completed_version = scope.version + 1
             scope.version += 1
             scope.active_request_id = None
@@ -1335,6 +1473,9 @@ class SessionInputGuardRepository:
             reservation,
             change,
             domain=(domain_repo, state, expected_version),
+            cache=(self.response_key(bound.owner_id, bound.request_id), history.model_dump_json())
+            if history is not None
+            else None,
             allow_replacement=action == "ALLOW",
         )
 

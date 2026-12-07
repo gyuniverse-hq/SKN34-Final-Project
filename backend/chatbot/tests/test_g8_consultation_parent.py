@@ -406,6 +406,32 @@ def test_multiple_scopes_do_not_overwrite_ownership_question_or_become_unfinishe
     assert p.question.need_id == "lip-1" and p.question.ownership_scope == "option"
 
 
+@pytest.mark.parametrize(
+    "locale,expected",
+    [
+        ("ko", "요청을 나누어 다시 물어봐 주세요"),
+        ("en", "Please ask for each separately"),
+        ("ja", "分けて質問してください"),
+        ("zh", "请分别提问"),
+    ],
+)
+def test_multiple_scopes_without_selection_explain_the_limit_in_the_requested_language(
+    locale, expected
+):
+    results = {"task-a": scoped_display_result("토너"), "task-b": scoped_display_result("크림")}
+    state = ConsultationParent(
+        tasks=[
+            ParentTask(
+                task_id=tid, goal="product", objective=result.answer, version=1, status="completed"
+            )
+            for tid, result in results.items()
+        ]
+    )
+    response = parent.combine_id_results(state, results, locale=locale, selection_available=False)
+    assert expected in response.answer
+    assert "어느 요청의 결과부터 볼까요?" not in response.answer
+
+
 @pytest.mark.anyio
 async def test_selected_look_app_request_enters_parent_and_preserves_budget():
     from tests.test_g8_owned_look import KoreanScopeCatalog, scope_request
@@ -1460,6 +1486,34 @@ def test_identical_preservation_acknowledgements_do_not_repeat_or_merge_task_sta
     assert r.answer.count("앞서 안내한 설명은 그대로 유지했어요.") == 1
     assert [t.task_id for t in p.tasks] == ["task-0", "task-1"]
     assert all(x.answer == "원래 설명" for x in results.values())
+
+
+def test_identical_style_clarifications_are_shown_once_without_merging_tasks():
+    message = "요청한 항목별 후보를 구분하지 못했어요. 항목을 나눠 다시 물어봐 주세요."
+    tasks = [
+        ParentTask(task_id=f"task-{index}", goal="style", version=1, status="completed")
+        for index in range(2)
+    ]
+    parent_state = ConsultationParent(tasks=tasks)
+    results = {task.task_id: ChatResponse(answer=message, products=[]) for task in tasks}
+    response = parent.combine_id_results(parent_state, results)
+    assert response.answer == message
+    assert [task.task_id for task in parent_state.tasks] == ["task-0", "task-1"]
+    assert all(result.answer == message for result in results.values())
+
+
+def test_distinct_style_clarifications_remain_separate():
+    tasks = [
+        ParentTask(task_id=f"task-{index}", goal="style", version=1, status="completed")
+        for index in range(2)
+    ]
+    parent_state = ConsultationParent(tasks=tasks)
+    results = {
+        "task-0": ChatResponse(answer="눈화장 후보를 확인하지 못했어요.", products=[]),
+        "task-1": ChatResponse(answer="립 후보를 확인하지 못했어요.", products=[]),
+    }
+    response = parent.combine_id_results(parent_state, results)
+    assert response.answer == "눈화장 후보를 확인하지 못했어요.\n\n립 후보를 확인하지 못했어요."
 
 
 @pytest.mark.anyio

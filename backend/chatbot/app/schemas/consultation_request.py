@@ -425,9 +425,26 @@ class RequestEnvelope:
     state: CanonicalRequestState
 
 
+class DeviceReportRequest(RequestModel):
+    kind: Literal["skin_type"]
+    quote: Text
+
+
+class ReferenceCountHint(RequestModel):
+    count: Annotated[int, Field(strict=True, ge=1, le=3)]
+    quote: Text
+
+
+class RecommendationReasonRequest(RequestModel):
+    quote: Text
+
+
 class SemanticProposal(RequestModel):
     mode: Literal["direct", "tasks"]
     answer: Text | None = None
+    device_report: DeviceReportRequest | None = None
+    recommendation_reason: RecommendationReasonRequest | None = None
+    reference_count: ReferenceCountHint | None = None
     plan_id: UUID | None = None
     version: Revision | None = None
     product_set_size: int | None = Field(default=None, strict=True, ge=2, le=5)
@@ -438,6 +455,12 @@ class SemanticProposal(RequestModel):
 
     @model_validator(mode="after")
     def exclusive_mode(self) -> Self:
+        if self.device_report is not None and self.mode != "direct":
+            raise ValueError("Device report is available only for a direct response")
+        if self.recommendation_reason is not None and (
+            self.mode != "direct" or self.device_report is not None
+        ):
+            raise ValueError("Recommendation reason requires an independent direct response")
         if self.detail_shade_family is not None and (
             self.mode != "tasks"
             or self.product_set_size is not None
@@ -505,6 +528,8 @@ class ValidatedRequestDecision(RequestModel):
     plan_id: UUID | None = None
     version: Revision | None = None
     answer: Text | None = None
+    device_report: Literal["skin_type"] | None = None
+    recommendation_reason: bool = False
     new_tasks: tuple[ValidatedTaskSpec, ...] = ()
     changes: tuple[NormalizedTaskChange, ...] = ()
     question_changes: tuple[QuestionChange, ...] = ()

@@ -3,11 +3,14 @@
 import copy
 import unittest
 from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest import mock
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
 
 from app.clients.input_guard_client import parse_decisions
+from app.schemas.chat import ChatRequest
 from app.schemas.input_guard import (
     QUESTION_NAMES,
     GuardQuestionResult,
@@ -33,6 +36,36 @@ from tests.test_input_guard_client import decisions_body, questions
 
 REQUEST = UUID("00000000-0000-4000-8000-000000000001")
 SCOPE = UUID("00000000-0000-4000-8000-000000000002")
+
+
+class GuardedClarificationRequestTests(unittest.TestCase):
+    def test_only_guarded_g8_chat_preserves_clarification_when_legacy_routing_is_off(self):
+        clarification = uuid4()
+        body = {
+            "message": "레이다운",
+            "locale": "ko",
+            "requestType": "beauty_consultation",
+            "requestId": str(REQUEST),
+            "clarificationId": str(clarification),
+        }
+        with mock.patch(
+            "app.schemas.chat.get_settings",
+            return_value=SimpleNamespace(g1_supervisor_enabled=False, g8_enabled=True),
+        ):
+            guarded = ChatRequest.model_validate(
+                {
+                    **body,
+                    "guardContext": {
+                        "sessionId": str(SCOPE),
+                        "sessionToken": "x" * 32,
+                        "version": 0,
+                        "expiresAt": 2_000_000_000,
+                    },
+                }
+            )
+            unguarded = ChatRequest.model_validate(body)
+        self.assertEqual(guarded.clarification_id, clarification)
+        self.assertIsNone(unguarded.clarification_id)
 
 
 def receipt_data():

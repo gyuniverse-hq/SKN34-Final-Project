@@ -38,6 +38,9 @@ CAUTION_NOTICE = (
     "일반적인 화장품 정보와 주의사항이며 개인별 안전성이나 치료 효과를 보장하지 않아요. "
     "개인별 판단이 필요하면 의료 전문가에게 확인해 주세요."
 )
+CAUTION_CATALOG_NOTE = (
+    "\n\n아래 상품은 카탈로그 검색 조건을 확인한 후보예요. 피부에 맞는지는 확인되지 않았어요."
+)
 
 
 @dataclass(frozen=True)
@@ -113,7 +116,7 @@ def caution_fingerprint(text):
 def caution_knowledge_fingerprint(knowledge, *, version=2):
     if version == 1:
         return caution_fingerprint(knowledge.model_dump_json())
-    if version != 2:
+    if version not in {2, 3}:
         raise ValueError("Unsupported caution evidence version")
     return caution_fingerprint(
         json.dumps(

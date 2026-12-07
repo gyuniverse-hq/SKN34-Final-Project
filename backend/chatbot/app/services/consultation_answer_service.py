@@ -63,7 +63,18 @@ def render_product_set(response, tasks, results, locale):
         result = accepted.result
         payload = result.payload
         eligible = {ref.product_id for ref in result.display.eligible} - shown
-        selected = next((p for p in payload.products if p.id in eligible), None)
+        requested_category = next(
+            (c.value for c in task.effective_conditions if c.field == "category"), None
+        )
+        selected = next(
+            (
+                p
+                for p in payload.products
+                if p.id in eligible
+                and (requested_category is None or p.category == requested_category)
+            ),
+            None,
+        )
         if selected is None:
             continue
         products.append(selected)

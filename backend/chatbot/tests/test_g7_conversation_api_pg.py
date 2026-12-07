@@ -1090,7 +1090,9 @@ def test_guarded_persistent_api_excludes_terminal_turn_and_resumes(
         client.portal.call(guard_client.aclose)
 
 
-@pytest.mark.parametrize("state_case", ["valid", "future", "other_turn", "memory_revoked"])
+@pytest.mark.parametrize(
+    "state_case", ["valid", "future", "other_turn", "memory_revoked", "empty_cards", "wrong_cards"]
+)
 def test_persistent_guard_qualifies_only_a_live_stored_product_list(api, state_case):
     import asyncio
     from datetime import UTC, datetime, timedelta
@@ -1114,6 +1116,11 @@ def test_persistent_guard_qualifies_only_a_live_stored_product_list(api, state_c
             }
         )
         stored = raw_context(state.model_copy(update={"reference_results": (snapshot,)}))
+        display_products = [{"id": "p1"}, {"id": "p2"}]
+        if state_case == "empty_cards":
+            display_products = []
+        elif state_case == "wrong_cards":
+            display_products = [{"id": "p1"}, {"id": "other"}]
         lease = datetime.now(UTC) + timedelta(seconds=45)
         async with sessions.begin() as session:
             repo = ConversationRepository(session)
@@ -1129,7 +1136,7 @@ def test_persistent_guard_qualifies_only_a_live_stored_product_list(api, state_c
                 stored,
                 "토너 추천해 줘",
                 "토너 A와 B를 추천해요.",
-                {"products": []},
+                {"products": display_products},
             )
         async with sessions.begin() as session:
             if state_case == "memory_revoked":

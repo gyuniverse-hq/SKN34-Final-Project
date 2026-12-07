@@ -14,12 +14,14 @@ from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from uuid import uuid4
 
+from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import get_settings
 from app.core.errors import ApiError
 from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.memory_repository import MemoryRepository, normal_turn_source_valid
+from app.schemas.catalog import OptionSearchResponse
 from app.schemas.chat import ChatRequest, RecentChatMessage
 from app.schemas.consultation_state import MemoryFence, StoredConversationContextV2
 from app.schemas.input_guard import (
@@ -108,21 +110,21 @@ def _matches_restored_screen(screen, prepared):
     return bool(screen.product_id or screen.look_id or screen.style_id)
 
 
-async def _verified_legacy_product_list_size(repo, room, owner, context, messages, eligible):
+async def _verified_legacy_product_display(repo, room, owner, context, messages, eligible):
     if context.product is None or not context.product.historical_candidate_refs:
-        return 0
+        return None
     latest = next((row for row in reversed(messages) if row.role == "assistant"), None)
     if latest is None or latest.request_id is None or str(latest.id) not in eligible:
-        return 0
+        return None
     products = (latest.display_payload or {}).get("products")
     if not isinstance(products, list) or not products:
-        return 0
+        return None
     ids = [product.get("id") for product in products if isinstance(product, dict)]
     if len(ids) != len(products) or not all(isinstance(pid, str) and pid for pid in ids):
-        return 0
+        return None
     historical = context.product.historical_candidate_refs
     if len(ids) != len(set(ids)) or not set(ids).issubset(historical):
-        return 0
+        return None
     turn = await repo.get_turn(owner.owner_id, latest.request_id)
     if (
         turn is None
@@ -135,8 +137,54 @@ async def _verified_legacy_product_list_size(repo, room, owner, context, message
             owner.owner_id, room.id, turn.committed_version
         )
     ):
-        return 0
-    return len(ids)
+        return None
+    return latest
+
+
+async def _verified_legacy_product_list_size(repo, room, owner, context, messages, eligible):
+    display = await _verified_legacy_product_display(repo, room, owner, context, messages, eligible)
+    return len(display.display_payload["products"]) if display else 0
+
+
+@dataclass(frozen=True)
+class LegacyRecommendationEvidence:
+    owner_id: str
+    conversation_id: object
+    request_id: object
+    search_json: str
+
+
+async def verified_legacy_recommendation_evidence(
+    repo, room, owner, raw_context, messages, eligible, request_id
+):
+    context = read_internal_context(raw_context)
+    if context.schema_version != 1:
+        return None
+    display = await _verified_legacy_product_display(repo, room, owner, context, messages, eligible)
+    if display is None:
+        return None
+    try:
+        search = OptionSearchResponse.model_validate(display.display_payload.get("optionSearch"))
+    except (ValidationError, ValueError, TypeError):
+        return None
+    order = {
+        product["id"]: index for index, product in enumerate(display.display_payload["products"])
+    }
+    items = [item for item in search.items if item.product_id in order and item.group != "EXCLUDED"]
+    identities = [(item.product_id, item.option_id, item.shade_id) for item in items]
+    if not items or len(identities) != len(set(identities)):
+        return None
+    items.sort(key=lambda item: order[item.product_id])
+    search = search.model_copy(
+        update={
+            "items": items,
+            "products": [product for product in search.products if product.id in order],
+        },
+        deep=True,
+    )
+    return LegacyRecommendationEvidence(
+        owner.owner_id, room.id, request_id, search.model_dump_json(by_alias=True)
+    )
 
 
 async def _verified_product_list_size(repo, room, owner, raw_context, versions, messages, history):
@@ -149,8 +197,21 @@ async def _verified_product_list_size(repo, room, owner, raw_context, versions, 
         return await _verified_legacy_product_list_size(
             repo, room, owner, context, messages, eligible
         )
+    source = await _verified_v2_product_display(
+        repo, room, owner, raw_context, versions, messages, eligible
+    )
+    return len(source[0].entities) if source else 0
+
+
+async def _verified_v2_product_display(
+    repo, room, owner, raw_context, versions, messages, eligible
+):
+    """Return only the displayed row bound to the current, eligible product snapshot."""
+    context = read_internal_context(raw_context)
+    if context.schema_version != 2:
+        return None
     if not context.active_reference_snapshot_id:
-        return 0
+        return None
     restored = read_compatible_state(
         raw_context,
         conversation_version=room.conversation_version,
@@ -158,7 +219,7 @@ async def _verified_product_list_size(repo, room, owner, raw_context, versions, 
     )
     context = restored.context
     if not isinstance(context, StoredConversationContextV2) or restored.request_state is None:
-        return 0
+        return None
     snapshot = next(
         (
             item
@@ -170,24 +231,67 @@ async def _verified_product_list_size(repo, room, owner, raw_context, versions, 
         None,
     )
     if snapshot is None:
-        return 0
+        return None
     sources = {
-        row.request_id: row.id
+        row.request_id: row
         for row in reversed(messages)
         if row.role == "assistant" and row.request_id is not None and str(row.id) in eligible
     }
-    for request_id, response_id in sources.items():
+    expected_ids = [entity.product_id for entity in snapshot.entities]
+    for request_id, response in sources.items():
+        products = (response.display_payload or {}).get("products")
+        if (
+            not isinstance(products, list)
+            or [product.get("id") if isinstance(product, dict) else None for product in products]
+            != expected_ids
+        ):
+            continue
         turn = await repo.get_turn(owner.owner_id, request_id)
         if (
             turn is not None
             and turn.conversation_id == room.id
-            and turn.status == "COMMITTED"
+            and normal_turn_source_valid(turn)
             and turn.turn_id == snapshot.source_turn_id
             and turn.committed_version == snapshot.origin_conversation_version
-            and turn.response_message_id == response_id
+            and turn.response_message_id == response.id
         ):
-            return len(snapshot.entities)
-    return 0
+            return snapshot, response
+    return None
+
+
+async def _verified_v2_recommendation_evidence(
+    repo, room, owner, raw_context, versions, messages, eligible
+):
+    """Read only validated option checks belonging to the verified displayed products."""
+    source = await _verified_v2_product_display(
+        repo, room, owner, raw_context, versions, messages, eligible
+    )
+    if source is None:
+        return None
+    snapshot, response = source
+    payload = (response.display_payload or {}).get("optionSearch")
+    if not isinstance(payload, dict):
+        return None
+    try:
+        search = OptionSearchResponse.model_validate(payload)
+    except (ValidationError, ValueError, TypeError):
+        return None
+    order = {entity.product_id: index for index, entity in enumerate(snapshot.entities)}
+    visible = set(order)
+    items = [
+        item for item in search.items if item.product_id in visible and item.group != "EXCLUDED"
+    ]
+    identities = [(item.product_id, item.option_id, item.shade_id) for item in items]
+    if not items or len(identities) != len(set(identities)):
+        return None
+    items.sort(key=lambda item: order[item.product_id])
+    return search.model_copy(
+        update={
+            "items": items,
+            "products": [product for product in search.products if product.id in visible],
+        },
+        deep=True,
+    )
 
 
 class PersistentInputGuardAdapter:
@@ -559,6 +663,12 @@ class PersistentInputGuardAdapter:
             binding=controls.binding,
             references=self._baseline.references,
             safety_json=controls.safety_state_json,
+            allow_ordinary_context_deferral=(
+                self._request.request_type in {"chat", "beauty_consultation", "style_consultation"}
+                and self._request.ar_context is None
+                and self._request.ar_source is None
+                and not self._request.guard_safety_only
+            ),
             caution_contract_supported=(
                 self._baseline.caution_supported
                 and not self._inspection_only

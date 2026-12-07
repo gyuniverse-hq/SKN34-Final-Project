@@ -541,6 +541,211 @@ def raw_context(context):
     return context.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "valid",
+        "wrong_products",
+        "wrong_order",
+        "missing_products",
+        "invalid_guard",
+        "wrong_version",
+        "missing_history",
+        "wrong_turn",
+    ],
+)
+def test_guard_v2_list_requires_the_committed_display_and_valid_source(case):
+    from unittest.mock import AsyncMock
+
+    from app.services.persistent_input_guard_service import (
+        _verified_product_list_size,
+        _verified_v2_product_display,
+    )
+
+    context = v2_context(results=True)
+    raw = raw_context(context)
+    snapshot = context.reference_results[0]
+    room_id, message_id, request_id = uuid4(), uuid4(), uuid4()
+    room = SimpleNamespace(id=room_id, context_json=raw, conversation_version=5)
+    owner = SimpleNamespace(owner_id="owner", revocation_epoch=0)
+    message = SimpleNamespace(
+        id=message_id,
+        request_id=request_id,
+        role="assistant",
+        display_payload={
+            "products": [{"id": "p1"}, {"id": "p2"}],
+            "optionSearch": {
+                "items": [
+                    {
+                        "productId": "p1",
+                        "group": "ELIGIBLE",
+                        "checks": [{"condition": "price", "verdict": "MATCH"}],
+                    },
+                ]
+            },
+        },
+    )
+    turn = SimpleNamespace(
+        operation="chat",
+        status="COMMITTED",
+        guard_contract_version=0,
+        result_payload=None,
+        conversation_id=room_id,
+        turn_id=snapshot.source_turn_id,
+        committed_version=snapshot.origin_conversation_version,
+        response_message_id=message_id,
+    )
+    if case == "wrong_products":
+        message.display_payload["products"][1]["id"] = "another"
+    elif case == "wrong_order":
+        message.display_payload["products"].reverse()
+    elif case == "missing_products":
+        message.display_payload = {}
+    elif case == "invalid_guard":
+        turn.guard_contract_version = 4
+    elif case == "wrong_version":
+        turn.committed_version += 1
+    elif case == "wrong_turn":
+        turn.turn_id = uuid4()
+    history = [] if case == "missing_history" else [SimpleNamespace(id=str(message_id))]
+    repo = SimpleNamespace(get_turn=AsyncMock(return_value=turn))
+    size = asyncio.run(_verified_product_list_size(repo, room, owner, raw, {}, [message], history))
+    assert size == (2 if case == "valid" else 0)
+    source = asyncio.run(
+        _verified_v2_product_display(
+            repo, room, owner, raw, {}, [message], {item.id for item in history}
+        )
+    )
+    if case == "valid":
+        assert source == (snapshot, message)
+        assert source[1].display_payload["optionSearch"]["items"][0]["productId"] == "p1"
+    else:
+        assert source is None
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "valid",
+        "out_of_order",
+        "no_visible_items",
+        "duplicate",
+        "invalid_group",
+        "missing",
+        "display_mismatch",
+        "invalid_guard",
+    ],
+)
+def test_guard_v2_recommendation_evidence_is_filtered_and_validated(case):
+    from unittest.mock import AsyncMock
+
+    from app.services.persistent_input_guard_service import _verified_v2_recommendation_evidence
+    from tests.test_unified_app_wiring import synthetic_shopping_result
+
+    context = v2_context(results=True)
+    raw = raw_context(context)
+    snapshot = context.reference_results[0]
+    room_id, message_id, request_id = uuid4(), uuid4(), uuid4()
+    room = SimpleNamespace(id=room_id, context_json=raw, conversation_version=5)
+    owner = SimpleNamespace(owner_id="owner", revocation_epoch=0)
+    search = synthetic_shopping_result(reference=True).model_dump(mode="json", by_alias=True)
+    item = search["items"][0]
+    item["productId"] = "p1"
+    item["price"]["sourceRef"] = "/api/products/p1"
+    next(check for check in item["checks"] if check["condition"] == "price")["sourceRef"] = (
+        "/api/products/p1"
+    )
+    excluded = deepcopy(item)
+    excluded["optionId"] = "excluded"
+    excluded["group"] = "EXCLUDED"
+    excluded["checks"][0]["verdict"] = "NOT_MATCH"
+    foreign = deepcopy(item)
+    foreign["productId"], foreign["optionId"] = "foreign", "foreign-option"
+    search["items"].extend([excluded, foreign])
+    if case == "out_of_order":
+        second = deepcopy(item)
+        second["productId"], second["optionId"] = "p2", "option-b"
+        second["price"]["sourceRef"] = "/api/products/p2"
+        next(check for check in second["checks"] if check["condition"] == "price")["sourceRef"] = (
+            "/api/products/p2"
+        )
+        search["items"].insert(0, second)
+    elif case == "no_visible_items":
+        search["items"] = [excluded, foreign]
+    elif case == "duplicate":
+        search["items"].append(deepcopy(item))
+    elif case == "invalid_group":
+        item["group"] = "ELIGIBLE"
+    display = {"products": [{"id": "p1"}, {"id": "p2"}], "optionSearch": search}
+    if case == "missing":
+        display.pop("optionSearch")
+    elif case == "display_mismatch":
+        display["products"].reverse()
+    message = SimpleNamespace(
+        id=message_id, request_id=request_id, role="assistant", display_payload=display
+    )
+    turn = SimpleNamespace(
+        operation="chat",
+        status="COMMITTED",
+        guard_contract_version=0,
+        result_payload=None,
+        conversation_id=room_id,
+        turn_id=snapshot.source_turn_id,
+        committed_version=snapshot.origin_conversation_version,
+        response_message_id=message_id,
+    )
+    if case == "invalid_guard":
+        turn.guard_contract_version = 4
+    repo = SimpleNamespace(get_turn=AsyncMock(return_value=turn))
+    evidence = asyncio.run(
+        _verified_v2_recommendation_evidence(
+            repo, room, owner, raw, {}, [message], {str(message_id)}
+        )
+    )
+    if case == "out_of_order":
+        assert [(row.product_id, row.option_id) for row in evidence.items] == [
+            ("p1", "option-a"),
+            ("p2", "option-b"),
+        ]
+    elif case == "valid":
+        assert [(row.product_id, row.option_id, row.group) for row in evidence.items] == [
+            ("p1", "option-a", "REFERENCE_ONLY")
+        ]
+        assert any(check.verdict == "UNKNOWN" for check in evidence.items[0].checks)
+    else:
+        assert evidence is None
+
+
+def test_request_local_recommendation_evidence_is_bound_and_tamper_checked():
+    from dataclasses import replace
+
+    from app.services.consultation_state_contract import bind_recommendation_evidence
+    from tests.test_unified_app_wiring import synthetic_shopping_result
+
+    req = ChatRequest(
+        message="왜 이 제품을 추천했어?",
+        request_id=uuid4(),
+        conversation_id=uuid4(),
+        expected_conversation_version=0,
+    )
+    req._g7_execution = SimpleNamespace(
+        owner_id="owner", conversation_id=req.conversation_id, request_id=req.request_id
+    )
+    source = bind_server_context({}, req, "owner", 0, MemoryFence(epoch=0))
+    bound = bind_recommendation_evidence(source, synthetic_shopping_result(reference=True))
+    validate_server_context(bound, req, "user:owner")
+    assert bound.recommendation_evidence_json is not None
+    assert "recommendation_evidence" not in str(req.model_dump())
+    assert source.recommendation_evidence_json is None
+    for forged in (
+        replace(bound, recommendation_evidence_json=bound.recommendation_evidence_json + " "),
+        replace(bound, recommendation_evidence_fingerprint=None),
+    ):
+        failure(
+            "stored_contract_scope_mismatch", validate_server_context, forged, req, "user:owner"
+        )
+
+
 def read(raw, *, version=5, fence=None):
     return read_compatible_state(
         raw, conversation_version=version, memory_fence=fence or MemoryFence(epoch=0)

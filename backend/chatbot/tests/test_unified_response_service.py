@@ -37,6 +37,44 @@ def anyio_backend():
     return "asyncio"
 
 
+@pytest.mark.parametrize(
+    "answer,rows,mentioned,ambiguous",
+    [
+        ("수페 크림을 확인했어요", [("a", "수페 크림"), ("b", "웰라쥬 크림")], {"a"}, set()),
+        (
+            "수페 크림 기획을 확인했어요",
+            [("a", "수페 크림"), ("b", "수페 크림 기획")],
+            {"b"},
+            set(),
+        ),
+        (
+            "수페 크림을 확인했어요",
+            [("a", "수페 크림"), ("b", "수페 크림")],
+            {"a", "b"},
+            {"a", "b"},
+        ),
+        ("여기 카드를 확인해 주세요", [("a", "수페 크림")], set(), set()),
+        ("Product AB is shown", [("a", "A"), ("b", "AB")], {"b"}, set()),
+        ("a " * 2999, [("a", "a"), ("b", "b")], {"a"}, set()),
+    ],
+)
+def test_reference_name_detection_keeps_distinct_catalog_identities(
+    answer, rows, mentioned, ambiguous
+):
+    from app.services.unified_response_service import _mentioned_product_ids
+
+    reads = [
+        {
+            "data": {
+                "reference_candidates": [
+                    {"productId": product_id, "name": name} for product_id, name in rows
+                ]
+            }
+        }
+    ]
+    assert _mentioned_product_ids(answer, reads) == (mentioned, ambiguous)
+
+
 @pytest.mark.parametrize("selection", ["valid", "unknown", "duplicate"])
 async def test_reference_projection_preserves_supported_quality_and_unknown_personal_fit(
     monkeypatch,
@@ -132,6 +170,541 @@ async def test_reference_projection_preserves_supported_quality_and_unknown_pers
         assert answer.consultation.status == "partial"
         assert captured["results"][0].result.display.eligible == ()
         assert response.products == []
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("verified_kind_and_price", ["a"]),
+        ("missing_kind", []),
+        ("wrong_kind", []),
+        ("over_budget", []),
+        ("floor_price_only", []),
+        ("quality_error", []),
+        ("matched_and_error_quality", []),
+        ("moisturizing_unknown", ["a"]),
+        ("moisturizing_error", []),
+        ("moisturizing_not_match", []),
+        ("matched_quality_without_kind", []),
+        ("fragrance_unknown", []),
+        ("products_withdrawn", []),
+        ("excluded", []),
+        ("different_product", []),
+    ],
+)
+async def test_unknown_quality_reference_requires_the_verified_kind_and_all_other_conditions(
+    case, expected
+):
+    from types import SimpleNamespace
+
+    from app.schemas.catalog import OptionCheck
+    from app.schemas.consultation_request import ProductReference
+    from app.services.unified_response_service import _reference_cards
+    from tests.test_unified_app_wiring import synthetic_shopping_result
+
+    search = synthetic_shopping_result(reference=True, base=True)
+    item = search.items[0]
+    if not case.startswith("moisturizing_"):
+        item.checks.append(
+            OptionCheck(
+                condition="quality:R1",
+                verdict=(
+                    "ERROR"
+                    if case == "quality_error"
+                    else "MATCH"
+                    if case == "matched_quality_without_kind"
+                    else "UNKNOWN"
+                ),
+                reason="quality_unverified",
+            )
+        )
+    if case == "matched_and_error_quality":
+        item.checks.append(
+            OptionCheck(condition="quality:R2", verdict="MATCH", reason="quality_verified")
+        )
+        item.checks.append(
+            OptionCheck(condition="quality:R3", verdict="ERROR", reason="quality_unavailable")
+        )
+    if case == "wrong_kind":
+        item.product_type = "foundation"
+    if case == "excluded":
+        item.group = "EXCLUDED"
+    if case == "different_product":
+        item.product_id = "other"
+    if case == "over_budget":
+        item.price.amount_krw = 35000
+    if case == "floor_price_only":
+        item.price.observed_basis = "catalog_reference"
+        item.checks[1].verdict = "UNKNOWN"
+        item.checks[1].reason = "option_price_unavailable"
+    conditions = [
+        {
+            "field": "max_price_krw",
+            "value": 30000,
+            "origin": "current_user",
+            "strength": "required",
+            "source_ref": "message",
+            "source_quote": "fixture",
+        },
+    ]
+    if case not in {"missing_kind", "matched_quality_without_kind"}:
+        conditions.append(
+            {
+                "field": "product_type",
+                "value": "cushion",
+                "origin": "current_user",
+                "strength": "required",
+                "source_ref": "message",
+                "source_quote": "fixture",
+            }
+        )
+    if case.startswith("moisturizing_") or case in {
+        "fragrance_unknown",
+        "matched_quality_without_kind",
+    }:
+        field = "fragrance_free" if case == "fragrance_unknown" else "moisturizing"
+        verdict = {"moisturizing_error": "ERROR", "moisturizing_not_match": "NOT_MATCH"}.get(
+            case, "UNKNOWN"
+        )
+        conditions.append(
+            {
+                "field": field,
+                "value": True,
+                "origin": "current_user",
+                "strength": "required",
+                "source_ref": "message",
+                "source_quote": "fixture",
+            }
+        )
+        item.checks.append(OptionCheck(condition=field, verdict=verdict, reason="unverified"))
+    reference = ProductReference(product_id="a", option_id="option-a", shade_id="real-shade")
+    read = SimpleNamespace(
+        capability="product",
+        operation="search",
+        task_id="P",
+        payload=SimpleNamespace(
+            option_search=search,
+            chat_context=SimpleNamespace(
+                candidate_ids=["a"], filters=SimpleNamespace(price_basis="catalog_reference")
+            ),
+        ),
+        inputs={
+            "task": {
+                "effective_conditions": conditions,
+                "requirements": {"include_products": case != "products_withdrawn"},
+            }
+        },
+        display=SimpleNamespace(reference_only=(reference,)),
+    )
+    rows = {"P": {"catalog_products": [product("a", 15000).model_dump(mode="json")]}}
+    _, cards = _reference_cards([SimpleNamespace(result=read)], rows)
+    assert list(cards) == expected
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("matched", ["a"]),
+        ("wrong_category", []),
+        ("texture_unknown", []),
+        ("quality_error", []),
+        ("excluded", []),
+        ("missing_category", []),
+        ("no_products", []),
+    ],
+)
+async def test_category_reference_keeps_verified_constraints_when_fit_is_unknown(case, expected):
+    from types import SimpleNamespace
+
+    from app.schemas.catalog import OptionCheck
+    from app.schemas.consultation_request import ProductReference
+    from app.services.unified_response_service import _reference_cards
+    from tests.test_unified_app_wiring import synthetic_shopping_result
+
+    search = synthetic_shopping_result(reference=True)
+    item = search.items[0]
+    item.checks.extend(
+        [
+            OptionCheck(
+                condition="texture",
+                verdict="UNKNOWN" if case == "texture_unknown" else "MATCH",
+                reason="fixture",
+                source_ref="/api/products/a/options/option-a",
+                source_version="option-v1",
+            ),
+            OptionCheck(
+                condition="quality:R1",
+                verdict="ERROR" if case == "quality_error" else "UNKNOWN",
+                reason="personal_fit_unverified",
+            ),
+        ]
+    )
+    if case == "excluded":
+        item.group = "EXCLUDED"
+    conditions = [
+        {
+            "field": "texture",
+            "value": "matte",
+            "origin": "current_user",
+            "strength": "required",
+            "source_ref": "message",
+            "source_quote": "매트",
+        },
+    ]
+    if case != "missing_category":
+        conditions.append(
+            {
+                "field": "category",
+                "value": "lip",
+                "origin": "current_user",
+                "strength": "required",
+                "source_ref": "message",
+                "source_quote": "립",
+            }
+        )
+    ref = ProductReference(product_id="a", option_id="option-a", shade_id="real-shade")
+    read = SimpleNamespace(
+        capability="product",
+        operation="search",
+        task_id="P",
+        payload=SimpleNamespace(
+            option_search=search,
+            chat_context=SimpleNamespace(
+                candidate_ids=["a"], filters=SimpleNamespace(price_basis="catalog_reference")
+            ),
+        ),
+        inputs={
+            "task": {
+                "effective_conditions": conditions,
+                "requirements": {"include_products": case != "no_products"},
+            }
+        },
+        display=SimpleNamespace(reference_only=(ref,)),
+    )
+    catalog = product("a", 15000, category="skincare" if case == "wrong_category" else "lip")
+    _, cards = _reference_cards(
+        [SimpleNamespace(result=read)],
+        {"P": {"catalog_products": [catalog.model_dump(mode="json")]}},
+    )
+    assert list(cards) == expected
+
+
+@pytest.mark.parametrize(
+    "generated_answer",
+    [
+        "가격과 종류를 확인한 참고 상품이며 커버력은 미확인입니다.",
+        "이 제품은 커버력이 매우 좋습니다.",
+    ],
+)
+@pytest.mark.parametrize("with_style", [False, True])
+@pytest.mark.parametrize("pending_selection", [False, True])
+async def test_unknown_coverage_produces_a_labelled_reference_card_not_a_recommendation(
+    monkeypatch,
+    generated_answer,
+    with_style,
+    pending_selection,
+):
+    from app.schemas.consultation_parent import ConsultationParent, ResultSelection
+    from app.schemas.consultation_request import TaskProposal
+    from app.services.unified_response_service import _read_data
+    from tests.test_product_quality_service import decision, source
+    from tests.test_style_recipe import video
+    from tests.test_unified_app_wiring import synthetic_shopping_result
+    from tests.test_unified_consultation_service import READS
+
+    monkeypatch.setattr(get_settings(), "g5_enabled", True)
+    monkeypatch.setattr(get_settings(), "g5_internal_token", "fixture")
+    facts = source()
+    facts.products[0].product.category = "base"
+    product_question = "3만원 이하로 커버력 좋은 쿠션 추천해줘"
+    style_question = "눈화장이 강조된 룩이랑 립이 강조된 룩 각각 하나씩 보여줘"
+    question = f"{product_question}. {style_question}" if with_style else product_question
+    tasks = [
+        TaskProposal(
+            task_id="P",
+            capability="product",
+            operation="search",
+            source_quotes=(product_question,),
+            conditions=(
+                {"field": "category", "action": "set", "value": "base", "quote": "쿠션"},
+                {"field": "product_type", "action": "set", "value": "cushion", "quote": "쿠션"},
+                {"field": "max_price_krw", "action": "set", "value": 30000, "quote": "3만원 이하"},
+            ),
+            unresolved_requirements=(
+                {"requirement_id": "R1", "text": "coverage", "quote": "커버력 좋은"},
+            ),
+        )
+    ]
+    if with_style:
+        monkeypatch.setattr(get_settings(), "g8_enabled", True)
+        tasks.append(
+            TaskProposal(
+                task_id="S",
+                capability="style",
+                operation="search",
+                source_quotes=(style_question,),
+            )
+        )
+
+    class SearchModel(SemanticModel):
+        async def complete_with_tools(self, messages, tools, **kwargs):
+            assert kwargs["required_tool"] == "select_looks"
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "tool_calls": [
+                                {
+                                    "type": "function",
+                                    "function": {
+                                        "name": "select_looks",
+                                        "arguments": json.dumps({"looks": [], "adjustments": []}),
+                                    },
+                                }
+                            ]
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            }, 0.0
+
+    model = SearchModel(
+        proposed(*tasks),
+        json.dumps({"decisions": [decision(verdict="UNKNOWN", evidence_id=None, quote=None)]}),
+    )
+    catalog = AsyncMock()
+    catalog.supports_product_facts = True
+    catalog.search_product_facts.return_value = facts
+    catalog.get_product.return_value = facts.products[0].product
+    catalog.search_options.return_value = synthetic_shopping_result(base=True)
+    catalog.fetch_style_looks.return_value = [video()]
+    catalog.fetch_looks.return_value = []
+    captured = {}
+
+    async def hold(packet, response, results, active, **kwargs):
+        captured.update(packet=packet, results=results, data=kwargs["read_data"])
+        return response
+
+    service, _, _ = connected(
+        model,
+        runtime=SpecialistRuntime(catalog=catalog),
+        compose=hold,
+        reads=READS | {("style", "search")},
+    )
+    req = request()
+    req.message = question
+    response = await service.answer(req, OWNER)
+    if with_style and pending_selection:
+        parent = ConsultationParent()
+        parent.result_selection = ResultSelection(version=parent.version, task_ids=["P", "S"])
+        response._consultation_parent = parent
+        response.option_search = None
+    material = _read_data(captured["packet"], captured["results"], captured["data"])
+    writer = Writer(
+        output=json.dumps(
+            {
+                "answer": generated_answer,
+                "used_evidence_ids": [material["evidence"][0]["id"]],
+                "reference_product_ids": ["a"],
+            }
+        )
+    )
+    packet = replace(captured["packet"], runtime=replace(captured["packet"].runtime, llm=writer))
+    answer = await compose_final_response(
+        packet, response, captured["results"], AsyncMock(), read_data=captured["data"]
+    )
+    if with_style and pending_selection:
+        assert answer.products == []
+        assert answer.option_search is None
+        assert answer._consultation_parent.result_selection.selected_task_id is None
+        assert "항목별 후보를 구분하지 못했어요" in answer.answer
+        assert not writer.calls
+        return
+    assert [p.id for p in answer.products] == ["a"]
+    assert answer.option_search.items[0].group == "REFERENCE_ONLY"
+    assert "커버력이 매우 좋습니다" not in answer.answer
+    assert "확인되지 않았어요" in answer.answer
+    assert "커버력 좋은" in answer.answer
+    assert any(
+        check.condition == "quality:R1" and check.verdict == "UNKNOWN"
+        for check in answer.option_search.items[0].checks
+    )
+    assert answer.consultation.status == "partial"
+    product_result = next(
+        item.result for item in captured["results"] if item.result.capability == "product"
+    )
+    assert product_result.display.eligible == ()
+    if with_style:
+        assert "항목별 후보를 구분하지 못했어요" in answer.answer
+        assert not writer.calls
+
+
+def test_reference_notice_only_quotes_unknown_conditions_from_the_current_request():
+    from types import SimpleNamespace
+
+    from app.services.unified_response_service import _unknown_quality_quotes
+
+    item = SimpleNamespace(
+        product_id="a",
+        group="REFERENCE_ONLY",
+        checks=[
+            SimpleNamespace(condition="quality:R1", verdict="UNKNOWN"),
+            SimpleNamespace(condition="quality:R2", verdict="UNKNOWN"),
+            SimpleNamespace(condition="quality:R3", verdict="MATCH"),
+        ],
+    )
+    read = SimpleNamespace(
+        payload=SimpleNamespace(option_search=SimpleNamespace(items=[item])),
+        inputs={
+            "task": {
+                "unresolved_requirements": [
+                    {"requirement_id": "R1", "quote": "커버력 좋은"},
+                    {"requirement_id": "R2", "quote": "이전 대화의 조건"},
+                    {"requirement_id": "R3", "quote": "쿠션"},
+                ]
+            }
+        },
+    )
+    assert _unknown_quality_quotes(read, ["a"], "커버력 좋은 쿠션 추천") == ["커버력 좋은"]
+    assert _unknown_quality_quotes(read, ["other"], "커버력 좋은 쿠션 추천") == []
+
+
+@pytest.mark.parametrize(
+    "candidate_count,wrong_source,wrong_identity,card_field",
+    [
+        (1, False, False, "selected"),
+        (1, False, False, "omitted"),
+        (1, False, False, "omitted_noname"),
+        (2, False, False, "selected"),
+        (2, False, False, "limited"),
+        (2, True, False, "selected"),
+        (2, False, True, "selected"),
+        (2, False, False, "omitted"),
+        (2, False, False, "omitted_excluded"),
+        (2, False, False, "empty"),
+        (2, True, False, "omitted"),
+        (2, False, False, "ambiguous"),
+    ],
+)
+async def test_unverified_moisturizing_remains_visible_as_a_reference_card(
+    candidate_count, wrong_source, wrong_identity, card_field
+):
+    from app.schemas.catalog import OptionCheck
+    from app.services.unified_response_service import _read_data
+    from tests.test_unified_app_wiring import synthetic_shopping_result
+
+    model = SemanticModel(
+        proposed(
+            task(
+                "product",
+                "search",
+                "P",
+                conditions=(
+                    condition("category", "base"),
+                    condition("product_type", "cushion"),
+                    condition("max_price_krw", 30000),
+                    condition("moisturizing", True),
+                ),
+            )
+        )
+    )
+    catalog = AsyncMock()
+    catalog.supports_product_facts = False
+
+    def catalog_product(pid):
+        result = product(pid, 15000, category="base")
+        if pid == "b" and card_field == "ambiguous":
+            result.name = "a"
+        return result
+
+    catalog.get_product.side_effect = catalog_product
+    search = synthetic_shopping_result(base=True, reference=True)
+    search.items[0].checks.append(
+        OptionCheck(condition="moisturizing", verdict="UNKNOWN", reason="unverified")
+    )
+    if candidate_count == 2:
+        second = search.items[0].model_copy(deep=True)
+        second.product_id, second.option_id = "b", "option-b"
+        second.price.source_ref = "/api/products/b"
+        for check in second.checks:
+            if check.condition == "price" and not wrong_source:
+                check.source_ref = "/api/products/b"
+            elif check.condition == "texture":
+                check.source_ref = "https://catalog.test/product/b"
+        search.items.append(second)
+        search.checked_scope.candidate_products = 2
+        search.checked_scope.candidate_options = search.checked_scope.checked_options = 2
+    catalog.search_options.return_value = search
+    captured = {}
+
+    async def hold(packet, response, results, active, **kwargs):
+        captured.update(packet=packet, results=results, data=kwargs["read_data"])
+        return response
+
+    service, _, _ = connected(model, runtime=SpecialistRuntime(catalog=catalog), compose=hold)
+    response = await service.answer(request(), OWNER)
+    if card_field == "limited":
+        captured["data"]["_reference_count"] = 1
+    material = _read_data(captured["packet"], captured["results"], captured["data"])
+    draft = {
+        "answer": (
+            "상품을 고르지 못했어요."
+            if card_field == "omitted_noname"
+            else "상품 a와 b는 제외해야 합니다."
+            if card_field == "omitted_excluded"
+            else "참고 상품 a와 b는 종류와 가격이 확인됐지만 보습 여부는 미확인입니다."
+            if candidate_count == 2 and not wrong_identity and card_field != "ambiguous"
+            else "참고 상품 a는 종류와 가격이 확인됐지만 보습 여부는 미확인입니다."
+        ),
+        "used_evidence_ids": [material["evidence"][0]["id"]],
+    }
+    if card_field not in {"omitted", "omitted_noname", "omitted_excluded", "ambiguous"}:
+        draft["reference_product_ids"] = (
+            []
+            if card_field == "empty"
+            else ["b"]
+            if wrong_identity
+            else ["a", "b"][:candidate_count]
+        )
+    writer = Writer(output=json.dumps(draft))
+    packet = replace(captured["packet"], runtime=replace(captured["packet"].runtime, llm=writer))
+    if (
+        wrong_source
+        or wrong_identity
+        or card_field in {"ambiguous", "omitted", "omitted_excluded", "empty"}
+    ):
+        expected = (
+            "missing_reference_selection"
+            if card_field in {"ambiguous", "omitted", "omitted_excluded"}
+            else "empty_reference_selection"
+            if card_field == "empty"
+            else "invalid_reference_cards"
+            if wrong_source
+            else "reference_name_mismatch"
+        )
+        with pytest.raises(FinalResponseUnavailable, match=expected):
+            await compose_final_response(
+                packet, response, captured["results"], AsyncMock(), read_data=captured["data"]
+            )
+        return
+    answer = await compose_final_response(
+        packet, response, captured["results"], AsyncMock(), read_data=captured["data"]
+    )
+    if card_field == "omitted_noname":
+        assert answer.products == [] and answer.answer == draft["answer"]
+        return
+    expected_count = 1 if card_field == "limited" else candidate_count
+    assert [p.id for p in answer.products] == ["a", "b"][:expected_count]
+    if card_field == "limited":
+        assert "Catalog Brand b" not in answer.answer
+    assert all(p.name in answer.answer for p in answer.products)
+    assert all(item.group == "REFERENCE_ONLY" for item in answer.option_search.items)
+    assert all(
+        any(c.condition == "moisturizing" and c.verdict == "UNKNOWN" for c in item.checks)
+        for item in answer.option_search.items
+    )
+    assert captured["results"][0].result.display.eligible == ()
 
 
 @pytest.mark.parametrize(
@@ -701,13 +1274,20 @@ async def test_final_writer_gets_actual_data_and_changes_only_the_answer():
     assert projected["conditions"][0]["presence"] == "unknown"
     assert "sourceVerdict" not in projected
     assert "legacy sentence must not become source data" not in writer.calls[0][0][1]["content"]
+    assert "When general_guidance is supplied" not in writer.calls[0][0][0]["content"]
     assert packet.budget.snapshot().model_calls == 2
     assert writer.calls[0][1] == {"max_output_tokens": 4096}
     assert writer.tools[0][1] == "write_final_answer"
     assert [t["function"]["name"] for t in writer.tools[0][0]] == ["write_final_answer"]
 
 
-async def test_final_writer_receives_scoped_explanation_and_separate_product_facts(monkeypatch):
+@pytest.mark.parametrize("include_guidance", [True, False])
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_final_writer_receives_scoped_explanation_and_separate_product_facts(
+    monkeypatch, include_guidance, persistent
+):
+    from uuid import uuid4
+
     monkeypatch.setattr(get_settings(), "g8_enabled", True)
     model = SemanticModel(
         proposed(
@@ -731,8 +1311,35 @@ async def test_final_writer_receives_scoped_explanation_and_separate_product_fac
         compose=hold,
     )
     response = await service.answer(request(), OWNER)
-    writer = Writer()
+    from app.services.unified_response_service import _read_data
+
+    material = _read_data(packets[0], captured["results"], captured["read_data"])
+    guidance = next(e["id"] for e in material["evidence"] if e["source_kind"] == "general_guidance")
+    product_evidence = next(
+        e["id"] for e in material["evidence"] if e["source_kind"] == "catalog_api"
+    )
+    writer = Writer(
+        output=json.dumps(
+            {
+                "answer": "Ordinary explanation and verified product details",
+                "used_evidence_ids": [guidance, product_evidence]
+                if include_guidance
+                else [product_evidence],
+            }
+        )
+    )
     packet = replace(packets[0], runtime=replace(packets[0].runtime, llm=writer))
+    if persistent:
+        packet.envelope.request.conversation_id = uuid4()
+    if not include_guidance and not persistent:
+        with pytest.raises(FinalResponseUnavailable, match="missing_general_guidance"):
+            await compose_final_response(
+                packet, response, captured["results"], AsyncMock(), read_data=captured["read_data"]
+            )
+        fallback = partial_read_fallback(response)
+        assert "Ordinary explanation without product claims" in fallback.answer
+        assert fallback.products[0].id == "a"
+        return
     final = await compose_final_response(
         packet,
         response,
@@ -741,6 +1348,9 @@ async def test_final_writer_receives_scoped_explanation_and_separate_product_fac
         read_data=captured["read_data"],
     )
     material = json.loads(writer.calls[0][0][1]["content"])
+    assert (
+        "When general_guidance is supplied" in writer.calls[0][0][0]["content"]
+    ) is not persistent
     reads = {row["task_id"]: row for row in material["reads"]}
     assert reads["G"]["data"] == {
         "catalog_products": [],
@@ -1249,3 +1859,50 @@ async def test_missing_or_ambiguous_registered_shade_name_is_never_guessed(dupli
     data = _read_data(packet, (accepted,), {})["reads"][0]["data"]
     assert data["recommendation_candidates"][0]["shadeName"] is None
     assert "UNRELATED_SHADE" not in json.dumps(data)
+
+
+def test_unverified_brightening_status_replaces_unsupported_functional_claim():
+    from types import SimpleNamespace
+
+    from app.schemas.chat import ChatResponse
+    from app.services.unified_response_service import render_unverified_brightening_status
+
+    response = ChatResponse(
+        answer="미백 기능성 인증을 받았어요.",
+        products=[{"id": "p1", "brand": "Brand", "name": "Cream", "category": "skincare"}],
+    )
+    task = SimpleNamespace(
+        task_id="P",
+        capability="product",
+        operation="recommend_profile",
+        source_quotes=("제품 추천",),
+        recommendation_input=SimpleNamespace(goals=["pigmentation"]),
+    )
+    general_task = SimpleNamespace(
+        task_id="G", capability="general", source_quotes=("피부 고민 설명",)
+    )
+    general = SimpleNamespace(
+        result=SimpleNamespace(
+            task_id="G",
+            capability="general",
+            outcome="fulfilled",
+            payload=SimpleNamespace(answer="상담 안내"),
+        )
+    )
+
+    result = render_unverified_brightening_status(response, [task, general_task], [general], "ko")
+
+    assert "상담 안내" in result.answer
+    assert "Cream" in result.answer
+    assert "미백 기능성 표시 여부는 확인되지 않았어요" in result.answer
+    assert "인증을 받았어요" not in result.answer
+    assert result.products == response.products
+
+    general_task.source_quotes = task.source_quotes
+    general.result.payload.answer = "현재 추천할 수 있는 제품 목록이 없어요."
+    repeated = render_unverified_brightening_status(response, [task, general_task], [general], "ko")
+    assert "제품 목록이 없어요" not in repeated.answer
+    assert "Cream" in repeated.answer
+
+    task.recommendation_input.goals = ["dryness"]
+    assert render_unverified_brightening_status(response, [task], [], "ko") is response

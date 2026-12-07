@@ -2,23 +2,47 @@
 
 ## 0. 범위
 
-아래는 `backend/api/app/models/`와 `backend/api/alembic/versions/0001_catalog.py`–`0004_orders.py`의 정의다. **PARTIAL**은 스키마 코드가 있다는 뜻이며 실제 인스턴스의 적용, 저장 데이터, 백업 및 삭제 운영은 **UNKNOWN**이다. `0004`와 주문 관련 모델은 작성 시점의 미커밋 사용자 작업이다. DB·사용자 데이터를 수정하지 않았다. 타입 약어 `S(n)`은 `String(n)`, `T`는 Text, `I`는 Integer, `J`는 PostgreSQL JSONB, `B`는 Boolean, `F`는 Float, `?`는 nullable이다. 이 표에 없는 필드는 없다.
+관계도는 현재 `backend/api/app/models/`의 주요 외래 키를 기준으로 작성했다. 아래 열 명세는 과거 작성 시점의 기록이며 최신 전체 열 목록이 아니다. 당시 기준은 `backend/api/alembic/versions/0001_catalog.py`–`0004_orders.py`의 정의다. **PARTIAL**은 스키마 코드가 있다는 뜻이며 실제 인스턴스의 적용, 저장 데이터, 백업 및 삭제 운영은 **UNKNOWN**이다. `0004`와 주문 관련 모델은 작성 시점의 미커밋 사용자 작업이다. DB·사용자 데이터를 수정하지 않았다. 타입 약어 `S(n)`은 `String(n)`, `T`는 Text, `I`는 Integer, `J`는 PostgreSQL JSONB, `B`는 Boolean, `F`는 Float, `?`는 nullable이다. 최신 열과 제약은 모델과 마이그레이션을 확인한다.
 
 ## 1. 관계도
 
 ```mermaid
 erDiagram
-  products ||--o{ shades : has
-  looks ||--o{ look_items : contains
-  products ||--o{ look_items : references
-  youtube_videos ||--o| makeup_looks : describes
-  makeup_looks ||--o{ look_products : contains
-  products o|--o{ look_products : maps
-  makeup_looks ||--o{ look_ar_settings : configures
-  orders ||--o{ order_lines : contains
+    products ||--o{ shades : has
+    looks ||--o{ look_items : contains
+    products ||--o{ look_items : references
+    youtube_videos ||--o| makeup_looks : describes
+    makeup_looks ||--o{ look_products : contains
+    products o|--o{ look_products : maps
+    makeup_looks ||--o{ look_ar_settings : configures
+    orders ||--o{ order_lines : contains
+    members ||--o{ skin_subscription_checkouts : starts
+    members ||--o{ look_posts : writes
+    look_posts ||--o{ look_post_votes : receives
+    members ||--o{ look_post_votes : casts
+    look_posts ||--o{ look_post_reports : receives
+    members ||--o{ look_post_reports : files
+    members ||--o{ recommendation_requests : requests
+    recommendation_requests ||--o{ recommendation_candidates : produces
+    recommendation_candidates ||--o{ recommendation_impressions : displays
+    recommendation_impressions ||--o{ skincare_recommendation_events : records
+    members ||--o{ ar_recommendation_requests : requests
+    ar_recommendation_requests ||--o{ ar_recommendation_candidates : produces
+    ar_recommendation_candidates ||--o{ ar_recommendation_impressions : displays
+    ar_recommendation_impressions o|--o{ ar_activity_events : links
+    members ||--o{ ar_activity_events : performs
 ```
 
 `look_items.shade_id`, `look_products.shade_id`, `order_lines.product_id`/`shade_id`는 위 코드에서 FK가 아니다. `orders.user_id`는 Supabase 사용자 식별자이나 DB FK가 아니다. `stores`는 다른 표와 FK가 없다. 도식은 물리 FK 기준이며 관계의 사업적 완전성을 보장하지 않는다.
+
+### 주요 관계 읽기
+
+- **카탈로그**에서 `products`는 여러 `shades`를 가지며, `look_items`는 룩과 상품을 연결한다.
+- **영상 룩**은 `youtube_videos`에서 `makeup_looks`로 연결되고, `look_products`와 `look_ar_settings`에 제품과 부위별 설정을 둔다. 상품 매핑은 선택 사항이다.
+- **회원과 주문**에서 `members`는 구독 결제 시도와 커뮤니티 게시물·투표·신고에 연결된다. `orders`는 `order_lines`를 가진다.
+- **추천 이력**은 피부와 AR 각각 요청 → 후보 → 노출을 기록한다. 피부 추천 이벤트와 AR 시착·담기 이벤트는 각각 노출에 연결할 수 있다.
+
+`orders.user_id`는 사용자 식별자이며 `members` 외래 키가 아니다. `order_lines.product_id`·`shade_id`와 `look_products.shade_id`도 외래 키가 아니다. 도식은 코드에 정의된 외래 키를 나타내며, 실제 DB의 마이그레이션 적용 상태는 환경별로 확인해야 한다.
 
 ## 2. 테이블·컬럼
 

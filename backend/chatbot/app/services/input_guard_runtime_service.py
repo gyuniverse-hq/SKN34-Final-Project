@@ -20,12 +20,12 @@ from app.services.input_guard_service import InputGuardService
 
 _RESOURCES = Path(__file__).resolve().parents[1] / "resources"
 _CONTRACT_HASHES = {
-    "input_guard_main.json": "1aebd0015bfcb4d27ccfc3c8fe7b3273b984c0e5ef85bdbd0f5834c7a1be7778",
+    "input_guard_main.json": "6b2baae3c5de293166b1aad09ca9bf46841ea8885ad4ae666e0007a50357fcb6",
     "input_guard_qualification.json": (
-        "d5cdbea8f89c9ae32324dcaec71b235904461f9d19222644e81dcc1a1ce9accd"
+        "6390fa1cf6f7b67a6ceb93806a1d17286297b7b166ce676b2af37234d699c9a7"
     ),
 }
-POLICY_VERSION = "input-guard-98-99-v1"
+POLICY_VERSION = "input-guard-98-99-v3"
 
 
 def runtime_signature(settings):
@@ -51,7 +51,7 @@ def runtime_signature(settings):
 def _contracts():
     values = []
     for name, expected in _CONTRACT_HASHES.items():
-        raw = (_RESOURCES / name).read_bytes()
+        raw = (_RESOURCES / name).read_bytes().replace(b"\r\n", b"\n")
         if sha256(raw).hexdigest() != expected:
             raise ValueError("Input Guard question contract changed")
         values.append(json.loads(raw))

@@ -1,5 +1,6 @@
 """Single-controller contracts using scripted model output and fake native readers."""
 
+import asyncio
 import json
 from dataclasses import replace
 from types import SimpleNamespace
@@ -12,7 +13,13 @@ from app.core.config import get_settings
 from app.core.errors import ApiError, UpstreamError
 from app.core.request_budget import BudgetLimits
 from app.schemas.catalog import CatalogIngredients
-from app.schemas.chat import BeautyContext, BeautyFilters, ChatResponse, RecentChatMessage
+from app.schemas.chat import (
+    BeautyContext,
+    BeautyFilters,
+    ChatRequest,
+    ChatResponse,
+    RecentChatMessage,
+)
 from app.schemas.consultation_request import (
     CanonicalRequestState,
     Condition,
@@ -71,6 +78,462 @@ READS = frozenset(
         ("skin", "consult"),
     }
 )
+
+
+@pytest.mark.parametrize(
+    "message,count,quote,expected",
+    [
+        ("보습 크림 3만원으로 두개만 골라줘", 2, "두개만", 2),
+        ("립 2개 보여줘", 2, "2개", 2),
+        ("립 12개 보여줘", 2, "2개", None),
+        ("립 두개만 보여줘", 1, "두개만", None),
+        ("립 두개만 보여줘", 2, "세개", None),
+        ("립 2만원 이하", 2, "2만", None),
+        ("립 2개만 보여줘", 2, "2개", None),
+    ],
+)
+def test_reference_count_requires_exact_current_count_expression(message, count, quote, expected):
+    from app.services.unified_consultation_service import _checked_reference_count
+
+    request = SimpleNamespace(message=message)
+    proposal = SimpleNamespace(
+        mode="tasks",
+        product_set_size=None,
+        reference_count=SimpleNamespace(count=count, quote=quote),
+    )
+    assert _checked_reference_count(request, proposal) == expected
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "valid",
+        "missing_product",
+        "wrong_product",
+        "missing_option",
+        "wrong_option",
+        "wrong_shade",
+        "synthetic",
+    ],
+)
+async def test_recommendation_reason_revalidates_current_product_and_option(case):
+    from app.services.unified_request_preparation import revalidate_recommendation_evidence
+    from tests.test_unified_app_wiring import synthetic_shopping_result
+
+    search = synthetic_shopping_result(reference=True)
+    if case == "synthetic":
+        search.items[0].synthetic = True
+    catalog_product = product("other" if case == "wrong_product" else "a", 15000)
+    option = SimpleNamespace(
+        product_id="other" if case == "wrong_option" else "a",
+        option_id="option-a",
+        ar_shade_id="different" if case == "wrong_shade" else "real-shade",
+    )
+
+    async def read(method, *_args):
+        if method == "get_product":
+            return None if case == "missing_product" else catalog_product
+        if method == "get_product_option":
+            return None if case == "missing_option" else option
+        raise AssertionError("Unexpected read")
+
+    result = await revalidate_recommendation_evidence(search, read)
+    if case != "valid":
+        assert result is None
+        return
+    checked, refs = result
+    assert [row["id"] for row in refs] == ["a"]
+    assert checked.items[0].group == "REFERENCE_ONLY"
+    assert any(check.verdict == "UNKNOWN" for check in checked.items[0].checks)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+@pytest.mark.parametrize("parallelism", [1, 2, 3])
+async def test_recommendation_revalidation_is_bounded_and_keeps_order(fail, parallelism):
+    from app.services.unified_request_preparation import revalidate_recommendation_evidence
+    from tests.test_unified_app_wiring import synthetic_shopping_result
+
+    search = synthetic_shopping_result(reference=True)
+    for option_id in ("option-b", "option-c"):
+        item = search.items[0].model_copy(deep=True)
+        item.option_id = option_id
+        search.items.append(item)
+    active = maximum = 0
+    calls = []
+
+    async def read(method, *args):
+        nonlocal active, maximum
+        calls.append((method, args))
+        active += 1
+        maximum = max(maximum, active)
+        try:
+            await asyncio.sleep(0)
+            if method == "get_product":
+                return product("a", 15000)
+            if fail and args[1] == "option-b":
+                raise ApiError(503, "unavailable", "catalog_unavailable")
+            return SimpleNamespace(product_id="a", option_id=args[1], ar_shade_id="real-shade")
+        finally:
+            active -= 1
+
+    if fail:
+        with pytest.raises(ApiError, match="unavailable"):
+            await revalidate_recommendation_evidence(search, read, parallelism=parallelism)
+    else:
+        result = await revalidate_recommendation_evidence(search, read, parallelism=parallelism)
+        assert [item.option_id for item in result[0].items] == ["option-a", "option-b", "option-c"]
+        assert [method for method, _ in calls].count("get_product") == 1
+    assert maximum == parallelism and active == 0
+
+
+async def test_recommendation_reason_returns_historical_checks_after_revalidation():
+    from tests.test_unified_app_wiring import synthetic_shopping_result
+
+    question = "왜 이 제품들 추천 된거야?"
+    proposal = SemanticProposal.model_validate(
+        {
+            "mode": "direct",
+            "answer": "모델이 추측한 이유",
+            "recommendation_reason": {"quote": question},
+        }
+    )
+    search = synthetic_shopping_result(reference=True)
+    resolver = AsyncMock(
+        return_value=(
+            search,
+            [{"id": "a", "brand": "Catalog Brand", "name": "a", "category": "lip"}],
+        )
+    )
+    chat, _, _ = connected(
+        SemanticModel(proposal),
+        mutate_packet=lambda packet: replace(packet, resolve_recommendation_evidence=resolver),
+    )
+    response = await chat.answer(
+        ChatRequest(message=question, locale="ko", request_id=uuid4()), OWNER
+    )
+    assert [row.id for row in response.products] == ["a"]
+    assert response.option_search.items[0].group == "REFERENCE_ONLY"
+    assert "이전 검사 기록" in response.answer
+    assert "지금도 같거나 피부에 맞는다고 보장하지 않아요" in response.answer
+    assert "모델이 추측한 이유" not in response.answer
+    resolver.assert_awaited_once()
+
+
+async def test_recommendation_reason_prefers_verified_v4_session_evidence():
+    from app.schemas.chat import SkincareRecommendationEvidence
+    from tests.test_chat_session_service import profile_evidence
+
+    question = "이 제품들을 보습 관리에 추천한 이유를 알려줘."
+    proposal = SemanticProposal.model_validate(
+        {
+            "mode": "direct",
+            "answer": "추측한 이유",
+            "recommendation_reason": {"quote": question},
+        }
+    )
+    saved = SkincareRecommendationEvidence.model_validate(profile_evidence())
+    resolver = AsyncMock(
+        return_value=[
+            (SimpleNamespace(id="shown", name="cream", name_ko="확인된 크림"), saved, saved.reasons)
+        ]
+    )
+    old_checks = AsyncMock(side_effect=AssertionError("unneeded historical check"))
+    chat, _, _ = connected(
+        SemanticModel(proposal),
+        mutate_packet=lambda packet: replace(
+            packet, resolve_skincare_reason=resolver, resolve_recommendation_evidence=old_checks
+        ),
+    )
+    response = await chat.answer(
+        ChatRequest(message=question, locale="ko", request_id=uuid4()), OWNER
+    )
+    assert "확인된 크림" in response.answer and "보습" in response.answer
+    assert "성분 2개" in response.answer and "추측한 이유" not in response.answer
+    resolver.assert_awaited_once()
+    old_checks.assert_not_awaited()
+
+
+async def test_session_v4_reason_survives_budget_turn_and_revalidates_catalog(monkeypatch):
+    import time
+
+    from app.schemas.catalog import IngredientSelection
+    from app.schemas.supervisor import SearchPlan
+    from app.services.chat_session_service import load_session_scope, store_session_reply
+    from tests.test_beauty_consultation import PlanLlm
+    from tests.test_chat_session_service import profile_evidence, profile_read
+
+    repo = Repository()
+    initial = ChatRequest(message="첫 추천", locale="ko", request_id=uuid4())
+    loaded = await load_session_scope(initial, "guest:fixture", repo, owner_access=access)
+    first = ChatResponse(
+        answer="추천",
+        products=[{"id": "a", "brand": "테스트", "name": "크림", "category": "skincare"}],
+        chat_context=BeautyContext(
+            issued_at=int(time.time()),
+            filters=BeautyFilters(category="skincare", option_search=True),
+            candidate_ids=["a"],
+            scope_ids=["a"],
+            option_scope=[IngredientSelection(product_id="a", option_id="option-a")],
+        ),
+    )
+    first._native_product_read = profile_read(
+        recommendation_evidence=[profile_evidence("a", "option-a")]
+    )
+    first = await store_session_reply(
+        initial,
+        "guest:fixture",
+        repo,
+        None,
+        None,
+        first,
+        loaded.request_id,
+        loaded.fingerprint,
+        None,
+        next_pending=None,
+        renewed=True,
+        owner_access=access,
+    )
+    budget = ChatRequest(
+        message="그중 3만 원 이하",
+        locale="ko",
+        request_type="beauty_consultation",
+        request_id=uuid4(),
+        chat_context=first.chat_context,
+    )
+    loaded_budget = await load_session_scope(budget, "guest:fixture", repo, owner_access=access)
+    narrowed = first.model_copy(deep=True)
+    narrowed.chat_context.filters.max_price_krw = 30000
+    narrowed._native_product_read = profile_read()
+    narrowed = await store_session_reply(
+        budget,
+        "guest:fixture",
+        repo,
+        loaded_budget.state,
+        loaded_budget.ref,
+        narrowed,
+        loaded_budget.request_id,
+        loaded_budget.fingerprint,
+        None,
+        next_pending=None,
+        renewed=False,
+        owner_access=access,
+    )
+    followup = ChatRequest(
+        message="이 제품을 보습 관리에 추천한 이유를 알려줘.",
+        locale="ko",
+        request_type="beauty_consultation",
+        request_id=uuid4(),
+        chat_context=narrowed.chat_context,
+    )
+    catalog = AsyncMock()
+    actual = product("a", 15000).model_copy(update={"shades": [], "category": "skincare"})
+    catalog.get_product.return_value = actual
+    catalog.search_products.return_value = [actual]
+    catalog.get_product_option.return_value = SimpleNamespace(
+        product_id="a", option_id="option-a", ar_shade_id=None
+    )
+    monkeypatch.setattr(get_settings(), "g1_supervisor_enabled", True)
+    service = ChatService(None, PlanLlm(), catalog, sessions=repo)
+    monkeypatch.setattr(
+        service,
+        "_interpret_beauty",
+        AsyncMock(
+            return_value=SearchPlan(
+                intent="detail", scope="previous", selection="recommendation_reason"
+            )
+        ),
+    )
+    result = await service._answer_session(followup, "guest:fixture")
+    assert "보습" in result.answer and "성분 2개" in result.answer
+    assert "추측 금지" not in result.answer
+    assert catalog.get_product.await_count >= 1
+    catalog.get_product_option.assert_awaited_once_with("a", "option-a")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "valid",
+        "removed_history",
+        "changed_state",
+        "wrong_room",
+        "wrong_owner",
+        "missing_option",
+    ],
+)
+async def test_legacy_persistent_recommendation_reason_uses_verified_display(case):
+    from app.core.config import Settings
+    from app.services.conversation_context import display_payload, updated_context
+    from app.services.persistent_input_guard_service import verified_legacy_recommendation_evidence
+    from app.services.unified_request_preparation import UnifiedRequestPreparation
+    from tests.test_unified_app_wiring import synthetic_shopping_result
+
+    question = "왜 이 제품들 추천 된거야?"
+    room_id, source_request_id, message_id = uuid4(), uuid4(), uuid4()
+    req = ChatRequest(
+        message=question,
+        locale="ko",
+        request_id=uuid4(),
+        conversation_id=room_id,
+        expected_conversation_version=1,
+    )
+    req._g7_execution = SimpleNamespace(
+        owner_id="owner",
+        conversation_id=room_id,
+        request_id=req.request_id,
+        check_active=AsyncMock(),
+    )
+    search = synthetic_shopping_result(reference=True)
+    first = ChatResponse(
+        answer="조건을 확인한 제품입니다.",
+        products=[{"id": "a", "brand": "Catalog Brand", "name": "a", "category": "lip"}],
+        option_search=search,
+        chat_context=BeautyContext(
+            issued_at=1, filters=BeautyFilters(), candidate_ids=["a"], scope_ids=["a"]
+        ),
+    )
+    raw = updated_context({"schemaVersion": 1}, first)
+    room = SimpleNamespace(id=room_id, context_json=raw, conversation_version=1)
+    message = SimpleNamespace(
+        id=message_id,
+        request_id=source_request_id,
+        role="assistant",
+        display_payload=display_payload(first, guard_decision="ALLOW"),
+    )
+    turn = SimpleNamespace(
+        operation="chat",
+        status="COMMITTED",
+        guard_contract_version=0,
+        result_payload=None,
+        conversation_id=uuid4() if case == "wrong_room" else room_id,
+        committed_version=1,
+        response_message_id=message_id,
+    )
+    repo = SimpleNamespace(
+        get_turn=AsyncMock(return_value=turn),
+        has_committed_state_update_after=AsyncMock(return_value=case == "changed_state"),
+    )
+    req._legacy_recommendation_evidence = await verified_legacy_recommendation_evidence(
+        repo,
+        room,
+        SimpleNamespace(owner_id="owner"),
+        raw,
+        [message],
+        set() if case == "removed_history" else {str(message_id)},
+        req.request_id,
+    )
+    proposal = SemanticProposal.model_validate(
+        {
+            "mode": "direct",
+            "answer": "추측한 이유",
+            "recommendation_reason": {"quote": question},
+        }
+    )
+    model = SemanticModel(proposal)
+    catalog = SimpleNamespace(
+        get_product=AsyncMock(return_value=product("a", 15000)),
+        get_product_option=AsyncMock(
+            return_value=(
+                None
+                if case == "missing_option"
+                else SimpleNamespace(product_id="a", option_id="option-a", ar_shade_id="real-shade")
+            )
+        ),
+    )
+    settings = Settings(_env_file=None, env="local", unified_consultation_enabled=True)
+    service = UnifiedConsultationService(
+        UnifiedRequestPreparation(
+            SpecialistRuntime(llm=model, model_accounting=accounting(), catalog=catalog), settings
+        )
+    )
+    if case == "wrong_owner":
+        with pytest.raises(ApiError):
+            await service.answer(req, "user:other")
+        catalog.get_product.assert_not_awaited()
+        return
+    response = await service.answer(req, "user:owner")
+    if case == "valid":
+        assert [item.id for item in response.products] == ["a"]
+        assert "이전 검사 기록" in response.answer
+        assert response.option_search.items[0].group == "REFERENCE_ONLY"
+    else:
+        assert response.products == []
+        assert "이전 추천 근거를 확인할 수 없어요" in response.answer
+    assert "추측한 이유" not in response.answer
+
+
+@pytest.mark.parametrize("case", ["valid", "no_source", "missing_option", "wrong_owner"])
+async def test_stored_recommendation_reason_uses_bound_source_and_current_catalog(case):
+    from app.core.config import Settings
+    from app.schemas.consultation_state import MemoryFence
+    from app.services.consultation_state_contract import (
+        bind_recommendation_evidence,
+        bind_server_context,
+    )
+    from app.services.unified_request_preparation import UnifiedRequestPreparation
+    from tests.test_unified_app_wiring import synthetic_shopping_result
+
+    question = "왜 이 제품들 추천 된거야?"
+    req = ChatRequest(
+        message=question,
+        locale="ko",
+        request_id=uuid4(),
+        conversation_id=uuid4(),
+        expected_conversation_version=0,
+    )
+    req._g7_execution = SimpleNamespace(
+        owner_id="owner",
+        conversation_id=req.conversation_id,
+        request_id=req.request_id,
+        check_active=AsyncMock(),
+    )
+    server = bind_server_context({}, req, "owner", 0, MemoryFence(epoch=0))
+    if case != "no_source":
+        server = bind_recommendation_evidence(server, synthetic_shopping_result(reference=True))
+    req._server_consultation_state = server
+    proposal = SemanticProposal.model_validate(
+        {
+            "mode": "direct",
+            "answer": "추측한 이유",
+            "recommendation_reason": {"quote": question},
+        }
+    )
+    model = SemanticModel(proposal)
+    catalog = SimpleNamespace(
+        get_product=AsyncMock(return_value=product("a", 15000)),
+        get_product_option=AsyncMock(
+            return_value=(
+                None
+                if case == "missing_option"
+                else SimpleNamespace(product_id="a", option_id="option-a", ar_shade_id="real-shade")
+            )
+        ),
+    )
+    settings = Settings(
+        _env_file=None,
+        env="local",
+        unified_state_contract_enabled=True,
+        unified_consultation_enabled=True,
+    )
+    preparer = UnifiedRequestPreparation(
+        SpecialistRuntime(llm=model, model_accounting=accounting(), catalog=catalog), settings
+    )
+    service = UnifiedConsultationService(preparer)
+    if case == "wrong_owner":
+        with pytest.raises(ApiError):
+            await service._answer(req, "user:other")
+        catalog.get_product.assert_not_awaited()
+        return
+    response = await service._answer(req, "user:owner")
+    if case == "valid":
+        assert [item.id for item in response.products] == ["a"]
+        assert "이전 검사 기록" in response.answer
+        assert response.option_search.items[0].group == "REFERENCE_ONLY"
+    else:
+        assert response.products == []
+        assert "이전 추천 근거를 확인할 수 없어요" in response.answer
+    assert response._next_consultation_state is not None
+    assert "추측한 이유" not in response.answer
 
 
 @pytest.fixture
@@ -422,6 +885,34 @@ async def test_product_set_returns_one_verified_card_per_available_role_without_
     assert catalog.search_options.await_count == 2 and len(model.calls) == 1
 
 
+async def test_product_set_skips_a_candidate_from_a_different_category():
+    catalog = AsyncMock()
+
+    async def search(value):
+        rows = option_result((f"{value.category} first", f"{value.category} second"))
+        for item, candidate in zip(rows.items, rows.products, strict=True):
+            candidate.id = item.product_id = f"{value.category}-{candidate.id}"
+            candidate.category = value.category
+        if value.category == "lip":
+            rows.products[0].category = "skincare"
+        return rows
+
+    catalog.search_options.side_effect = search
+    model = SemanticModel(
+        SemanticProposal(
+            mode="tasks",
+            product_set_size=2,
+            new_tasks=tuple(
+                task("product", "search", tid, conditions=(condition("category", category),))
+                for tid, category in (("T1", "base"), ("T2", "lip"))
+            ),
+        )
+    )
+    service, _, _ = connected(model, runtime=SpecialistRuntime(catalog=catalog))
+    result = await service.answer(request(), OWNER)
+    assert [p.id for p in result.products] == ["base-p1", "lip-p2"]
+
+
 async def test_product_set_with_duplicate_role_is_rejected_before_catalog_reads():
     duplicate = SemanticProposal(
         mode="tasks",
@@ -490,7 +981,8 @@ async def test_named_product_detail_uses_only_server_resolved_catalog_identity(r
         catalog.get_product.assert_not_awaited()
 
 
-async def test_selected_product_shade_count_uses_registered_family_only():
+@pytest.mark.parametrize("duplicate_name", [False, True])
+async def test_selected_product_shade_count_uses_registered_family_only(duplicate_name):
     catalog = AsyncMock()
     current = product("selected", 12000)
     shade = current.shades[0]
@@ -498,6 +990,10 @@ async def test_selected_product_shade_count_uses_registered_family_only():
         shade.model_copy(update={"name": "이름만 코랄"}),
         shade.model_copy(update={"id": "verified", "name": "검증 색상", "color_family": "coral"}),
     ]
+    if duplicate_name:
+        current.shades.append(
+            shade.model_copy(update={"id": "other-option", "name": "검증 색상", "hex": "#112233"})
+        )
     catalog.get_product.return_value = current
     model = SemanticModel(
         SemanticProposal(
@@ -515,8 +1011,14 @@ async def test_selected_product_shade_count_uses_registered_family_only():
 
     result = await service.answer(request(), OWNER)
 
-    assert "등록된 색상은 2개" in result.answer
-    assert "계열 정보가 없는 색상은 1개" in result.answer
+    if duplicate_name:
+        assert "색상 항목은 3개" in result.answer
+        assert "중복을 제외한 표시 이름은 2개" in result.answer
+        assert "실제 색상 수와 판매 옵션 전체 수는 확인되지 않았어요" in result.answer
+        assert "계열 정보가 없는 등록 항목은 2개" in result.answer
+    else:
+        assert "등록된 색상은 2개" in result.answer
+        assert "계열 정보가 없는 색상은 1개" in result.answer
     assert "검증 색상" in result.answer and "이름만 코랄" not in result.answer
     assert "판매 옵션 전체 수는 확인되지 않았어요" in result.answer
     assert len(model.calls) == 1
@@ -1091,6 +1593,27 @@ def profile_tools(goal="dryness", *, source="skinProfile"):
     )
     catalog.search_options.return_value = raw
     return catalog, skincare
+
+
+async def test_v4_recommendation_keeps_evidence_only_for_shown_option():
+    model = SemanticModel(
+        proposed(
+            task(
+                "product",
+                "recommend_profile",
+                "T1",
+                conditions=(condition("skin_goals", ["dryness"]),),
+            )
+        )
+    )
+    catalog, skincare = profile_tools(source="conversation")
+    service, _, _ = connected(model, runtime=SpecialistRuntime(catalog=catalog, skincare=skincare))
+    response = await service.answer(request(), OWNER)
+    assert response.products and response._native_product_read is not None
+    assert response._native_product_read.recommendation_evidence
+    evidence = response._native_product_read.recommendation_evidence[0]
+    assert evidence.product_id in {p.id for p in response.products}
+    assert evidence.option_id == "sale-1" and evidence.reasons[0].goal == "dryness"
 
 
 def repairable_profile_proposal(error, *, corrected=False):
@@ -2249,6 +2772,65 @@ async def test_combined_search_context_with_empty_query_round_trips():
     restored = BeautyContext.model_validate_json(response.chat_context.model_dump_json())
     assert restored.filters.query == ""
     assert restored.candidate_ids == [product.id for product in response.products]
+
+
+async def test_session_candidates_match_only_displayed_product_cards():
+    async def show_two(packet, response, results, check_active, **kwargs):
+        assert response.chat_context is not None
+        assert len(response.chat_context.candidate_ids) == 5
+        response.products = response.products[:2]
+        return response
+
+    model = SemanticModel(
+        proposed(task("product", "search", "P", conditions=(condition("category", "skincare"),)))
+    )
+    catalog = AsyncMock()
+    catalog.search_options.return_value = option_result(
+        ("one", "two", "hidden1", "hidden2", "hidden3")
+    )
+    service, _, _ = connected(model, runtime=SpecialistRuntime(catalog=catalog), compose=show_two)
+
+    response = await service.answer(request(), OWNER)
+
+    assert [product.id for product in response.products] == ["p1", "p2"]
+    assert response.chat_context.candidate_ids == ["p1", "p2"]
+    assert response.chat_context.scope_ids == ["p1", "p2"]
+    assert {item.product_id for item in response.chat_context.option_scope} == {"p1", "p2"}
+
+
+async def test_general_explanation_does_not_delay_independent_product_read():
+    product_started = asyncio.Event()
+
+    class DelayedGeneral(SemanticModel):
+        async def complete_with_usage(self, messages, **kwargs):
+            if messages[0]["content"].startswith("You are VISHUE"):
+                await asyncio.wait_for(product_started.wait(), timeout=1)
+            return await super().complete_with_usage(messages, **kwargs)
+
+    model = DelayedGeneral(
+        proposed(
+            task("general", "explain", "G"),
+            task("product", "price", "P", references=(ref(),)),
+        ),
+        "General explanation",
+    )
+    catalog = AsyncMock()
+
+    async def read_product(_product_id):
+        product_started.set()
+        return product("a", 12000)
+
+    catalog.get_product.side_effect = read_product
+    service, _, packets = connected(
+        model,
+        runtime=SpecialistRuntime(catalog=catalog),
+        state=CanonicalRequestState(**selected_product("a", "real-shade")),
+    )
+    response = await service.answer(request(), OWNER)
+    assert product_started.is_set()
+    assert "General explanation" in response.answer
+    assert [item.id for item in response.products] == ["a"]
+    assert packets[0].budget.snapshot().model_calls == 2
 
 
 @pytest.mark.parametrize("invalid", ["dependent_general", "dependent_product", "two_general"])

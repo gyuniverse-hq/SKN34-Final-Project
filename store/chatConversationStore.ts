@@ -761,6 +761,7 @@ export const useChatConversationStore = create<ChatStore>((set, get) => {
           memoryProposal: response.memoryProposal,
           ...(response.appliedMemories?.length ? { appliedMemories: response.appliedMemories } : {}),
           ...(response.knowledge ? { knowledge: response.knowledge } : {}),
+          ...(response.deviceAction ? { deviceAction: response.deviceAction } : {}),
           optionSearch: response.optionSearch,
           consultation: response.consultation,
           ownedLookOptions: response.ownedLookOptions,

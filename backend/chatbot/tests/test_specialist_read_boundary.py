@@ -1364,6 +1364,43 @@ def bounded_profile_tools(
     return catalog, skincare, options, decisions
 
 
+async def test_previous_search_rejects_product_facts_outside_shown_candidates(monkeypatch):
+    monkeypatch.setattr(get_settings(), "g5_internal_token", "fixture")
+    catalog, _, options, _ = bounded_profile_tools(outside_review=True)
+    snapshot = ResultSnapshot(
+        snapshot_id="shown",
+        revision=1,
+        display_unit="product_card",
+        source_task_id="previous",
+        entities=tuple(ProductReference(product_id=p.id) for p in options.products[:2]),
+    )
+    run, _ = await execution(
+        "product",
+        "search",
+        state={"result_snapshots": (snapshot,)},
+        conditions=(condition("category", "skincare"),),
+        refs=tuple(
+            ResultSetReference(
+                snapshot_id="shown", revision=1, display_unit="product_card", position=i
+            )
+            for i in (1, 2)
+        ),
+        unresolved_requirements=(
+            {"requirement_id": "R1", "text": "light finish", "quote": "fixture"},
+        ),
+    )
+    model = AsyncMock(configured=True)
+    result = (
+        await execute_specialist_read(
+            run, SpecialistRuntime(catalog=catalog, llm=model, model_accounting=accounting())
+        )
+    ).result
+    assert result.outcome == "error"
+    assert catalog.search_product_facts.call_args.args[0]["productIds"] == ["p1", "p2"]
+    catalog.search_options.assert_not_awaited()
+    model.complete_with_usage.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     "fault", [None, "missing_review", "missing_api", "outside_recommendation", "outside_review"]
 )

@@ -1,10 +1,12 @@
 """State contract transformations only; G7 alone authorizes and commits their candidates."""
 
 from copy import deepcopy
+from dataclasses import replace
 from uuid import uuid4
 
 from pydantic import TypeAdapter, ValidationError
 
+from app.schemas.catalog import OptionSearchResponse
 from app.schemas.chat import ChatSessionState
 from app.schemas.consultation_parent import ConsultationParent, ParentQuestion, ParentTask
 from app.schemas.consultation_request import (
@@ -386,6 +388,17 @@ def bind_server_context(raw, request, owner_id, version, memory_fence, *, empty_
     )
 
 
+def bind_recommendation_evidence(server, evidence):
+    """Bind a verified, request-local display record without persisting its contents."""
+    checked = OptionSearchResponse.model_validate(evidence.model_dump(mode="json", by_alias=True))
+    encoded = checked.model_dump_json(by_alias=True)
+    return replace(
+        server,
+        recommendation_evidence_json=encoded,
+        recommendation_evidence_fingerprint=fingerprint(encoded),
+    )
+
+
 def validate_server_context(server, request, principal_key):
     execution = request._g7_execution
     if (
@@ -402,6 +415,11 @@ def validate_server_context(server, request, principal_key):
         or fingerprint(server.request_state) != server.state_fingerprint
         or fingerprint(server.memory_fence) != server.memory_fingerprint
         or fingerprint(request.model_dump(mode="json")) != server.request_fingerprint
+        or (server.recommendation_evidence_json is None)
+        != (server.recommendation_evidence_fingerprint is None)
+        or server.recommendation_evidence_json is not None
+        and fingerprint(server.recommendation_evidence_json)
+        != server.recommendation_evidence_fingerprint
     ):
         raise StateContractViolation("stored_contract_scope_mismatch")
 

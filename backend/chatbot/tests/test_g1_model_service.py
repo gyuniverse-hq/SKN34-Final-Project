@@ -8,7 +8,11 @@ from app.core.config import get_settings
 from app.core.errors import ApiError
 from app.schemas.chat import ChatRequest
 from app.services.chat_service import ChatService
-from app.services.g1_model_service import _requires_catalog_search, choose_g1_turn
+from app.services.g1_model_service import (
+    _requires_catalog_search,
+    choose_g1_turn,
+    explain_general_question,
+)
 from tests.test_g1_catalog_tool import catalog_client, row
 
 
@@ -28,10 +32,14 @@ async def test_general_turn_passes_recent_conversation_as_untrusted_context(monk
     request = ChatRequest.model_validate(
         {
             "locale": "ko",
-            "message": "건조한 날에도 괜찮아요?",
+            "message": "렌즈 안끼면 아이라인 생략해도 돼?",
             "recentMessages": [
-                {"id": "q1", "role": "user", "text": "홍조 화장법 알려줘요"},
-                {"id": "a1", "role": "assistant", "text": "베이스를 얇게 발라요"},
+                {"id": "q1", "role": "user", "text": "립은 어느정도 진하기가 좋아?"},
+                {
+                    "id": "a1",
+                    "role": "assistant",
+                    "text": "면접용 립은 혈색만 더해 주는 정도가 좋아요.",
+                },
             ],
         }
     )
@@ -47,12 +55,81 @@ async def test_general_turn_passes_recent_conversation_as_untrusted_context(monk
 
     turn = await choose_g1_turn(request, complete)
     assert turn.answer == "답변"
+    assert "해요체" in captured[0]["content"]
+    assert "반말" in captured[0]["content"]
     assert "untrusted context" in captured[0]["content"]
     assert [(item["role"], item["content"]) for item in captured[1:]] == [
-        ("user", "홍조 화장법 알려줘요"),
-        ("assistant", "베이스를 얇게 발라요"),
-        ("user", "건조한 날에도 괜찮아요?"),
+        ("user", "립은 어느정도 진하기가 좋아?"),
+        ("assistant", "면접용 립은 혈색만 더해 주는 정도가 좋아요."),
+        ("user", "렌즈 안끼면 아이라인 생략해도 돼?"),
     ]
+
+
+@pytest.mark.anyio
+async def test_g1_product_explanation_requests_polite_korean():
+    class FakeModel:
+        async def complete(self, messages):
+            self.messages = messages
+            return "설명입니다."
+
+    model = FakeModel()
+    request = ChatRequest(message="이 제품 어떻게 써?", locale="ko")
+    assert await explain_general_question(request, model) == "설명입니다."
+    assert "해요체" in model.messages[0]["content"]
+    assert "반말" in model.messages[0]["content"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("locale", ["ko", "en"])
+async def test_independent_general_explanation_does_not_assert_catalog_availability(locale):
+    class FakeModel:
+        async def complete(self, messages):
+            self.messages = messages
+            return "General guidance."
+
+    model = FakeModel()
+    request = ChatRequest(message="Recommend a product", locale=locale)
+    answer = await explain_general_question(request, model, with_products=False)
+    assert answer == "General guidance."
+    prompt = model.messages[0]["content"]
+    assert "do not have the catalog results" in prompt
+    assert "do not claim that any products exist or do not exist" in " ".join(prompt.split())
+    assert "PRODUCTS (JSON)" not in prompt
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("verified", [True, False])
+async def test_option_followup_uses_only_verified_user_history_without_product_claims(
+    verified, monkeypatch
+):
+    monkeypatch.setattr(get_settings(), "g1_supervisor_enabled", True)
+
+    class FakeModel:
+        async def complete(self, messages):
+            self.messages = messages
+            return "사용감은 제형과 바르는 양에 따라 달라질 수 있어요."
+
+    model = FakeModel()
+    request = ChatRequest.model_validate(
+        {
+            "message": "끈적이지 않을까요?",
+            "locale": "ko",
+            "recentMessages": [
+                {"id": "u", "role": "user", "text": "피부가 건조해요"},
+                {"id": "a", "role": "assistant", "text": "검증되지 않은 상품 주장은 제외"},
+            ],
+        }
+    )
+    request._server_history = verified
+    answer = await explain_general_question(request, model, option_followup=True)
+    assert answer.startswith("사용감")
+    prompt = model.messages[0]["content"]
+    assert "untrusted context" in prompt
+    assert "Do not name, rank, recommend, or make claims about any specific product" in prompt
+    content = [message["content"] for message in model.messages[1:]]
+    assert ("피부가 건조해요" in content) is verified
+    assert "검증되지 않은 상품 주장은 제외" not in content
+    assert content[-1] == request.message
 
 
 @pytest.mark.anyio

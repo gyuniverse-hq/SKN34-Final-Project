@@ -29,6 +29,71 @@ def anyio_backend():
     return "asyncio"
 
 
+@pytest.mark.parametrize("decision", ["ALLOW", "ALLOW_WITH_CAUTION", None])
+def test_saved_device_report_action_has_only_a_validated_allow_marker(decision):
+    from app.repositories.conversation_repository import _check_display
+    from app.services.conversation_context import display_payload, restore_response
+
+    response = ChatResponse(answer="확인해 볼게요.", products=[], device_action="skin_report_type")
+    payload = display_payload(response, guard_decision=decision)
+    _check_display(payload)
+    restored = restore_response(response.answer, payload)
+    expected_action = None if decision == "ALLOW_WITH_CAUTION" else "skin_report_type"
+    assert restored.device_action == expected_action
+    assert payload.get("inputGuard") == (
+        {"decision": "ALLOW", "contextEligible": True} if decision == "ALLOW" else None
+    )
+    assert "skinType" not in str(payload)
+    with pytest.raises(ValueError):
+        _check_display(
+            {
+                "deviceAction": "skin_report_type",
+                "inputGuard": {
+                    "decision": "SAFETY_GUIDE",
+                    "contextEligible": False,
+                },
+            }
+        )
+    with pytest.raises(ValueError):
+        _check_display({"inputGuard": {"decision": "ALLOW", "contextEligible": True}})
+    with pytest.raises(ValueError):
+        _check_display(
+            {
+                "deviceAction": "skin_report_type",
+                "inputGuard": {
+                    "decision": "ALLOW",
+                    "contextEligible": 1,
+                },
+            }
+        )
+
+
+def test_saved_related_look_preserves_unverified_reference_label():
+    from app.repositories.conversation_repository import _check_display
+    from app.schemas.style_recipe import StyleCandidate
+    from app.services.conversation_context import display_payload, restore_response
+
+    response = ChatResponse(
+        answer="참고 후보예요.",
+        products=[],
+        style_candidates=[
+            StyleCandidate(
+                kind="video",
+                look_id="eye",
+                title="스모키 눈확장 메이크업",
+                match="눈확장",
+                match_type="related",
+                topic="눈화장",
+            )
+        ],
+    )
+    payload = display_payload(response, guard_decision="ALLOW")
+    _check_display(payload)
+    restored = restore_response(response.answer, payload)
+    assert restored.style_candidates[0].match_type == "related"
+    assert restored.style_candidates[0].topic == "눈화장"
+
+
 class Model:
     configured = True
     model = "synthetic-model"
@@ -73,6 +138,35 @@ class Model:
             ],
             "usage": usage,
         }, 0.0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_concern_guidance_is_scoped_to_nonpersistent_sessions(persistent):
+    from dataclasses import replace
+    from uuid import uuid4
+
+    from app.services.specialist_read_runtime import SpecialistRuntime
+    from app.services.unified_consultation_service import UnifiedRequest, interpret_semantics
+    from tests.test_consultation_ab_service import preparation, request
+    from tests.test_specialist_read_boundary import accounting
+
+    req = request()
+    if persistent:
+        req.conversation_id = uuid4()
+        req.expected_conversation_version = 0
+    model = Model(SemanticProposal(mode="direct", answer="fixture answer"))
+    runtime = SpecialistRuntime(llm=model, model_accounting=accounting())
+    base = preparation(req, runtime=runtime)
+    packet = UnifiedRequest(
+        base.envelope,
+        replace(base.authority, allowed_reads=frozenset({("general", "explain")})),
+        base.budget,
+        runtime,
+    )
+    await interpret_semantics(packet, packet.authority.check_active)
+    prompt = model.calls[0][0]["content"]
+    assert ("When a user describes a specific beauty concern" in prompt) is not persistent
 
 
 class PendingSelectionModel(Model):
@@ -241,6 +335,61 @@ async def test_native_product_refinement_is_not_an_invented_skin_goal(monkeypatc
 
 
 @pytest.mark.anyio
+async def test_skin_report_request_returns_device_action_without_guessing(monkeypatch):
+    proposal = SemanticProposal.model_validate(
+        {
+            "mode": "direct",
+            "answer": "건성으로 나왔어요.",
+            "device_report": {"kind": "skin_type", "quote": "리포트에 건성"},
+        }
+    )
+    model = Model(proposal)
+    catalog = AsyncMock()
+    app = application(monkeypatch, model, catalog)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        result = await client.post(
+            "/api/chat",
+            headers=GUEST,
+            json={"message": "나 리포트에 건성으로 나온 거 조회 가능해?", "locale": "ko"},
+        )
+    assert result.status_code == 200
+    assert result.json()["deviceAction"] == "skin_report_type"
+    assert result.json()["answer"] == "이 기기에 저장된 피부 리포트를 확인해 볼게요."
+    assert not catalog.mock_calls
+    assert "does not provide its value to the server" in model.calls[0][0]["content"]
+    assert "ask the user to state it" in model.calls[0][0]["content"]
+
+
+@pytest.mark.anyio
+async def test_recommendation_reason_never_uses_the_models_guessed_reason(monkeypatch):
+    question = "왜 이 제품들 추천 된거야?"
+    model = Model(
+        SemanticProposal.model_validate(
+            {
+                "mode": "direct",
+                "answer": "피부에 맞아서 추천했어요.",
+                "recommendation_reason": {"quote": question},
+            }
+        )
+    )
+    catalog = AsyncMock()
+    app = application(monkeypatch, model, catalog)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        result = await client.post(
+            "/api/chat", headers=GUEST, json={"message": question, "locale": "ko"}
+        )
+    assert result.status_code == 200
+    assert "이전 추천 근거를 확인할 수 없어요" in result.json()["answer"]
+    assert "피부에 맞아서" not in result.json()["answer"]
+    assert result.json()["products"] == []
+    assert not catalog.mock_calls
+
+
+@pytest.mark.anyio
 async def test_actual_chat_dependency_reaches_unified_without_legacy_reclassification(monkeypatch):
     model = Model(
         SemanticProposal(mode="direct", answer="세안과 보습, 낮에는 자외선 차단부터 시작해요.")
@@ -261,9 +410,12 @@ async def test_actual_chat_dependency_reaches_unified_without_legacy_reclassific
         )
     assert result.status_code == 200 and result.json()["answer"] == model.proposal.answer
     assert len(model.calls) == 1 and not catalog.mock_calls
+    assert "polite 해요체" in model.calls[0][0]["content"]
+    assert "반말" in model.calls[0][0]["content"]
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("implicit_concern", [False, True])
 @pytest.mark.parametrize(
     "identity,operation",
     [
@@ -277,16 +429,17 @@ async def test_combined_request_reaches_explanation_and_product_read(
     monkeypatch,
     identity,
     operation,
+    implicit_concern,
 ):
     from datetime import datetime
 
     from app.repositories.chat_session_repository import ChatSessionRepository
     from tests.test_chat_sessions import RedisDouble
 
-    question = (
-        "오후에 피부가 건조하고 화장이 들떠. 원인과 관리법을 설명하고 2만원 이하 크림도 찾아줘."
-    )
-    explanation = "오후에 피부가 건조하고 화장이 들떠. 원인과 관리법을 설명하고"
+    explanation = "오후에 피부가 건조하고 화장이 들떠."
+    if not implicit_concern:
+        explanation += " 원인과 관리법을 설명하고"
+    question = explanation + " 2만원 이하 크림도 찾아줘."
 
     class CombinedModel(Model):
         async def complete_with_usage(self, messages, **kwargs):
@@ -399,8 +552,14 @@ async def test_combined_request_reaches_explanation_and_product_read(
             json={
                 "message": question,
                 "locale": "ko",
-                "requestType": "style_consultation",
-                "styleSearch": True,
+                **(
+                    {"requestType": "beauty_consultation"}
+                    if implicit_concern
+                    else {
+                        "requestType": "style_consultation",
+                        "styleSearch": True,
+                    }
+                ),
             },
         )
     assert result.status_code == 200, result.text
@@ -509,8 +668,16 @@ async def test_combined_request_reaches_explanation_and_product_read(
 
 
 @pytest.mark.anyio
-async def test_multiple_product_tasks_do_not_project_one_ambiguous_public_context(monkeypatch):
+@pytest.mark.parametrize("with_style", [False, True])
+async def test_multiple_product_tasks_do_not_project_one_ambiguous_public_context(
+    monkeypatch,
+    with_style,
+):
+    from tests.test_style_recipe import video
+
     message = "크림과 로션을 각각 찾아줘."
+    if with_style:
+        message += " 눈화장이랑 립이 강조된 룩 각각 하나씩 보여줘."
     tasks = tuple(
         TaskProposal(
             task_id=key,
@@ -528,9 +695,52 @@ async def test_multiple_product_tasks_do_not_project_one_ambiguous_public_contex
         )
         for key, name in (("P", "크림"), ("Q", "로션"))
     )
-    model = Model(SemanticProposal(mode="tasks", new_tasks=tasks))
+    if with_style:
+        tasks += (
+            TaskProposal(
+                task_id="S",
+                capability="style",
+                operation="search",
+                source_quotes=(message,),
+            ),
+        )
+
+    class CompositeModel(Model):
+        async def complete_with_tools(
+            self, messages, tools, *, required_tool, max_output_tokens=None
+        ):
+            if required_tool != "select_looks":
+                return await super().complete_with_tools(
+                    messages,
+                    tools,
+                    required_tool=required_tool,
+                    max_output_tokens=max_output_tokens,
+                )
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "tool_calls": [
+                                {
+                                    "type": "function",
+                                    "function": {
+                                        "name": "select_looks",
+                                        "arguments": json.dumps({"looks": [], "adjustments": []}),
+                                    },
+                                }
+                            ]
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            }, 0.0
+
+    model = CompositeModel(SemanticProposal(mode="tasks", new_tasks=tasks))
     catalog = AsyncMock()
     catalog.search_options.return_value = option_result(("크림", "로션"))
+    catalog.fetch_style_looks.return_value = [video()]
+    catalog.fetch_looks.return_value = []
     app = application(monkeypatch, model, catalog)
     monkeypatch.setattr(get_settings(), "g8_enabled", True)
     async with httpx.AsyncClient(
@@ -542,6 +752,11 @@ async def test_multiple_product_tasks_do_not_project_one_ambiguous_public_contex
     assert result.status_code == 200, result.text
     assert catalog.search_options.await_count == 2
     assert "chatContext" not in result.json()
+    if with_style:
+        assert "항목별 후보를 구분하지 못했어요" in result.json()["answer"]
+        assert "요청을 나누어 다시 물어봐 주세요" in result.json()["answer"]
+        assert "어느 요청의 결과부터 볼까요?" not in result.json()["answer"]
+        assert not result.json().get("products")
 
 
 @pytest.mark.anyio
@@ -673,6 +888,8 @@ async def test_selected_ingredient_question_reaches_native_catalog_read_through_
     material = json.loads(model.calls[1][1]["content"])
     assert material["original_request"] == question
     assert material["reads"][0]["outcome"] == ("partial" if unresolved else "fulfilled")
+    assert "polite 해요체" in model.calls[1][0]["content"]
+    assert "반말" in model.calls[1][0]["content"]
 
 
 def test_unified_is_opt_in_and_factory_off_preserves_existing_route(monkeypatch):
@@ -1307,6 +1524,265 @@ async def test_style_search_keeps_metadata_selection_inside_the_existing_special
     assert json.loads(model.calls[-1][1]["content"])["reads"][0]["operation"] == "search"
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("with_general", [False, True])
+async def test_unmatched_separate_topics_preserve_the_clarification(monkeypatch, with_general):
+    from app.services import unified_response_service
+    from tests.test_style_recipe import video
+
+    read_data, original_read_data = [], unified_response_service._read_data
+
+    def capture_read_data(*args, **kwargs):
+        result = original_read_data(*args, **kwargs)
+        read_data.append(result)
+        return result
+
+    monkeypatch.setattr(unified_response_service, "_read_data", capture_read_data)
+
+    class SearchModel(Model):
+        async def complete_with_usage(self, messages, **kwargs):
+            if messages[0]["content"].startswith("You are VISHUE"):
+                self.calls.append(messages)
+                return "립은 얇게 바르고 농도를 조절해 보세요.", {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                }
+            return await super().complete_with_usage(messages, **kwargs)
+
+        async def complete_with_tools(
+            self, messages, tools, *, required_tool=None, max_output_tokens=None
+        ):
+            if required_tool != "select_looks":
+                return await super().complete_with_tools(
+                    messages,
+                    tools,
+                    required_tool=required_tool,
+                    max_output_tokens=max_output_tokens,
+                )
+            self.calls.append(messages)
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "tool_calls": [
+                                {
+                                    "type": "function",
+                                    "function": {
+                                        "name": "select_looks",
+                                        "arguments": json.dumps({"looks": [], "adjustments": []}),
+                                    },
+                                }
+                            ]
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            }, 0.0
+
+    question = "눈화장이 강조된 룩이랑 립이 강조된 룩이랑 각각 하나씩 보여줘"
+    look = video()
+    look.title = "스모키 눈확장 메이크업"
+    catalog = AsyncMock()
+    catalog.fetch_looks.return_value = []
+    catalog.fetch_style_looks.return_value = [look]
+    catalog.fetch_look_tags.return_value = []
+    tasks = [
+        TaskProposal(
+            task_id="T1",
+            capability="style",
+            operation="search",
+            source_quotes=(question,),
+        )
+    ]
+    if with_general:
+        tasks.insert(
+            0,
+            TaskProposal(
+                task_id="G",
+                capability="general",
+                operation="explain",
+                source_quotes=(question,),
+            ),
+        )
+    model = SearchModel(SemanticProposal(mode="tasks", new_tasks=tuple(tasks)))
+    app = application(monkeypatch, model, catalog)
+    if with_general:
+        monkeypatch.setattr(get_settings(), "g8_enabled", True)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/api/chat", headers=GUEST, json={"message": question, "locale": "ko"}
+        )
+    assert response.status_code == 200, response.text
+    assert response.json().get("styleCandidates") in (None, [])
+    if not with_general:
+        assert response.json()["styleStatus"] == "clarification"
+    assert "항목별 후보를 구분하지 못했어요" in response.json()["answer"]
+    if with_general:
+        assert "립은 얇게 바르고 농도를 조절해 보세요" in response.json()["answer"]
+    style_read = next(row for row in read_data[0]["reads"] if row["capability"] == "style")["data"][
+        "style_search"
+    ]
+    assert style_read["topic_clarification"] in response.json()["answer"]
+    assert len(model.calls) == (3 if with_general else 2)
+
+
+@pytest.mark.anyio
+async def test_empty_look_catalog_uses_existing_unified_writer_for_general_advice(monkeypatch):
+    class EmptyWriterModel(Model):
+        async def complete_with_usage(self, messages, **kwargs):
+            if messages[0]["content"].startswith("Write the final"):
+                self.calls.append(messages)
+                material = json.loads(messages[1]["content"])
+                return json.dumps(
+                    {
+                        "answer": "차분한 색으로 눈과 입술의 균형을 맞춰 보세요.",
+                        "used_evidence_ids": [item["id"] for item in material["evidence"]],
+                    }
+                ), {"prompt_tokens": 100, "completion_tokens": 20}
+            return await super().complete_with_usage(messages, **kwargs)
+
+    question = "결혼식 하객룩 메이크업 추천해줘"
+    model = EmptyWriterModel(
+        SemanticProposal(
+            mode="tasks",
+            new_tasks=(
+                TaskProposal(
+                    task_id="T1",
+                    capability="style",
+                    operation="search",
+                    source_quotes=(question,),
+                ),
+            ),
+        )
+    )
+    catalog = AsyncMock()
+    catalog.fetch_looks.return_value = []
+    catalog.fetch_style_looks.return_value = []
+    app = application(monkeypatch, model, catalog)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/api/chat", headers=GUEST, json={"message": question, "locale": "ko"}
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["styleCandidates"] == []
+    assert "균형을 맞춰 보세요" in response.json()["answer"]
+    material = json.loads(model.calls[-1][1]["content"])
+    assert material["reads"][0]["outcome"] == "partial"
+    assert material["reads"][0]["data"]["style_search"]["matched_count"] == 0
+    assert len(model.calls) == 2
+
+
+@pytest.mark.anyio
+async def test_related_look_candidates_reach_final_response_as_partial(monkeypatch):
+    from app.services import unified_response_service
+    from tests.test_style_search import TOPIC_CHANGES, ReviewedTopicLooks, topic_look
+
+    read_data, original_read_data = [], unified_response_service._read_data
+
+    def capture_read_data(*args, **kwargs):
+        result = original_read_data(*args, **kwargs)
+        read_data.append(result)
+        return result
+
+    monkeypatch.setattr(unified_response_service, "_read_data", capture_read_data)
+
+    class SearchModel(Model):
+        async def complete_with_tools(
+            self, messages, tools, *, required_tool=None, max_output_tokens=None
+        ):
+            if required_tool != "select_looks":
+                return await super().complete_with_tools(
+                    messages,
+                    tools,
+                    required_tool=required_tool,
+                    max_output_tokens=max_output_tokens,
+                )
+            self.calls.append(messages)
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "tool_calls": [
+                                {
+                                    "type": "function",
+                                    "function": {
+                                        "name": "select_looks",
+                                        "arguments": json.dumps(
+                                            {
+                                                "looks": [
+                                                    {
+                                                        "index": 0,
+                                                        "match": "눈확장",
+                                                        "topic": "눈화장",
+                                                        "topic_slot": "eyes",
+                                                    },
+                                                    {
+                                                        "index": 1,
+                                                        "match": "레드립",
+                                                        "topic": "립이",
+                                                        "topic_slot": "lips",
+                                                    },
+                                                ],
+                                                "adjustments": [],
+                                                "changes": TOPIC_CHANGES,
+                                            }
+                                        ),
+                                    },
+                                }
+                            ]
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            }, 0.0
+
+    question = "눈화장이 강조된 룩이랑 립이 강조된 룩이랑 각각 하나씩 보여줘"
+    catalog = AsyncMock()
+    catalog.fetch_looks.return_value = []
+    catalog.fetch_style_looks.return_value = [
+        topic_look("eye", "스모키 눈확장 메이크업"),
+        topic_look("lip", "레드립 사진 메이크업"),
+    ]
+    catalog.fetch_look_tags.side_effect = ReviewedTopicLooks().fetch_look_tags
+    model = SearchModel(
+        SemanticProposal(
+            mode="tasks",
+            new_tasks=(
+                TaskProposal(
+                    task_id="T1",
+                    capability="style",
+                    operation="search",
+                    source_quotes=(question,),
+                ),
+            ),
+        )
+    )
+    app = application(monkeypatch, model, catalog)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/api/chat", headers=GUEST, json={"message": question, "locale": "ko"}
+        )
+    assert response.status_code == 200, response.text
+    assert [
+        (c["lookId"], c["matchType"], c["topic"]) for c in response.json()["styleCandidates"]
+    ] == [
+        ("eye", "related", "눈화장"),
+        ("lip", "related", "립이"),
+    ]
+    assert "요청별 후보가 모두 확인되지 않았을 수" in response.json()["answer"]
+    assert "실제 눈·립 표현은 영상에서 확인" in response.json()["answer"]
+    assert read_data[0]["reads"][0]["data"]["style_search"]["topic_coverage"] == "unconfirmed"
+    assert len(model.calls) == 2
+
+
 def synthetic_shopping_result(*, reference=False, base=False):
     from app.schemas.catalog import OptionSearchResponse
 
@@ -1315,7 +1791,7 @@ def synthetic_shopping_result(*, reference=False, base=False):
         {
             "condition": "price",
             "verdict": "MATCH",
-            "reason": "requested_price_basis",
+            "reason": "registered_option_reference",
             "sourceRef": "/api/products/a",
             "sourceVersion": "price-v1",
         },
@@ -1346,8 +1822,9 @@ def synthetic_shopping_result(*, reference=False, base=False):
                     "checks": checks,
                     "price": {
                         "requestedBasis": "catalog_reference",
-                        "observedBasis": "catalog_reference",
+                        "observedBasis": "collected_snapshot",
                         "amountKRW": 15000,
+                        "observedAt": "2026-11-30T00:00:00Z",
                         "sourceRef": "/api/products/a",
                         "sourceVersion": "price-v1",
                         "checkedAt": "2026-12-01T00:00:00Z",
@@ -1368,6 +1845,105 @@ def synthetic_shopping_result(*, reference=False, base=False):
             "omittedCount": 0,
         }
     )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["valid", "mismatch", "omitted", "empty", "combined"])
+async def test_final_reference_card_identity_mismatch_uses_validated_fallback(monkeypatch, mode):
+    from app.schemas.catalog import OptionCheck
+
+    question = "보습 쿠션 3만원 이하로 두 개 보여줘"
+    product_task = TaskProposal(
+        task_id="P",
+        capability="product",
+        operation="search",
+        source_quotes=(question,),
+        conditions=(
+            {"field": "category", "action": "set", "value": "base", "quote": question},
+            {"field": "product_type", "action": "set", "value": "cushion", "quote": question},
+            {"field": "max_price_krw", "action": "set", "value": 30000, "quote": question},
+            {"field": "moisturizing", "action": "set", "value": True, "quote": question},
+        ),
+    )
+    tasks = (
+        (
+            TaskProposal(
+                task_id="G", capability="general", operation="explain", source_quotes=(question,)
+            ),
+        )
+        if mode == "combined"
+        else ()
+    ) + (product_task,)
+    proposal = SemanticProposal(mode="tasks", new_tasks=tasks)
+
+    class WriterModel(Model):
+        async def complete_with_usage(self, messages, **kwargs):
+            if messages[0]["content"].startswith("You are VISHUE"):
+                self.calls.append(messages)
+                return "일반 설명입니다.", {"prompt_tokens": 100, "completion_tokens": 20}
+            if messages[0]["content"].startswith("Write the final"):
+                self.calls.append(messages)
+                material = json.loads(messages[1]["content"])
+                draft = {
+                    "answer": "참고 상품 a의 보습 여부는 미확인이에요.",
+                    "used_evidence_ids": [material["evidence"][0]["id"]],
+                }
+                if mode not in {"omitted", "combined"}:
+                    draft["reference_product_ids"] = (
+                        [] if mode == "empty" else ["b" if mode == "mismatch" else "a"]
+                    )
+                return json.dumps(draft), {"prompt_tokens": 100, "completion_tokens": 20}
+            return await super().complete_with_usage(messages, **kwargs)
+
+        async def complete_with_tools(self, messages, tools, **kwargs):
+            schema = tools[0]["function"]["parameters"]
+            assert "reference_product_ids" in schema["required"]
+            return await super().complete_with_tools(messages, tools, **kwargs)
+
+    search = synthetic_shopping_result(reference=True, base=True)
+    search.items[0].checks.append(
+        OptionCheck(condition="moisturizing", verdict="UNKNOWN", reason="unverified")
+    )
+    other = search.items[0].model_copy(deep=True)
+    other.product_id, other.option_id = "b", "option-b"
+    other.price.source_ref = "/api/products/b"
+    for check in other.checks:
+        if check.condition == "price":
+            check.source_ref = "/api/products/b"
+    search.items.append(other)
+    search.checked_scope.candidate_products = 2
+    search.checked_scope.candidate_options = search.checked_scope.checked_options = 2
+    catalog = AsyncMock()
+    catalog.supports_product_facts = False
+    catalog.search_options.return_value = search
+    catalog.get_product.side_effect = lambda pid: product(pid, 15000, category="base")
+    model = WriterModel(proposal)
+    app = application(monkeypatch, model, catalog)
+    monkeypatch.setattr(get_settings(), "g8_enabled", True)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        result = await client.post(
+            "/api/chat", headers=GUEST, json={"message": question, "locale": "ko"}
+        )
+    assert result.status_code == 200, result.text
+    body = result.json()
+    if mode == "mismatch":
+        assert "참고 상품 a의 보습 여부는 미확인이에요." not in body["answer"]
+        assert all(p["id"] != "b" for p in body["products"])
+        assert body["consultation"]["status"] == "partial"
+    elif mode == "combined":
+        assert body["answer"] == "참고 상품 a의 보습 여부는 미확인이에요."
+        assert body["products"] == []
+    elif mode in {"omitted", "empty"}:
+        assert "보습이 확인된 제품은 없어요" in body["answer"]
+        assert body["products"] == []
+        assert body["consultation"]["status"] == "partial"
+    else:
+        assert "일부 요청 특성은 확인되지 않았어요" in body["answer"]
+        assert "Catalog Brand a" in body["answer"]
+        assert [p["id"] for p in body["products"]] == ["a"]
+        assert body["optionSearch"]["items"][0]["group"] == "REFERENCE_ONLY"
 
 
 @pytest.mark.anyio

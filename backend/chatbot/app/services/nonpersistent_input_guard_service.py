@@ -299,6 +299,8 @@ async def answer_guarded_session(chat, request, owner):
                                 proof.binding.request_id,
                                 execution_deadline,
                                 check_active,
+                                product_model=chat._llm,
+                                catalog=chat._catalog,
                             )
                         else:
                             response = await chat._answer_consultation(prepared, owner)
