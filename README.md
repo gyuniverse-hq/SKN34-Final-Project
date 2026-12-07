@@ -94,6 +94,12 @@ K-뷰티는 SNS로 **쉽게 발견**되지만, “내 피부에 맞는지 / 무�
 
 ![Partner AR widget demo](web/public/images/partner-widget-demo.png)
 
+관리자 페이지:
+
+![관리자 페이지 - 대시보드·쇼핑 운영](docs/screenshots/admin-dashboard-shopping.gif)
+
+![관리자 페이지 - 품질 관리·운영 상태](docs/screenshots/admin-quality-ops.gif)
+
 ---
 
 ## 5. 기술 스택
