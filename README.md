@@ -32,13 +32,12 @@
 
 ## 1. 팀 소개
 
-| 이름      | 역할                    | 주요 담당                              | GitHub                                           |
-| ------- | --------------------- | ---------------------------------- | ------------------------------------------------ |
-| **김대호** | PM · System Architect | 서비스 구조, 백엔드·인프라, AR 품질, 통합·리뷰      | [@jjhok6389](https://github.com/jjhok6389)       |
-| **이홍규** | LLM Engineer          | 기획·여정, 챗봇 Supervisor, 성분 상담 | [@4hglee-ops](https://github.com/4hglee-ops)     |
-| **황호순** | APM · ML Engineer     | 피부 분석 서비스, 추천 시스템과 MLOps 구축, <br>음성 AR제어 툴 제작, UI/UX     | [@Amber8800](https://github.com/Amber8800)       |
-| **김현지** | Data Engineer         | DB스키마 설계, 올리브영·식약처·AI-Hub 적재, <br>성분 매칭, 카탈로그 | [@HJK013](https://github.com/HJK013)             |
-| **전진영** | AR Engineer           | AR 렌더러, 제형·조명·가림, 오프라인 평가          | [@msi67811-jpg](https://github.com/msi67811-jpg) |
+| 김대호 | 이홍규 | 황호순 | 김현지 | 전진영 |
+| :---: | :---: | :---: | :---: | :---: |
+| <a href="https://github.com/jjhok6389"><img src="https://img.shields.io/badge/GitHub-181717?style=flat-square&logo=github&logoColor=white" alt="김대호 GitHub" /></a> | <a href="https://github.com/4hglee-ops"><img src="https://img.shields.io/badge/GitHub-181717?style=flat-square&logo=github&logoColor=white" alt="이홍규 GitHub" /></a> | <a href="https://github.com/Amber8800"><img src="https://img.shields.io/badge/GitHub-181717?style=flat-square&logo=github&logoColor=white" alt="황호순 GitHub" /></a> | <a href="https://github.com/HJK013"><img src="https://img.shields.io/badge/GitHub-181717?style=flat-square&logo=github&logoColor=white" alt="김현지 GitHub" /></a> | <a href="https://github.com/msi67811-jpg"><img src="https://img.shields.io/badge/GitHub-181717?style=flat-square&logo=github&logoColor=white" alt="전진영 GitHub" /></a> |
+|  |  |  |  |  |
+| <b>PM · System Architect</b> | <b>LLM Engineer</b> | <b>APM · ML Engineer</b> | <b>Data Engineer</b> | <b>AR Engineer</b> |
+| 서비스 구조, 백엔드·인프라,<br>AR 품질, 통합·리뷰 | 기획·여정, 챗봇 Supervisor,<br>성분 상담 | 피부 분석 서비스, 추천 시스템과 MLOps 구축,<br>음성 AR제어 툴 제작, UI/UX | DB스키마 설계, 올리브영·식약처·AI-Hub 적재,<br>성분 매칭, 카탈로그 | AR 렌더러, 제형·조명·가림,<br>오프라인 평가 |
 
 협업 규칙 [`CONTRIBUTING.md`](CONTRIBUTING.md)
 
