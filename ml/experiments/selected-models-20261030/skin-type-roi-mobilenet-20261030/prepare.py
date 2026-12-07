@@ -1,7 +1,7 @@
 import json,sys
 from pathlib import Path
 from collections import Counter
-H=Path(__file__).resolve().parent;ML=H.parents[1];sys.path.insert(0,str(ML/'src'))
+ML=Path(__file__).resolve().parents[3];H=ML/'runs/skin-type-roi-mobilenet-20261030';H.mkdir(parents=True,exist_ok=True);sys.path.insert(0,str(ML/'src'))
 from skin_analysis.config import digest
 from skin_analysis.smartphone.common import assert_disjoint,file_hash
 def read(p):return json.loads(p.read_text(encoding='utf8'))

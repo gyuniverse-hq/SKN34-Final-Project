@@ -1,0 +1,31 @@
+# Independent ACNE04 severity experiment; paths are relative to ml/.
+[data]
+root = "data/Classification/Classification"
+output = "runs/acne04-wce-sam-seed-42/audit"
+seed = 42
+folds = 5
+validation_folds = 6
+phash_distance = 6
+
+[train]
+output = "runs/acne04-wce-sam-seed-42"
+seed = 42
+device_uuid = "GPU-9ed09563-0d58-cdc7-f6bc-b2c84d8da0e3"
+batch_size = 16
+effective_batch = 16
+num_workers = 4
+freeze_epochs = 2
+finetune_epochs = 18
+head_lr = 0.001
+finetune_head_lr = 0.0001
+backbone_lr = 0.00001
+weight_decay = 0.0001
+amp = true
+loss = "weighted_cross_entropy"
+weight_exponent = 0.5
+class_weight_cap = 4.0
+optimizer = "sam_adamw"
+sam_rho = 0.05
+deterministic_samples = true
+record_train_metrics = true
+selected_fold = 0

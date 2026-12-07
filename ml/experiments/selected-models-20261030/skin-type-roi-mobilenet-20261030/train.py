@@ -12,7 +12,7 @@ import sys
 import time
 from pathlib import Path
 
-ML_ROOT = Path(__file__).resolve().parents[2]
+ML_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ML_ROOT.parent))
 sys.path.insert(0, str(ML_ROOT / "src"))
 
@@ -48,7 +48,7 @@ from skin_analysis.smartphone.train import (
     verify_crops,
 )
 
-BASE = Path(__file__).resolve().parent
+BASE = ML_ROOT / "runs/skin-type-roi-mobilenet-20261030"
 CONFIG = ML_ROOT / "runs/pore-unsharp75-contrast40-20261028/config.toml"
 DEVICE_UUID = "GPU-9ed09563-0d58-cdc7-f6bc-b2c84d8da0e3"
 MODELS = ("resnet50", "efficientnet_b3", "mobilenet_v3_large")
